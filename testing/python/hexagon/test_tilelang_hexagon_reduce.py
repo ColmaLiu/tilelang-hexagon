@@ -525,13 +525,16 @@ def test_outer_abs_reduction_preserves_source_magnitude(op, src, dst):
 
 
 @DEVICE
-def test_strided_float_magnitudes_into_uint8():
+@pytest.mark.parametrize(("op", "src"), [("absmax", "int8"), ("abssum", "float32")])
+def test_strided_magnitudes_into_uint8(op, src):
     import torch
 
-    x = torch.tensor([[-4.5, 99, 1, 99, -2, 99, 3, 99], [1, 99, -8.75, 99, 0, 99, 3, 99]])
-    kernel = tilelang.compile(_strided_row_reduction("abssum", "float32", 2, "uint8"), out_idx=1, target="hexagon")
+    dtype = getattr(torch, src)
+    x = torch.tensor([[-4.5, 99, 1, 99, -2, 99, 3, 99], [1, 99, -128, 99, 0, 99, 3, 99]], dtype=dtype)
+    kernel = tilelang.compile(_strided_row_reduction(op, src, 2, "uint8"), out_idx=1, target="hexagon")
     try:
-        torch.testing.assert_close(kernel(x), x[:, ::2].abs().int().sum(1).to(torch.uint8))
+        expected = _reference(torch, x[:, ::2].int(), op, 1)
+        torch.testing.assert_close(kernel(x), expected.to(torch.uint8))
     finally:
         kernel.adapter.close()
 

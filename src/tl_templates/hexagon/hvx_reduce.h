@@ -187,8 +187,8 @@ constexpr int tl_reduce_step_regs = sizeof(S) > sizeof(A)
 // Non-saturating integer abs leaves the signed minimum's magnitude in the
 // high bit. Its lanes must be interpreted as unsigned before widening.
 template <typename S> TL_DEVICE HVX_Vector tl_reduce_magnitude(HVX_Vector v) {
-  return tl_hvx_bitcast<HVX_Vector>(tl_reduce_operand<TL_REDUCE_ABSMAX, S>(
-      tl_hvx_bitcast<tl_hvx_reg<S>>(v)));
+  return tl_hvx_bitcast<HVX_Vector>(
+      tl_reduce_operand<TL_REDUCE_ABSMAX, S>(tl_hvx_bitcast<tl_hvx_reg<S>>(v)));
 }
 
 // Sum every four adjacent unsigned bytes into a word.
