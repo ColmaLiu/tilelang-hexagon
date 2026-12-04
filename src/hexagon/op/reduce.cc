@@ -284,6 +284,10 @@ private:
          Store({}, BufferLoad(res_, {0}))});
     for (int d = ndim_ - 2; d >= 0; --d)
       body = Loop(vars_[d], Extent(d), ForKind::kSerial, body);
+    // Let clang keep tiny strided tiles in registers across the output rows.
+    // The unroll pass counts the whole nest and leaves larger tiles looped.
+    body =
+        AttrStmt(Integer(0), "pragma_auto_unroll_max_step", Integer(16), body);
     return SeqStmt({AllocBuffer(res_), body});
   }
 
