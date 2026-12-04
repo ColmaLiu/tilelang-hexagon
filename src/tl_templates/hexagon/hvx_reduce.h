@@ -187,18 +187,8 @@ constexpr int tl_reduce_step_regs = sizeof(S) > sizeof(A)
 // Non-saturating integer abs leaves the signed minimum's magnitude in the
 // high bit. Its lanes must be interpreted as unsigned before widening.
 template <typename S> TL_DEVICE HVX_Vector tl_reduce_magnitude(HVX_Vector v) {
-  if constexpr (std::is_unsigned_v<S>) {
-    return v;
-  } else if constexpr (tl_reduce_is_float<S>) {
-    constexpr int mask = sizeof(S) == 4 ? 0x7fffffff : 0x7fff7fff;
-    return Q6_V_vand_VV(v, Q6_V_vsplat_R(mask));
-  } else if constexpr (sizeof(S) == 1) {
-    return Q6_Vb_vabs_Vb(v);
-  } else if constexpr (sizeof(S) == 2) {
-    return Q6_Vh_vabs_Vh(v);
-  } else {
-    return Q6_Vw_vabs_Vw(v);
-  }
+  return tl_hvx_bitcast<HVX_Vector>(tl_reduce_operand<TL_REDUCE_ABSMAX, S>(
+      tl_hvx_bitcast<tl_hvx_reg<S>>(v)));
 }
 
 // Sum every four adjacent unsigned bytes into a word.
