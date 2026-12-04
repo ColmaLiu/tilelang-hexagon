@@ -335,6 +335,21 @@ TL_DEVICE HVX_Vector tl_reduce_load_padded(const void *p, int bytes,
 // take a value that leaves the result unchanged.
 template <int K, typename A, typename S, bool Aligned>
 TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
+#if defined(__HVX__) && (__HVX_ARCH__ == 73 || __HVX_ARCH__ == 75) &&          \
+    __HVX_LENGTH__ == 128
+  // The only live half converts directly to an unsigned lane. Its natural
+  // alignment keeps the element in one source register.
+  if constexpr (std::is_same_v<S, half> && std::is_unsigned_v<A> &&
+                tl_reduce_is_abs<K>) {
+    if (rem == 1) {
+      HVX_Vector v = tl_hvx_load_window<sizeof(S), true>(p);
+      v = tl_hvx_trunc_half_magnitude(v);
+      constexpr int bytes = sizeof(A) < sizeof(S) ? sizeof(A) : sizeof(S);
+      return tl_hvx_bitcast<tl_hvx_reg<A>>(
+          Q6_V_vmux_QVV(Q6_Q_vsetq2_R(bytes), v, Q6_V_vzero()));
+    }
+  }
+#endif
   // In the abs reductions, 0 (whose absolute value is the identity).
   tl_hvx_reg<S> pad;
   if constexpr (tl_reduce_is_abs<K>) {
