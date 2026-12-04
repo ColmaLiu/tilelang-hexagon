@@ -288,6 +288,7 @@ private:
     // The unroll pass counts the whole nest and leaves larger tiles looped.
     body =
         AttrStmt(Integer(0), "pragma_auto_unroll_max_step", Integer(16), body);
+    body = AttrStmt(Integer(0), "pragma_unroll_explicit", Bool(true), body);
     return SeqStmt({AllocBuffer(res_), body});
   }
 
