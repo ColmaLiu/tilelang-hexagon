@@ -782,9 +782,10 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
 // Gather the selected lanes of one aligned scalar register pair. Convert each
 // magnitude to the accumulator width before the horizontal reduction.
 template <int K, typename A, int Stride, typename S>
-TL_DEVICE A tl_reduce_strided_word(const S *p) {
-  uint64_t word;
-  __builtin_memcpy(&word, __builtin_assume_aligned(p, 8), 8);
+TL_DEVICE A tl_reduce_strided_word(const S *p,
+                                   int bytes = 8 - (Stride - 1) * sizeof(S)) {
+  uint64_t word = 0;
+  __builtin_memcpy(&word, __builtin_assume_aligned(p, 8), bytes);
   if constexpr (tl_reduce_is_abs<K> && std::is_signed_v<S>) {
     if constexpr (sizeof(S) == 1)
       word = Q6_P_vabsdiffb_PP(word, 0);
@@ -816,7 +817,7 @@ TL_DEVICE void tl_reduce_strided_rows(D *dst, const S *src, int rows, int cols,
     int c = 0;
     for (int g = 0; g < groups; ++g, c += group) {
       A part = tl_reduce_strided_word<K, A, Stride>(
-          row + static_cast<int64_t>(c) * Stride);
+          row + static_cast<int64_t>(c) * Stride, 8);
       value = tl_reduce_combine<K>(value, part);
     }
     for (; c < cols; ++c) {

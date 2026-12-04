@@ -221,9 +221,24 @@ private:
     bool packed = col_stride != 1;
     if (packed) {
       int group = 8 / (col_stride * src_t_.bytes());
-      PrimExpr readable_cols = cols - cast(cols.dtype(), rows == 1);
-      if (!RowsAligned(first, src_stride, 8) ||
-          analyzer->CanProve(readable_cols < group))
+      if (!RowsAligned(first, src_stride, 8))
+        return ScalarRowReduce();
+      if (analyzer->CanProveEqual(cols, group) &&
+          analyzer->CanProveEqual(rows, 1)) {
+        // A single result can be stored directly, allowing its storage to
+        // reuse the input. Read only through the last selected element.
+        PrimExpr ptr =
+            Call(DataType::Handle(), builtin::address_of(), {Source(0)});
+        Stmt body =
+            Store({}, Call(acc_t_, hexagon_reduce_strided_word(),
+                           {StringImm(KindName()), TypeAnnotation(acc_t_),
+                            StringImm(std::to_string(col_stride)), ptr}));
+        for (int d = ndim_ - 2; d >= 0; --d)
+          body = Loop(vars_[d], Extent(d), ForKind::kSerial, body);
+        return body;
+      }
+      if (analyzer->CanProve(cols < group) ||
+          (IsLocalBuffer(op_.src) && analyzer->CanProveEqual(cols, group)))
         return ScalarRowReduce();
     }
     std::string access = packed ? std::to_string(col_stride)

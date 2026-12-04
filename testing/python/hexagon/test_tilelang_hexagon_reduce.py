@@ -71,16 +71,17 @@ def test_rows_of_any_length_use_the_same_call():
     )
 
 
-def _strided_row_reduction(op, dtype, column_stride, dst_dtype="float32"):
+def _strided_row_reduction(op, dtype, column_stride, dst_dtype="float32", rows=2):
     pitch = max(8, 4 * column_stride)
+    width = 3 * column_stride + 1 if rows == 1 else pitch
 
     @T.prim_func
-    def kernel(a: T.Tensor((2, pitch), dtype), out: T.Tensor((2,), dst_dtype)):
+    def kernel(a: T.Tensor((rows, width), dtype), out: T.Tensor((rows,), dst_dtype)):
         with T.Kernel(1):
-            storage = T.alloc_shared((2, pitch), dtype)
+            storage = T.alloc_shared((rows, width), dtype)
             T.copy(a, storage)
-            src = T.StridedTensor((2, 4), (pitch, column_stride), dtype, data=storage.data)
-            dst = T.alloc_shared((2,), dst_dtype)
+            src = T.StridedTensor((rows, 4), (pitch, column_stride), dtype, data=storage.data)
+            dst = T.alloc_shared((rows,), dst_dtype)
             getattr(T, f"reduce_{op}")(src, dst, dim=1)
             T.copy(dst, out)
 
@@ -530,19 +531,27 @@ def test_outer_abs_reduction_preserves_source_magnitude(op, src, dst):
 
 @DEVICE
 @pytest.mark.parametrize(
-    ("op", "src", "dst", "stride"),
-    [("absmax", "int8", "uint8", 2), ("abssum", "float32", "uint8", 2), ("abssum", "int16", "uint32", 2), ("abssum", "uint8", "int16", 4)],
+    ("op", "src", "dst", "stride", "rows"),
+    [
+        ("absmax", "int8", "uint8", 2, 1),
+        ("absmax", "int8", "uint8", 2, 2),
+        ("abssum", "float32", "uint8", 2, 2),
+        ("abssum", "int16", "uint32", 2, 2),
+        ("abssum", "uint8", "int16", 4, 2),
+    ],
 )
-def test_strided_magnitudes(op, src, dst, stride):
+def test_strided_magnitudes(op, src, dst, stride, rows):
     import torch
 
     dtype = getattr(torch, src)
-    x = torch.full((2, 4 * stride), 99, dtype=dtype)
+    # The one-row allocation ends exactly at its last selected element.
+    width = 3 * stride + 1 if rows == 1 else 4 * stride
+    x = torch.full((rows, width), 99, dtype=dtype)
     values = [[-4.5, 1, -2, 3], [1, -128, 0, 3]] if src != "uint8" else [[255, 1, 250, 3], [0, 2, 0, 4]]
     if src == "int16":
         values[1][1] = -32768
-    x[:, ::stride] = torch.tensor(values, dtype=dtype)
-    kernel = tilelang.compile(_strided_row_reduction(op, src, stride, dst), out_idx=1, target="hexagon")
+    x[:, ::stride] = torch.tensor(values[:rows], dtype=dtype)
+    kernel = tilelang.compile(_strided_row_reduction(op, src, stride, dst, rows), out_idx=1, target="hexagon")
     try:
         expected = _reference(torch, x[:, ::stride].int(), op, 1)
         torch.testing.assert_close(kernel(x), expected.to(getattr(torch, dst)))
