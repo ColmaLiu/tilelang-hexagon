@@ -219,8 +219,13 @@ private:
     BufferLoad first =
         Downcast<BufferLoad>(Source(make_zero(DataType::Int(32)), first_row));
     bool packed = col_stride != 1;
-    if (packed && !RowsAligned(first, src_stride, 8))
-      return ScalarRowReduce();
+    if (packed) {
+      int group = 8 / (col_stride * src_t_.bytes());
+      PrimExpr readable_cols = cols - cast(cols.dtype(), rows == 1);
+      if (!RowsAligned(first, src_stride, 8) ||
+          analyzer->CanProve(readable_cols < group))
+        return ScalarRowReduce();
+    }
     std::string access = packed ? std::to_string(col_stride)
                          : RowsAligned(first, src_stride) ? "true"
                                                           : "false";

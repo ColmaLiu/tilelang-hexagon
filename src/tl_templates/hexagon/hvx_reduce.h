@@ -15,7 +15,6 @@
 
 #include <limits>
 #include <type_traits>
-#include <utility>
 
 #ifndef TL_DEVICE
 #define TL_DEVICE static inline __attribute__((always_inline))
@@ -754,9 +753,16 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
   // A byte result only needs the low byte of each sum. Wider integer
   // results use vrmpy's word lanes and truncate once at the store.
   using ByteSum = std::conditional_t<sizeof(A) == 1, uint8_t, uint32_t>;
+  // Half magnitudes convert in halfword lanes. Keep them there for the
+  // reduction and narrow an eight-bit result once at the store.
+  constexpr bool half_byte_result = tl_reduce_is_abs<K> &&
+                                    std::is_same_v<S, half> &&
+                                    std::is_same_v<A, uint8_t>;
+  using Lane = std::conditional_t<half_byte_result, uint16_t,
+                                  std::conditional_t<narrow_max, uint8_t, A>>;
   using Acc =
       std::conditional_t<tl_reduce_byte_sum<K, S> && std::is_integral_v<A>,
-                         ByteSum, std::conditional_t<narrow_max, uint8_t, A>>;
+                         ByteSum, Lane>;
   constexpr int L = tl_hvx_lanes<Acc>;
   int blocks = rows / L;
   for (int b = 0; b < blocks; ++b) {
@@ -775,19 +781,27 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
 
 // Gather the selected lanes of one aligned scalar register pair. Convert each
 // magnitude to the accumulator width before the horizontal reduction.
-template <int K, typename A, int Stride, typename S, size_t... I>
-TL_DEVICE A tl_reduce_strided_word(const S *p, std::index_sequence<I...>) {
-  tl_hvx_vec<S, 8 / sizeof(S)> word;
+template <int K, typename A, int Stride, typename S>
+TL_DEVICE A tl_reduce_strided_word(const S *p) {
+  uint64_t word;
   __builtin_memcpy(&word, __builtin_assume_aligned(p, 8), 8);
-  auto selected = __builtin_shufflevector(word, word, (Stride * I)...);
-  using U = std::make_unsigned_t<S>;
-  auto magnitudes = tl_hvx_bitcast<tl_hvx_vec<U, sizeof...(I)>>(
-      tl_reduce_operand<K, S>(selected));
-  auto lanes = __builtin_convertvector(magnitudes, tl_hvx_vec<A, sizeof...(I)>);
-  if constexpr (K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM)
-    return __builtin_reduce_add(lanes);
-  else
-    return __builtin_reduce_max(lanes);
+  if constexpr (tl_reduce_is_abs<K> && std::is_signed_v<S>) {
+    if constexpr (sizeof(S) == 1)
+      word = Q6_P_vabsdiffb_PP(word, 0);
+    else
+      word = Q6_P_vabsdiffh_PP(word, 0);
+  }
+  if constexpr (sizeof(S) * Stride == 4) {
+    using U = std::make_unsigned_t<S>;
+    return tl_reduce_combine<K>(A(U(word)), A(U(word >> 32)));
+  } else {
+    // Each selected byte now occupies one nonnegative halfword.
+    word &= 0x00ff00ff00ff00ffULL;
+    if constexpr (K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM)
+      return Q6_R_vraddh_PP(word, 0);
+    else
+      return static_cast<uint16_t>(Q6_P_vrmaxh_PR(0, word, 0));
+  }
 }
 
 template <int K, typename A, int Stride, typename D, typename S>
@@ -796,19 +810,13 @@ TL_DEVICE void tl_reduce_strided_rows(D *dst, const S *src, int rows, int cols,
                                       bool clear) {
   constexpr int group = 8 / (sizeof(S) * Stride);
   using U = std::make_unsigned_t<S>;
-  for (int r = 0; r < rows; ++r) {
+  auto reduce_row = [&](int r, int groups) __attribute__((always_inline)) {
     const S *row = src + static_cast<int64_t>(r) * src_stride;
     A value = 0;
     int c = 0;
-    // Only load complete words within the known source span. The next row
-    // can cover the gap after the final logical element of a non-final row.
-    bool next_row =
-        r + 1 < rows && src_stride >= static_cast<int64_t>(cols) * Stride;
-    int groups = cols > 0 ? (cols - !next_row) / group : 0;
     for (int g = 0; g < groups; ++g, c += group) {
       A part = tl_reduce_strided_word<K, A, Stride>(
-          row + static_cast<int64_t>(c) * Stride,
-          std::make_index_sequence<group>{});
+          row + static_cast<int64_t>(c) * Stride);
       value = tl_reduce_combine<K>(value, part);
     }
     for (; c < cols; ++c) {
@@ -819,5 +827,15 @@ TL_DEVICE void tl_reduce_strided_rows(D *dst, const S *src, int rows, int cols,
     D &out = dst[static_cast<int64_t>(r) * dst_stride];
     out = static_cast<D>(
         clear ? value : tl_reduce_combine<K>(static_cast<A>(out), value));
+  };
+  if (rows > 0) {
+    // A following row can cover the gap after the last logical element.
+    // Leave that group to the scalar loop at the end of the known span.
+    int bounded = cols > 0 ? (cols - 1) / group : 0;
+    int whole = src_stride >= static_cast<int64_t>(cols) * Stride ? cols / group
+                                                                  : bounded;
+    for (int r = 0; r + 1 < rows; ++r)
+      reduce_row(r, whole);
+    reduce_row(rows - 1, bounded);
   }
 }

@@ -531,7 +531,7 @@ def test_outer_abs_reduction_preserves_source_magnitude(op, src, dst):
 @DEVICE
 @pytest.mark.parametrize(
     ("op", "src", "dst", "stride"),
-    [("absmax", "int8", "uint8", 2), ("abssum", "float32", "uint8", 2), ("abssum", "int16", "uint32", 2), ("abssum", "uint8", "uint16", 4)],
+    [("absmax", "int8", "uint8", 2), ("abssum", "float32", "uint8", 2), ("abssum", "int16", "uint32", 2), ("abssum", "uint8", "int16", 4)],
 )
 def test_strided_magnitudes(op, src, dst, stride):
     import torch
