@@ -299,15 +299,8 @@ tl_reduce_step_value(const HVX_Vector (&src)[tl_reduce_step_regs<A, S>]) {
     } else {
       __builtin_memcpy(&x, src, sizeof(x));
     }
-    tl_hvx_vec<A, E> y;
-    if constexpr (sizeof(S) == 1 && std::is_same_v<A, float>) {
-      // Widen bytes to words and convert one HVX register at a time. A
-      // 128-lane byte-to-float cast is costly for Hexagon instruction
-      // selection.
-      y = vec_type<A, E>(vec_type<S, E>(x)).v;
-    } else {
-      y = __builtin_convertvector(x, tl_hvx_vec<A, E>);
-    }
+    // Use the same target-aware lane conversion as an explicit vector cast.
+    const auto y = vec_type<A, E>(vec_type<SourceLane, E>(x)).v;
     tl_hvx_reg<A> acc;
     __builtin_memcpy(&acc, &y, 128);
     acc = tl_reduce_operand<K, A>(acc);

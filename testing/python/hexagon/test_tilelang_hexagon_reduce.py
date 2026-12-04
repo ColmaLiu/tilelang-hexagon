@@ -486,14 +486,16 @@ def test_int32_reduces_into_int8(op):
 
 
 @DEVICE
-def test_float_absmax_into_uint8():
+@pytest.mark.parametrize("src", ["float16", "float32"])
+def test_float_absmax_into_uint8(src):
     import torch
 
-    values = torch.zeros((4, 128), dtype=torch.float32)
-    # Put each row's maximum magnitude in a different source register.
+    dtype = getattr(torch, src)
+    values = torch.zeros((4, 128), dtype=dtype)
+    # Spread maxima across the input registers and exercise truncation.
     rows = torch.arange(4)
-    values[rows, rows * 32] = torch.tensor([-4.0, -5.0, -6.0, -7.0])
-    kernel = tilelang.compile(_make("absmax", (4, 128), 1, "float32", "uint8"), out_idx=[2], target="hexagon")
+    values[rows, rows * 32] = torch.tensor([-4.75, -5.75, -6.75, -7.75], dtype=dtype)
+    kernel = tilelang.compile(_make("absmax", (4, 128), 1, src, "uint8"), out_idx=[2], target="hexagon")
     try:
         expected = torch.tensor([4, 5, 6, 7], dtype=torch.uint8)
         torch.testing.assert_close(kernel(values, torch.zeros(4, dtype=torch.uint8)), expected, rtol=0, atol=0)
