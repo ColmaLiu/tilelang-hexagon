@@ -72,12 +72,14 @@ def test_rows_of_any_length_use_the_same_call():
 
 
 def _strided_row_reduction(op, dtype, column_stride, dst_dtype="float32"):
+    pitch = max(8, 4 * column_stride)
+
     @T.prim_func
-    def kernel(a: T.Tensor((2, 8), dtype), out: T.Tensor((2,), dst_dtype)):
+    def kernel(a: T.Tensor((2, pitch), dtype), out: T.Tensor((2,), dst_dtype)):
         with T.Kernel(1):
-            storage = T.alloc_shared((2, 8), dtype)
+            storage = T.alloc_shared((2, pitch), dtype)
             T.copy(a, storage)
-            src = T.StridedTensor((2, 4), (8, column_stride), dtype, data=storage.data)
+            src = T.StridedTensor((2, 4), (pitch, column_stride), dtype, data=storage.data)
             dst = T.alloc_shared((2,), dst_dtype)
             getattr(T, f"reduce_{op}")(src, dst, dim=1)
             T.copy(dst, out)
@@ -527,16 +529,23 @@ def test_outer_abs_reduction_preserves_source_magnitude(op, src, dst):
 
 
 @DEVICE
-@pytest.mark.parametrize(("op", "src"), [("absmax", "int8"), ("abssum", "float32")])
-def test_strided_magnitudes_into_uint8(op, src):
+@pytest.mark.parametrize(
+    ("op", "src", "dst", "stride"),
+    [("absmax", "int8", "uint8", 2), ("abssum", "float32", "uint8", 2), ("abssum", "int16", "uint32", 2), ("abssum", "uint8", "uint16", 4)],
+)
+def test_strided_magnitudes(op, src, dst, stride):
     import torch
 
     dtype = getattr(torch, src)
-    x = torch.tensor([[-4.5, 99, 1, 99, -2, 99, 3, 99], [1, 99, -128, 99, 0, 99, 3, 99]], dtype=dtype)
-    kernel = tilelang.compile(_strided_row_reduction(op, src, 2, "uint8"), out_idx=1, target="hexagon")
+    x = torch.full((2, 4 * stride), 99, dtype=dtype)
+    values = [[-4.5, 1, -2, 3], [1, -128, 0, 3]] if src != "uint8" else [[255, 1, 250, 3], [0, 2, 0, 4]]
+    if src == "int16":
+        values[1][1] = -32768
+    x[:, ::stride] = torch.tensor(values, dtype=dtype)
+    kernel = tilelang.compile(_strided_row_reduction(op, src, stride, dst), out_idx=1, target="hexagon")
     try:
-        expected = _reference(torch, x[:, ::2].int(), op, 1)
-        torch.testing.assert_close(kernel(x), expected.to(torch.uint8))
+        expected = _reference(torch, x[:, ::stride].int(), op, 1)
+        torch.testing.assert_close(kernel(x), expected.to(getattr(torch, dst)))
     finally:
         kernel.adapter.close()
 

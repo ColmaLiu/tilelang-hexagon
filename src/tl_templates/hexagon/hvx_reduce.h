@@ -15,6 +15,7 @@
 
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 #ifndef TL_DEVICE
 #define TL_DEVICE static inline __attribute__((always_inline))
@@ -154,8 +155,7 @@ template <int K, typename T> TL_DEVICE tl_hvx_reg<T> tl_reduce_identity() {
 
 // A register of source values as operands: absolute values in the abs
 // reductions.
-template <int K, typename A>
-TL_DEVICE tl_hvx_reg<A> tl_reduce_operand(tl_hvx_reg<A> x) {
+template <int K, typename A, typename V> TL_DEVICE V tl_reduce_operand(V x) {
   if constexpr (!tl_reduce_is_abs<K> || std::is_unsigned_v<A>) {
     return x;
   } else if constexpr (tl_reduce_is_float<A>) {
@@ -770,5 +770,54 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
         src + blocks * L * src_stride, src_stride, cols, n);
     tl_reduce_store<K, Acc>(dst + blocks * L * dst_stride, dst_stride, v, n,
                             clear);
+  }
+}
+
+// Gather the selected lanes of one aligned scalar register pair. Convert each
+// magnitude to the accumulator width before the horizontal reduction.
+template <int K, typename A, int Stride, typename S, size_t... I>
+TL_DEVICE A tl_reduce_strided_word(const S *p, std::index_sequence<I...>) {
+  tl_hvx_vec<S, 8 / sizeof(S)> word;
+  __builtin_memcpy(&word, __builtin_assume_aligned(p, 8), 8);
+  auto selected = __builtin_shufflevector(word, word, (Stride * I)...);
+  using U = std::make_unsigned_t<S>;
+  auto magnitudes = tl_hvx_bitcast<tl_hvx_vec<U, sizeof...(I)>>(
+      tl_reduce_operand<K, S>(selected));
+  auto lanes = __builtin_convertvector(magnitudes, tl_hvx_vec<A, sizeof...(I)>);
+  if constexpr (K == TL_REDUCE_SUM || K == TL_REDUCE_ABSSUM)
+    return __builtin_reduce_add(lanes);
+  else
+    return __builtin_reduce_max(lanes);
+}
+
+template <int K, typename A, int Stride, typename D, typename S>
+TL_DEVICE void tl_reduce_strided_rows(D *dst, const S *src, int rows, int cols,
+                                      int src_stride, int dst_stride,
+                                      bool clear) {
+  constexpr int group = 8 / (sizeof(S) * Stride);
+  using U = std::make_unsigned_t<S>;
+  for (int r = 0; r < rows; ++r) {
+    const S *row = src + static_cast<int64_t>(r) * src_stride;
+    A value = 0;
+    int c = 0;
+    // Only load complete words within the known source span. The next row
+    // can cover the gap after the final logical element of a non-final row.
+    bool next_row =
+        r + 1 < rows && src_stride >= static_cast<int64_t>(cols) * Stride;
+    int groups = cols > 0 ? (cols - !next_row) / group : 0;
+    for (int g = 0; g < groups; ++g, c += group) {
+      A part = tl_reduce_strided_word<K, A, Stride>(
+          row + static_cast<int64_t>(c) * Stride,
+          std::make_index_sequence<group>{});
+      value = tl_reduce_combine<K>(value, part);
+    }
+    for (; c < cols; ++c) {
+      S x = row[static_cast<int64_t>(c) * Stride];
+      A v = static_cast<U>(tl_reduce_operand<K, S>(x));
+      value = tl_reduce_combine<K>(value, v);
+    }
+    D &out = dst[static_cast<int64_t>(r) * dst_stride];
+    out = static_cast<D>(
+        clear ? value : tl_reduce_combine<K>(static_cast<A>(out), value));
   }
 }

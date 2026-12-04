@@ -84,6 +84,11 @@ TIR_DEFINE_TL_BUILTIN(hexagon_reduce_rows)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+TIR_DEFINE_TL_BUILTIN(hexagon_reduce_strided_rows)
+    .set_num_inputs(10)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
 TIR_DEFINE_TL_BUILTIN(hexagon_crouton_reduce)
     .set_num_inputs(10)
     .set_attr<TCallEffectKind>("TCallEffectKind",
