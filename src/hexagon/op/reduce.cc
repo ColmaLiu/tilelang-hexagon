@@ -225,7 +225,8 @@ private:
     Optional<Layout> layout = layout_map_.Get(op_.src);
     const auto *crouton =
         layout ? layout.value().as<CroutonLayoutNode>() : nullptr;
-    if (!crouton || ndim_ != 2 || !RowMajor(op_.dst, layout_map_))
+    if (!crouton || ndim_ != 2 || src_t_ != DataType::Float(16) ||
+        !acc_t_.is_float() || !RowMajor(op_.dst, layout_map_))
       return std::nullopt;
     arith::Analyzer analyzer;
     for (int d = 0; d < ndim_; ++d) {
@@ -402,19 +403,27 @@ private:
     return As(acc_t_, backend::reduce::MakeInitValue(op_));
   }
 
-  PrimExpr Abs(PrimExpr x) const {
+  // Unsigned accumulators need the source magnitude before conversion. Work
+  // in unsigned source width when negating so INT_MIN widens correctly.
+  PrimExpr AbsOperand(DataType acc, PrimExpr x) const {
+    if (!acc.is_uint())
+      x = As(acc, x);
     if (x.dtype().is_float())
       return Call(x.dtype(), hexagon_fabs(), {x});
     if (x.dtype().is_uint())
       return x;
-    return Max(x, make_zero(x.dtype()) - x);
+    if (acc.is_uint()) {
+      PrimExpr bits = As(DataType::UInt(x.dtype().bits()), x);
+      return Select(x < make_zero(x.dtype()), -bits, bits);
+    }
+    return Max(x, -x);
   }
 
   // An accumulator with one source element.
   PrimExpr Accumulate(PrimExpr acc, PrimExpr x) const {
-    x = As(acc.dtype(), std::move(x));
     if (op_.type->IsAbsSum() || op_.type->IsAbsMax())
-      x = Abs(x);
+      x = AbsOperand(acc.dtype(), x);
+    x = As(acc.dtype(), x);
     return Combine(std::move(acc), std::move(x));
   }
 

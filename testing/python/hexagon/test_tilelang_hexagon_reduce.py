@@ -71,14 +71,14 @@ def test_rows_of_any_length_use_the_same_call():
     )
 
 
-def _strided_row_reduction(op, dtype, column_stride):
+def _strided_row_reduction(op, dtype, column_stride, dst_dtype="float32"):
     @T.prim_func
-    def kernel(a: T.Tensor((2, 8), dtype), out: T.Tensor((2,), "float32")):
+    def kernel(a: T.Tensor((2, 8), dtype), out: T.Tensor((2,), dst_dtype)):
         with T.Kernel(1):
             storage = T.alloc_shared((2, 8), dtype)
             T.copy(a, storage)
             src = T.StridedTensor((2, 4), (8, column_stride), dtype, data=storage.data)
-            dst = T.alloc_shared((2,), "float32")
+            dst = T.alloc_shared((2,), dst_dtype)
             getattr(T, f"reduce_{op}")(src, dst, dim=1)
             T.copy(dst, out)
 
@@ -502,6 +502,62 @@ def test_float_absmax_into_uint8():
 
 
 @DEVICE
+@pytest.mark.parametrize(("op", "src", "dst"), [("absmax", "int8", "uint8"), ("abssum", "int8", "uint32"), ("absmax", "int32", "uint32")])
+def test_unsigned_outer_abs_reduction(op, src, dst):
+    import torch
+
+    # 129 outputs exercise both a vector block and its scalar tail.
+    x = (torch.arange(4 * 129).reshape(4, 129) * 23 - 64).to(getattr(torch, src))
+    x[0, ::2] = torch.iinfo(x.dtype).min
+    seed = (torch.arange(129) * 7).to(getattr(torch, dst))
+    clear = op == "abssum"
+    kernel = tilelang.compile(_make(op, x.shape, 0, src, dst, clear), out_idx=2, target="hexagon")
+    try:
+        expected = _reference(torch, x.long(), op, 0)
+        if not clear:
+            expected = torch.maximum(expected, seed.long())
+        torch.testing.assert_close(kernel(x, seed), expected.to(seed.dtype))
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_strided_float_magnitudes_into_uint8():
+    import torch
+
+    x = torch.tensor([[-4.5, 99, 1, 99, -2, 99, 3, 99], [1, 99, -8.75, 99, 0, 99, 3, 99]])
+    kernel = tilelang.compile(_strided_row_reduction("abssum", "float32", 2, "uint8"), out_idx=1, target="hexagon")
+    try:
+        torch.testing.assert_close(kernel(x), x[:, ::2].abs().int().sum(1).to(torch.uint8))
+    finally:
+        kernel.adapter.close()
+
+
+@DEVICE
+def test_crouton_magnitudes_into_integer_accumulator():
+    import torch
+
+    from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
+
+    @T.prim_func
+    def kernel(a: T.Tensor((32, 32), "float16"), out: T.Tensor((32,), "uint8")):
+        with T.Kernel(1):
+            src = T.alloc_shared((32, 32), "float16")
+            dst = T.alloc_shared((32,), "uint8")
+            T.annotate_layout({src: make_hmx_output_layout(src)})
+            T.copy(a, src)
+            T.reduce_absmax(src, dst, dim=1)
+            T.copy(dst, out)
+
+    x = (torch.arange(1024).reshape(32, 32) % 193 - 96).half()
+    compiled = tilelang.compile(kernel, out_idx=1, target="hexagon")
+    try:
+        torch.testing.assert_close(compiled(x), x.abs().amax(dim=1).to(torch.uint8))
+    finally:
+        compiled.adapter.close()
+
+
+@DEVICE
 def test_int32_absmax_into_uint8():
     import torch
 
@@ -587,6 +643,25 @@ def test_signed_byte_minimum_value_abs_reductions_into_uint16(op, rows):
         torch.testing.assert_close(result, magnitudes, rtol=0, atol=0)
     finally:
         compiled.adapter.close()
+
+
+@DEVICE
+@pytest.mark.parametrize("op", ["sum", "abssum", "max", "absmax"])
+def test_unsigned_byte_rows(op):
+    import torch
+
+    # Cross a full output block and a partial input register; include bytes above 127.
+    x = ((torch.arange(129 * 131).reshape(129, 131) * 17) % 251).to(torch.uint8)
+    seed = (torch.arange(129) * 11).to(torch.uint8)
+    clear = op == "abssum"
+    kernel = tilelang.compile(_make(op, x.shape, 1, "uint8", "uint8", clear), out_idx=2, target="hexagon")
+    try:
+        expected = _reference(torch, x.int(), op, 1)
+        if not clear:
+            expected = _combine(torch, op, seed.int(), expected)
+        torch.testing.assert_close(kernel(x, seed), expected.to(torch.uint8))
+    finally:
+        kernel.adapter.close()
 
 
 @DEVICE

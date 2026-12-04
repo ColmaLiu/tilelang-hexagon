@@ -187,7 +187,9 @@ constexpr int tl_reduce_step_regs = sizeof(S) > sizeof(A)
 // Non-saturating integer abs leaves the signed minimum's magnitude in the
 // high bit. Its lanes must be interpreted as unsigned before widening.
 template <typename S> TL_DEVICE HVX_Vector tl_reduce_magnitude(HVX_Vector v) {
-  if constexpr (tl_reduce_is_float<S>) {
+  if constexpr (std::is_unsigned_v<S>) {
+    return v;
+  } else if constexpr (tl_reduce_is_float<S>) {
     constexpr int mask = sizeof(S) == 4 ? 0x7fffffff : 0x7fff7fff;
     return Q6_V_vand_VV(v, Q6_V_vsplat_R(mask));
   } else if constexpr (sizeof(S) == 1) {
@@ -208,10 +210,21 @@ TL_DEVICE HVX_Vector tl_reduce_accumulate_bytes(HVX_Vector acc, HVX_Vector v) {
   return Q6_Vuw_vrmpyacc_VuwVubRub(acc, v, 0x01010101);
 }
 
+// Both unsigned bytes and byte magnitudes are in [0, 255].
+template <int K, typename S>
+constexpr bool tl_reduce_byte_sum =
+    sizeof(S) == 1 &&
+    (K == TL_REDUCE_ABSSUM || (K == TL_REDUCE_SUM && std::is_unsigned_v<S>));
+
+// A signed byte magnitude can stay in byte lanes through the maximum.
+// Unsigned maxima already have suitable operands in the ordinary max tree.
+template <int K, typename S>
+constexpr bool tl_reduce_signed_byte_max =
+    K == TL_REDUCE_ABSMAX && std::is_same_v<S, int8_t>;
+
 template <int K, typename A, typename S>
 constexpr bool tl_reduce_byte_sum_to_words =
-    K == TL_REDUCE_ABSSUM && std::is_same_v<A, uint32_t> &&
-    std::is_same_v<S, int8_t>;
+    tl_reduce_byte_sum<K, S> && std::is_same_v<A, uint32_t>;
 
 // Output byte i samples input byte i * Stride modulo 128. The path back
 // through vrdelta sets the high index bits first, while the low bits
@@ -352,9 +365,9 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
   } else {
     pad = tl_reduce_identity<K, S>();
   }
-  constexpr bool aligned_byte_abs = Aligned && tl_reduce_is_abs<K> &&
-                                    std::is_unsigned_v<A> &&
-                                    std::is_same_v<S, int8_t>;
+  constexpr bool aligned_bytes =
+      Aligned && std::is_unsigned_v<A> &&
+      (tl_reduce_byte_sum<K, S> || tl_reduce_signed_byte_max<K, S>);
   const HVX_Vector pad_bits = tl_hvx_bitcast<HVX_Vector>(pad);
   HVX_Vector x[tl_reduce_step_regs<A, S>];
 #pragma clang loop unroll(full)
@@ -363,7 +376,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_load_tail(const S *p, int rem) {
     x[r] = pad_bits;
     if (valid > 0) {
       int n = valid < tl_hvx_lanes<S> ? valid : tl_hvx_lanes<S>;
-      x[r] = tl_reduce_load_padded<aligned_byte_abs>(
+      x[r] = tl_reduce_load_padded<aligned_bytes>(
           p + r * tl_hvx_lanes<S>, n * static_cast<int>(sizeof(S)), pad_bits);
     }
   }
@@ -539,8 +552,7 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_row(const S *row, int cols) {
 // Interleaving rows lets the last column folds use single-register rotates.
 template <int K, typename A, typename S>
 constexpr bool tl_reduce_interleave_rows =
-    (K == TL_REDUCE_ABSMAX && std::is_same_v<A, uint8_t> &&
-     std::is_same_v<S, int8_t>) ||
+    (tl_reduce_signed_byte_max<K, S> && std::is_same_v<A, uint8_t>) ||
     tl_reduce_byte_sum_to_words<K, A, S>;
 
 // Combine two sets of rows, halving the number of lanes per row.
@@ -651,14 +663,13 @@ TL_DEVICE tl_hvx_reg<A> tl_reduce_block(const S *src, int src_stride, int cols,
 #pragma clang loop unroll(full)
     for (int offset = 64; offset >= group_bytes; offset /= 2) {
       const HVX_Vector shifted = Q6_V_vror_VR(values, offset);
-      if constexpr (K == TL_REDUCE_ABSMAX)
+      if constexpr (tl_reduce_signed_byte_max<K, S>)
         values = Q6_Vub_vmax_VubVub(values, shifted);
       else
         values = Q6_Vw_vadd_VwVw(values, shifted);
     }
     return tl_hvx_bitcast<tl_hvx_reg<A>>(values);
-  } else if constexpr (K == TL_REDUCE_ABSSUM && std::is_same_v<S, int8_t> &&
-                       std::is_same_v<A, uint8_t> &&
+  } else if constexpr (tl_reduce_byte_sum<K, S> && std::is_same_v<A, uint8_t> &&
                        N <= tl_hvx_lanes<uint32_t>) {
     constexpr int bytes_per_row = tl_hvx_lanes<A> / N;
     return tl_hvx_bitcast<tl_hvx_reg<A>>(
@@ -698,9 +709,10 @@ TL_DEVICE void tl_reduce_store(D *dst, int dst_stride, tl_hvx_reg<A> v, int n,
   constexpr bool single_register_cast =
       sizeof(A) == sizeof(D) ||
       (sizeof(D) == 2 && (sizeof(A) == 1 || sizeof(A) == 4));
-  if constexpr (tl_reduce_is_abs<K> && std::is_unsigned_v<A> &&
-                std::is_unsigned_v<D> && sizeof(D) <= 2 &&
-                single_register_cast) {
+  if constexpr ((tl_reduce_is_abs<K> || K == TL_REDUCE_SUM ||
+                 K == TL_REDUCE_MAX) &&
+                std::is_unsigned_v<A> && std::is_unsigned_v<D> &&
+                sizeof(D) <= 2 && single_register_cast) {
     if (clear && bytes > 0 && bytes <= 128 && tl_hvx_block_offset(dst) == 0) {
       // The result fits in the low bytes of one aligned block. Convert
       // just that block and write its prefix with a single predicate.
@@ -753,14 +765,14 @@ template <int K, typename A, bool Aligned, typename D, typename S>
 TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
                                   int src_stride, int dst_stride, bool clear) {
   // Byte magnitudes fit in uint8_t. Widen the final maxima at the store.
-  constexpr bool narrow_max =
-      K == TL_REDUCE_ABSMAX && std::is_same_v<S, int8_t> &&
-      std::is_unsigned_v<A> && std::is_same_v<A, D> && sizeof(A) > sizeof(S);
+  constexpr bool narrow_max = tl_reduce_signed_byte_max<K, S> &&
+                              std::is_unsigned_v<A> && std::is_same_v<A, D> &&
+                              sizeof(A) > sizeof(S);
   // Word partial sums from vrmpy can accumulate directly. Truncating at
   // the store is equivalent to accumulating modulo the destination width.
-  constexpr bool widen_sum =
-      K == TL_REDUCE_ABSSUM && std::is_same_v<S, int8_t> &&
-      std::is_same_v<A, uint16_t> && std::is_same_v<A, D>;
+  constexpr bool widen_sum = tl_reduce_byte_sum<K, S> &&
+                             std::is_same_v<A, uint16_t> &&
+                             std::is_same_v<A, D>;
   using Acc = std::conditional_t<narrow_max, uint8_t,
                                  std::conditional_t<widen_sum, uint32_t, A>>;
   constexpr int L = tl_hvx_lanes<Acc>;
