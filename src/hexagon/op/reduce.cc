@@ -66,8 +66,10 @@ PrimExpr As(DataType t, PrimExpr e) {
 
 DataType AccType(const ReduceOpNode &op) {
   DataType dst = op.dst->dtype;
-  if (!dst.is_float())
-    return dst;
+  if (!dst.is_float()) {
+    // Integer sums of magnitudes wrap at the output width for either sign.
+    return op.type->IsAbsSum() ? DataType::UInt(dst.bits()) : dst;
+  }
   bool exact = !op.type->IsSum() && !op.type->IsAbsSum();
   if (exact && op.src->dtype == DataType::Float(16) &&
       (op.clear || dst == DataType::Float(16)))

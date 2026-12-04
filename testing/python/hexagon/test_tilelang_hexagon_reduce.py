@@ -502,8 +502,11 @@ def test_float_absmax_into_uint8():
 
 
 @DEVICE
-@pytest.mark.parametrize(("op", "src", "dst"), [("absmax", "int8", "uint8"), ("abssum", "int8", "uint32"), ("absmax", "int32", "uint32")])
-def test_unsigned_outer_abs_reduction(op, src, dst):
+@pytest.mark.parametrize(
+    ("op", "src", "dst"),
+    [("absmax", "int8", "uint8"), ("abssum", "int8", "uint32"), ("absmax", "int32", "uint32"), ("abssum", "uint8", "int8")],
+)
+def test_outer_abs_reduction_preserves_source_magnitude(op, src, dst):
     import torch
 
     # 129 outputs exercise both a vector block and its scalar tail.
@@ -646,20 +649,20 @@ def test_signed_byte_minimum_value_abs_reductions_into_uint16(op, rows):
 
 
 @DEVICE
-@pytest.mark.parametrize("op", ["sum", "abssum", "max", "absmax"])
-def test_unsigned_byte_rows(op):
+@pytest.mark.parametrize(("op", "dst"), [("sum", "int32"), ("abssum", "int8"), ("max", "uint8"), ("absmax", "uint8"), ("sum", "uint8")])
+def test_unsigned_byte_rows(op, dst):
     import torch
 
     # Cross a full output block and a partial input register; include bytes above 127.
     x = ((torch.arange(129 * 131).reshape(129, 131) * 17) % 251).to(torch.uint8)
-    seed = (torch.arange(129) * 11).to(torch.uint8)
+    seed = (torch.arange(129) * 11).to(getattr(torch, dst))
     clear = op == "abssum"
-    kernel = tilelang.compile(_make(op, x.shape, 1, "uint8", "uint8", clear), out_idx=2, target="hexagon")
+    kernel = tilelang.compile(_make(op, x.shape, 1, "uint8", dst, clear), out_idx=2, target="hexagon")
     try:
         expected = _reference(torch, x.int(), op, 1)
         if not clear:
             expected = _combine(torch, op, seed.int(), expected)
-        torch.testing.assert_close(kernel(x, seed), expected.to(torch.uint8))
+        torch.testing.assert_close(kernel(x, seed), expected.to(seed.dtype))
     finally:
         kernel.adapter.close()
 

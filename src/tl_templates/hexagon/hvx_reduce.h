@@ -768,13 +768,12 @@ TL_DEVICE void tl_hvx_reduce_rows(D *dst, const S *src, int rows, int cols,
   constexpr bool narrow_max = tl_reduce_signed_byte_max<K, S> &&
                               std::is_unsigned_v<A> && std::is_same_v<A, D> &&
                               sizeof(A) > sizeof(S);
-  // Word partial sums from vrmpy can accumulate directly. Truncating at
-  // the store is equivalent to accumulating modulo the destination width.
-  constexpr bool widen_sum = tl_reduce_byte_sum<K, S> &&
-                             std::is_same_v<A, uint16_t> &&
-                             std::is_same_v<A, D>;
-  using Acc = std::conditional_t<narrow_max, uint8_t,
-                                 std::conditional_t<widen_sum, uint32_t, A>>;
+  // A byte result only needs the low byte of each sum. Wider integer
+  // results use vrmpy's word lanes and truncate once at the store.
+  using ByteSum = std::conditional_t<sizeof(A) == 1, uint8_t, uint32_t>;
+  using Acc =
+      std::conditional_t<tl_reduce_byte_sum<K, S> && std::is_integral_v<A>,
+                         ByteSum, std::conditional_t<narrow_max, uint8_t, A>>;
   constexpr int L = tl_hvx_lanes<Acc>;
   int blocks = rows / L;
   for (int b = 0; b < blocks; ++b) {
