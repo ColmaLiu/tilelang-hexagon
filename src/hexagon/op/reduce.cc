@@ -404,7 +404,8 @@ private:
   }
 
   // Unsigned accumulators need the source magnitude before conversion. Work
-  // in unsigned source width when negating so INT_MIN widens correctly.
+  // in unsigned words so INT_MIN is representable and subword subtraction
+  // cannot be promoted to signed int by the C++ backend.
   PrimExpr AbsOperand(DataType acc, PrimExpr x) const {
     if (!acc.is_uint())
       x = As(acc, x);
@@ -413,7 +414,7 @@ private:
     if (x.dtype().is_uint())
       return x;
     if (acc.is_uint()) {
-      PrimExpr bits = As(DataType::UInt(x.dtype().bits()), x);
+      PrimExpr bits = As(DataType::UInt(32), x);
       return Select(x < make_zero(x.dtype()), -bits, bits);
     }
     return Max(x, -x);
