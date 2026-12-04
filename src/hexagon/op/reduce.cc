@@ -225,17 +225,18 @@ private:
         return ScalarRowReduce();
       if (analyzer->CanProveEqual(cols, group) &&
           analyzer->CanProveEqual(rows, 1)) {
-        // A single result can be stored directly, allowing its storage to
-        // reuse the input. Read only through the last selected element.
+        // End the source lifetime before storing the result, so the VTCM
+        // planner can reuse its storage. Read through the last selected lane.
         PrimExpr ptr =
             Call(DataType::Handle(), builtin::address_of(), {Source(0)});
-        Stmt body =
-            Store({}, Call(acc_t_, hexagon_reduce_strided_word(),
-                           {StringImm(KindName()), TypeAnnotation(acc_t_),
-                            StringImm(std::to_string(col_stride)), ptr}));
+        PrimExpr word = Call(acc_t_, hexagon_reduce_strided_word(),
+                             {StringImm(KindName()), TypeAnnotation(acc_t_),
+                              StringImm(std::to_string(col_stride)), ptr});
+        Stmt body = SeqStmt(
+            {BufferStore(res_, word, {0}), Store({}, BufferLoad(res_, {0}))});
         for (int d = ndim_ - 2; d >= 0; --d)
           body = Loop(vars_[d], Extent(d), ForKind::kSerial, body);
-        return body;
+        return SeqStmt({AllocBuffer(res_), body});
       }
       if (analyzer->CanProve(cols < group) ||
           (IsLocalBuffer(op_.src) && analyzer->CanProveEqual(cols, group)))
