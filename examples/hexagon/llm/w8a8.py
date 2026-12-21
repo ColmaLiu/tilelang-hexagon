@@ -2,6 +2,9 @@
 
 import numpy as np
 
+# First binary16 input with sigmoid(x) >= 2**-14, just above -log(16383).
+SIGMOID_MIN_INPUT = -9.703125
+
 KINDS = frozenset(("conv.in_proj", "attn.qkv", "out_proj", "ffn.w13", "ffn.w2"))
 
 
@@ -15,7 +18,8 @@ def projection_kinds(value):
 
 
 def validate_q4(header):
-    for name in sorted(KINDS):
+    kinds = KINDS if header.get("config", {}).get("tied", True) else KINDS - {"conv.in_proj"}
+    for name in sorted(kinds):
         quant = header["quant"].get(name, {})
         if (quant.get("bits"), quant.get("group")) != (4, 64):
             raise ValueError(f"Q4 prefill requires signed int4 with 64-column groups for {name}")
