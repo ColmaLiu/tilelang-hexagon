@@ -140,15 +140,13 @@ def test_qwen3_tensor_parallel_8b_lowers(profile):
 def test_qwen3_streamed_8b_plan():
     c = _wide(36)
     header = _header(c)
-    parts, plan = stages.plan_qwen3(c, header, 4096, "auto", 4096, streamed=True)
+    parts, plan = stages.plan_qwen3(c, header, 4096, "auto", 4096, streamed=True, target={"kind": "hexagon", "mcpu": "hexagonv79"})
+    assert plan.budget == decode_fp16.PROCESS_BUDGET
     assert [len(st.layers) for st in parts] == [9] * 4 and {st.process for st in parts} == {0}
     assert [k for k, b in plan.buffers.items() if b.streamed] == [(i, "weights") for i in range(4)]
     assert plan.streamed_budget == 2 * plan.buffers[0, "weights"].nbytes
     assert plan.check() == [plan.streamed_budget + sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)]
     assert len(plan.buffers) < 256 and sum(b.nbytes for b in plan.buffers.values()) > 4 << 30
-    # At 32K even the resident KV alone exceeds the process budget.
-    with pytest.raises(ValueError, match="no Qwen3 placement fits"):
-        stages.plan_qwen3(c, header, 32768, 1, 32768, streamed=True)
     with pytest.raises(ValueError, match="one process"):
         stages.plan_qwen3(c, header, 4096, 2, 4096, streamed=True)
     with pytest.raises(ValueError, match="one domain per process"):
@@ -156,6 +154,74 @@ def test_qwen3_streamed_8b_plan():
     header["quant"]["head"]["group"] = 2048
     with pytest.raises(ValueError, match="quantization for head"):
         stages.plan_qwen3(c, header, 4096, 2, 4096)
+
+
+@pytest.mark.parametrize(
+    ("capacity", "rows", "lengths"),
+    [(32768, None, [4] * 9), (32768, 512, [4] * 9), (33024, 512, [4] * 9), (40960, 1024, [3] * 12)],
+)
+def test_qwen3_long_streamed_plan(capacity, rows, lengths):
+    c = _wide(36)
+    header = _header(c)
+    parts, plan = stages.plan_qwen3(
+        c,
+        header,
+        capacity,
+        1,
+        capacity,
+        streamed=True,
+        rows=rows,
+        workers=6 if rows == 512 else 4,
+        target={"kind": "hexagon", "mcpu": "hexagonv79"},
+    )
+    assert plan.budget == 3072 << 20
+    assert [len(st.layers) for st in parts] == lengths
+    assert [i for st in parts for i in st.layers] == list(range(c.layers))
+    assert plan.processes == 1 and {st.process for st in parts} == {0}
+    assert sum(plan.buffers[i, "kv_k"].nbytes * 2 for i in range(len(parts))) > plan.budget
+    assert {key for key, b in plan.buffers.items() if b.streamed} == {
+        (st.index, name) for st in parts for name in ("weights", "kv_k", "kv_v")
+    }
+    sizes = []
+    for st in parts:
+        i = st.index
+        weights = plan.buffers[i, "weights"]
+        assert not weights.writable and weights.stream_stage == i
+        size = weights.nbytes
+        for key in ("kv_k", "kv_v"):
+            b = plan.buffers[i, key]
+            assert b.writable and b.stream_stage == i and b.processes == [0]
+            assert b.nbytes == len(st.layers) * c.kv_heads * capacity * c.head_dim * 2
+            size += b.nbytes
+        sizes.append(size)
+    assert plan.streamed_budget == max(size + sizes[i - 1] for i, size in enumerate(sizes))
+    resident = sum(-(-b.nbytes // 4096) * 4096 for b in plan.buffers.values() if not b.streamed)
+    assert plan.check() == [resident + plan.streamed_budget]
+    assert resident + plan.streamed_budget <= plan.budget
+
+
+def test_qwen3_forced_streamed_kv_budget():
+    c = _wide(36)
+    header = _header(c)
+    for arch, budget, split in (("v79", 3072 << 20, [4] * 9), ("v73", decode_fp16.PROCESS_BUDGET, [5] * 6 + [6])):
+        parts, plan = stages.plan_qwen3(
+            c, header, 33024, 1, 33024, streamed_kv=True, rows=512, workers=4, target={"kind": "hexagon", "mcpu": f"hexagon{arch}"}
+        )
+        assert plan.budget == budget
+        assert [len(st.layers) for st in parts] == split
+        assert plan.check()[0] <= budget
+
+
+def test_streamed_kv_decode_ranges():
+    """At 32K depth the tile index uses the absolute position, including pos0."""
+    c = _wide(36)
+    func = qwen.make_decode(c, _shapes(c), 33024, 33024, range(4, 8), streamed_kv=True)
+    _, src, _, _ = qwen.lower_stage(func, target={"kind": "hexagon", "mcpu": "hexagonv79"})
+    assert src.count("tl_stream_cache_range(") == 2
+    for buf, width in (("kv_k", 128), ("kv_v", 32)):
+        tile, stride = 32 * width * 2, 33024 * width * 2
+        assert f"tl_stream_cache_range({buf}_w, (((pos0_w + t_w) >> 5) * {tile}), {tile}, {stride})" in src
+        assert f"tl_hexagon_cache_writeback((&({buf}_w[" in src
 
 
 @pytest.mark.parametrize(("arch", "stage"), [("v79", "single"), ("v73", "first"), ("v79", "middle"), ("v73", "last")])
@@ -173,6 +239,7 @@ def test_qwen3_decode_stage_lowers(arch, stage):
     assert func.script(show_meta=True) == other.script(show_meta=True)
     ((_, src, _, _),) = lower_kernels([(func, [])], target={"kind": "hexagon", "mcpu": "hexagon" + arch})
     assert ("TL_HEXAGON_USES_COOPERATIVE" in src) == cooperative
+    assert "tl_stream_cache_range" not in src
     assert "int32_t const count_w = count;" in src
     assert src.count("for (int32_t layer = 0;") == 1
     assert "tl_hvx_gemm_weight_row_pairs<256, 128>" in src
