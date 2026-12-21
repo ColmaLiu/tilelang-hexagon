@@ -143,6 +143,20 @@ def test_prefill_8b_placements():
         assert max(plan.check()) <= plan.budget
 
 
+@pytest.mark.parametrize("slots", [1, 2])
+def test_staged_prefill_signature(slots):
+    c = _wide(36)
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, range(18), workers=4, slots=slots)
+    # Strict and overlapped steps both pass 24 buffers followed by three
+    # scalars. Only a TP gang inserts a control page and rank after tokens.
+    assert len(fn.params) == 27 and len(fn.buffer_map) == 24
+    assert fn.buffer_map[fn.params[-4]].name == "tokens"
+    assert [p.name for p in fn.params[-3:]] == ["pos0", "n", "batch"]
+    script = fn.script()
+    assert "tl_gang_" not in script
+    assert not re.search(r"T\.And\([^\n]+, T\.bool\(True\)\)", script)
+
+
 @pytest.mark.parametrize("start", [0, 18])
 def test_overlap_residual_dma(start):
     c = _wide(36)
@@ -168,6 +182,54 @@ def test_overlap_8b_plan():
     assert plan.buffers["batch_x"].nbytes == 2 * 512 * c.dim * 4
     extra = 512 * c.dim * 4 + plan.buffers["prefill_control"].nbytes
     assert plan.check() == [n + extra for n in strict.check()]
+
+
+def test_tensor_parallel_8b_plan():
+    import stages
+    from test_tilelang_hexagon_qwen3_decode import _header
+
+    c = _wide(36)
+    h = _header(c)
+    args = c, h, 4096, "auto", 4096
+    _, decode = stages.plan_qwen3(*args, tensor_parallel=True)
+    for rows in (512, 1024):
+        parts, plan = stages.plan_qwen3(*args, tensor_parallel=True, rows=rows)
+        assert [st.layers for st in parts] == [range(36)] * 2
+        assert all(plan.views[key] == view for key, view in decode.views.items())
+        assert plan.buffers.keys() - decode.buffers.keys() == {"batch_x", "hid", (0, "prefill"), (1, "prefill")}
+        extra = rows * (c.dim * 4 + c.ff * 2 + c.dim * 3) + 4096
+        assert plan.check() == [n + extra for n in decode.check()]
+        assert max(plan.check()) < plan.budget == 3584 << 20
+    # Check a plan above the bank limit but below the default process limit.
+    _, smaller = stages.plan_qwen3(c, h, 16384, "auto", 4096, tensor_parallel=True, rows=512)
+    assert max(smaller.check()) < smaller.budget
+    with pytest.raises(ValueError, match="budget"):
+        stages.plan_qwen3(c, h, 17408, "auto", 4096, tensor_parallel=True, rows=512)
+
+
+def test_tensor_parallel_8b_lowers():
+    c = _wide(36)
+    target = {"kind": "hexagon", "mcpu": "hexagonv73", "vtcm-capacity": 8 << 20}
+    fn = pp.make_prefill(c, _shapes(c), 512, 4096, 4096, workers=4, target=target, tensor_parallel=True)
+    ((_, src, params, _),) = lower_kernels([(fn, [])], target=target)
+    # Per rank, in 64-column panels per layer, with all input slices.
+    panels = [int(params[i].shape[1] * params[i].shape[2]) // 64 for i in (0, 2, 4, 6)]
+    assert panels == [96, 64, 384, 192]
+    assert src.count("tl_hexagon_hmx_gemm_int_requant<true, true>(") == 12
+    # Drain each worker's DMA queue before worker zero publishes. Peers
+    # must pass the next grid checkpoint before launching dependent DMAs.
+    phases = src.split("tl_gang_barrier(")
+    assert len(phases) == 6 and "tl_gang_ok()" in src
+    for before, after in zip(phases[:-1], phases[1:], strict=True):
+        drain = before.rindex("tl_hexagon_dma_async_wait(tl_dma_async, 0)")
+        assert before.rindex("dma_async_submit(") < drain < before.rindex("tl_cooperative_checkpoint(")
+        assert "dma_async_submit(" not in after[: after.index("tl_cooperative_checkpoint(")]
+    for name in ("x_w[", "hid_w["):
+        accesses = [line for line in src.splitlines() if name in line]
+        # Directions 3 and 4 bypass the DDR endpoint's L2 for reads and writes.
+        assert all("dma_async_submit(" in line and re.search(r", [34]\)\)", line) for line in accesses)
+        for direction in (3, 4):
+            assert any(f", {direction}))" in line for line in accesses), name
 
 
 def _peak(got, expected, tolerance):
@@ -289,6 +351,57 @@ def test_overlap_prefill_device(tmp_path):
                     assert ids == want, n
                     for index, (a, b) in enumerate(zip([x, logits, *cache], tensors, strict=True)):
                         assert torch.equal(a, b), (n, index)
+        finally:
+            d.close()
+
+
+@device
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_DOMAINS") != "3,4", reason="requires both SA8650 cDSPs")
+@pytest.mark.parametrize("wide", [False, True], ids=["tiny", "exact-width"])
+def test_tensor_parallel_prefill_device(tmp_path, wide):
+    """One process and P4 share the same model, prompt and greedy continuation."""
+    from decode import Decoder
+    from test_tilelang_hexagon_qwen3_decode import _write_model
+
+    path = str(tmp_path / "model.bundle")
+    if wide:
+        # Allow reusing the one-layer fixture from the decode checks.
+        existing = os.environ.get("TL_HEXAGON_QWEN3_WIDE_BUNDLE")
+        if existing:
+            path = existing
+        else:
+            _write_model(path, True)
+        lengths = (128, 513)
+    else:
+        c, w, q = tiny_qwen3(vocab=1409, layers=3)
+        bundle.write(path, c.to_dict(), *quantize.build_tensors(c, w, q))
+        lengths = (5, 129, 512, 513, 1025)
+    prefix = [11, 1408, 19]
+    baseline = {}
+    for tp in (False, True):
+        print(f"tensor_parallel={tp} opening decoder", flush=True)
+        d = Decoder(path, max_pos=1536, max_tokens=1536, processes=2 if tp else 1, tensor_parallel=tp)
+        try:
+            assert d.w8a8 and (d.prefill_rows, d.prefill_workers) == (512, 4)
+            if wide:
+                assert (d.c.dim, d.c.ff, d.c.heads, d.c.kv_heads, d.c.layers, d.c.vocab) == (4096, 12288, 32, 8, 1, 1409)
+            for n in lengths:
+                print(f"tensor_parallel={tp} append={n}", flush=True)
+                # Visit both embedding owners, including the last real row.
+                prompt = [(7, 1408, 767, 768, 11)[i] if i < 5 else (i * 37) % d.c.vocab for i in range(n)]
+                d.CALL_STEPS = 2 if tp else Decoder.CALL_STEPS
+                x, kv = _append(d, prefix, prompt)
+                d.CALL_STEPS = Decoder.CALL_STEPS
+                ids, logits = d.run([40], len(prefix) + n, 4, 1)
+                tensors = [x, *kv, logits]
+                if not tp:
+                    baseline[n] = ids, tensors
+                else:
+                    expected, ref = baseline[n]
+                    assert ids == expected, n
+                    names = ["residual", *(f"{key}{i}" for i in range(d.c.layers) for key in ("K", "V")), "logits"]
+                    for name, a, b in zip(names, tensors, ref, strict=True):
+                        assert torch.equal(a, b), (n, name, (a.float() - b.float()).abs().max().item())
         finally:
             d.close()
 
