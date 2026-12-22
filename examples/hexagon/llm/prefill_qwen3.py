@@ -58,6 +58,7 @@ HD = 128
 # HMX requantization fusion. The other 864 KiB overlay the phases.
 PRIVATE_BYTES = (896 - 32) * 1024
 EPILOGUE_OFFSET = 652 * 1024
+RESULT_OFFSET = EPILOGUE_OFFSET + 8 * R * HD
 V_BYTES = 2 * KEYS * HD * 2  # two fp16 slots
 
 
@@ -252,15 +253,14 @@ def gate_chunk(bf, row, col):
     if bf.profile:
         bf.cycles[FALLBACK_CHUNKS] += T.int64(1)
     start(bf, 2)
-    for i in T.serial(R, annotations={"hexagon.unroll_count": 2, OUTLINE: 1}):
-        for j in T.Parallel(B):
-            g = T.Cast("float16", pair_sum(bf, row, 0, i, j))
-            u = T.Cast("float16", pair_sum(bf, row, 1, i, j))
-            # The fast half sigmoid floors large negative inputs at
-            # 2**-14. Qwen3 has gates near -100 paired with large up
-            # values. Flush the subnormal sigmoid tail before multiplying.
-            sig = T.if_then_else(g < T.float16(SIGMOID_MIN_INPUT), T.float16(0), T.sigmoid(g))
-            out[i, j] = (g * sig) * u
+    for i, j in T.Parallel(R, B, annotations={OUTLINE: 1}):
+        g = T.Cast("float16", pair_sum(bf, row, 0, i, j))
+        u = T.Cast("float16", pair_sum(bf, row, 1, i, j))
+        # The fast half sigmoid floors large negative inputs at
+        # 2**-14. Qwen3 has gates near -100 paired with large up
+        # values. Flush the subnormal sigmoid tail before multiplying.
+        sig = T.if_then_else(g < T.float16(SIGMOID_MIN_INPUT), T.float16(0), T.sigmoid(g))
+        out[i, j] = (g * sig) * u
     finish(bf, 2, GATE_MAP)
     store_hidden(bf, out, row, bf.f_col + col, R)
 
@@ -374,7 +374,7 @@ def head_chunk(bf, row, col, io, layer, base, valid):
     offset = EPILOGUE_OFFSET
     values = workspace_view(bf.work, (R, HD), "float32", offset)
     squares = workspace_view(bf.work, (R, HD), "float32", offset + 4 * R * HD)
-    result = workspace_view(bf.work, (R, HD), "float16", offset + 8 * R * HD)
+    result = workspace_view(bf.work, (R, HD), "float16", RESULT_OFFSET)
     for half in list(range(2)):
         for i, j in T.Parallel(R, B):
             values[i, half * B + j] = pair_sum(bf, row, half, i, j)
@@ -670,6 +670,9 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
                 down_projection(bf, w2_w, w2_s, layer, valid)
                 boundary(bf, times, batch, layer, 8, page)
 
+    # Reuse the packed loads only inside the integer panel conversion.
+    # Changing the arena layout also changes floating-point worker schedules.
+    prefill = prefill.with_attr("hexagon.batch_panel_loads", 1)
     # Session compiles the stages in one translation unit. Give their
     # outlined helpers distinct names even when the stage lengths match.
     if tp:
