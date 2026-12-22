@@ -47,6 +47,7 @@ int remote_session_control(int, void*, unsigned int);
 #define RPCMEM_DEFAULT_FLAGS 0
 #define RPCMEM_FLAG_UNCACHED 1
 #define FASTRPC_MAP_FD 0
+#define FASTRPC_MAP_FD_DELAYED 1
 void* rpcmem_alloc(int, int, int);
 void rpcmem_free(void*);
 int rpcmem_to_fd(void*);
@@ -55,13 +56,20 @@ int fastrpc_munmap(int, int, void*, uint64_t);
 """,
         "dsp_capabilities_utils.h": """#define CDSP_DOMAIN_ID 3
 #define CDSP_DOMAIN_NAME "cdsp"
+#define CDSP1_DOMAIN_ID 4
 #define MAX_DOMAIN_URI_SIZE 32
 typedef struct { const char* uri; } domain;
-static domain* get_domain(int id) { static domain d = {"domain"}; (void)id; return &d; }
+static domain* get_domain(int id) {
+  static domain ds[] = {{"&_dom=cdsp"}, {"&_dom=cdsp1"}};
+  return id == 3 || id == 4 ? &ds[id - 3] : 0;
+}
 """,
         "seq_test.h": """#include <stdint.h>
 #include "remote.h"
 #define seq_test_URI "sequence"
+int seq_test_stream(remote_handle64, int32_t, uint32_t, int32_t);
+int seq_test_stages(remote_handle64, const int32_t*, int, int32_t, int32_t, int32_t, uint32_t, int32_t);
+int seq_test_worker_capacity(remote_handle64, int32_t*);
 int seq_test_pipeline(remote_handle64, int32_t, const int32_t*, int, int32_t, int32_t, int32_t, int32_t);
 int seq_test_open(const char*, remote_handle64*);
 int seq_test_close(remote_handle64);
@@ -101,13 +109,21 @@ int seq_test_run(remote_handle64, int32_t, const int32_t*, int, const uint8_t*, 
 @pytest.fixture
 def agent(native_agent, request):
     value = getattr(request, "param", 1)
-    processes, fail_after = value if isinstance(value, tuple) else (value, None)
+    processes, fault = value if isinstance(value, tuple) else (value, None)
+    domains = tuple(processes) if isinstance(processes, list) else (3,) * processes
+    processes = len(domains)
     env = os.environ.copy()
-    if fail_after is not None:
-        env["TL_TEST_FAIL_CREATE_AFTER"] = str(fail_after)
-    proc = subprocess.Popen(
-        [str(native_agent), "0", str(processes)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
-    )
+    if len(set(domains)) > 1 or isinstance(fault, str):
+        env["TL_TEST_TRACE"] = "1"
+    if isinstance(fault, str):
+        env["TL_TEST_RELEASE_TRACE"] = "1"
+        env[f"TL_TEST_{fault}"] = "1"
+    elif fault is not None:
+        env["TL_TEST_FAIL_CREATE_AFTER"] = str(fault)
+    args = [str(native_agent), "0", str(processes)]
+    if len(set(domains)) > 1:
+        args.append(",".join(map(str, domains)))
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     # The generated main flushes this line only after its real TCP listener is ready.
     if not select.select([proc.stdout], [], [], 5)[0]:
         proc.kill()
@@ -122,6 +138,7 @@ def agent(native_agent, request):
     connection.settimeout(5)
     instance = session.Session.__new__(session.Session)
     instance.processes = processes
+    instance._domains, instance._multiple_domains, instance._capacities = domains, len(set(domains)) > 1, {}
     instance._sock, instance._proc = connection, proc
     instance._closed, instance._holds_device = False, False
     instance._allocations, instance._buffer_generations = {}, {}
@@ -133,8 +150,89 @@ def agent(native_agent, request):
         instance.close()
         error = proc.stderr.read().decode()
         proc.stderr.close()
-        assert proc.returncode == 0, error
+        quarantined = fault in ("DSP_RELEASE", "HOST_UNREGISTER", "ROLLBACK", "IOVA_NO_MAP", "IOVA_RETIRE")
+        assert proc.returncode == (124 if fault in ("HUNG_RPC", "HUNG_IOVA") else int(quarantined)), error
         assert "ERROR:" not in error and "runtime error:" not in error, error
+
+
+@pytest.mark.parametrize(("count", "spec"), [(2, "3,"), (3, "3,4"), (2, "3,4,3"), (2, "3,x"), (5, "4"), (2, "3,0"), (9, "3")])
+def test_agent_rejects_invalid_domain_list_before_open(native_agent, count, spec):
+    result = subprocess.run(
+        [native_agent, "0", str(count), spec, "100"], capture_output=True, timeout=5, env=dict(os.environ, TL_TEST_TRACE="1")
+    )
+    assert result.returncode == 1 and not result.stdout and not result.stderr
+
+
+def test_agent_closes_first_domain_if_second_open_fails(native_agent):
+    result = subprocess.run(
+        [native_agent, "0", "2", "3,4", "100"],
+        capture_output=True,
+        timeout=5,
+        env=dict(os.environ, TL_TEST_TRACE="1", TL_TEST_FAIL_OPEN="1"),
+    )
+    assert result.returncode == 1 and not result.stdout
+    assert result.stderr.splitlines() == [b"open sequence&_dom=cdsp", b"opening process 1 failed: 0xe", b"close 0"]
+
+
+@pytest.mark.parametrize("agent", [[3, 4]], indirect=True)
+def test_open_close_across_domains_needs_no_shared_fd(agent):
+    agent.close()
+    assert agent._proc.stderr.read().splitlines() == [b"open sequence&_dom=cdsp", b"open sequence&_dom=cdsp1", b"close 0", b"close 1"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "message"),
+    [(([3, 4], "FAIL_TURN_MAP"), "mapping or RPC failed"), (([3, 4], "TURN_TIMEOUT"), "turn timed out")],
+    indirect=["agent"],
+)
+def test_cross_domain_turn_failure_retires_both_processes(agent, message):
+    buf = agent.buffer(128)
+    k = agent.kernels[0]
+    # No shared turn page or polling for a single participant.
+    if "mapping" in message:
+        agent.pipeline([(k, 1, [buf, 0])], 1)
+    with pytest.raises(RuntimeError, match=message):
+        agent.pipeline([(k, 0, [buf, 0]), (k, 1, [buf, 1])], 1)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace[-2:] == ["close 0", "close 1"]
+    if "mapping" in message:
+        assert [line for line in trace if line.startswith("unmap ")] == ["unmap 100 3", "unmap 100 4", "unmap 101 3"]
+
+
+@pytest.mark.parametrize("agent", [[4, 3, 3, 4, 4, 3, 3, 4]], indirect=True)
+def test_extended_domains_and_shared_buffers(agent, tmp_path):
+    assert agent.worker_capacities == tuple(range(1, 9))
+    assert agent.worker_capacity == 1
+    resident = agent.buffer(128, [0, 2, 7])
+    weight = agent.buffer(128, [1, 4, 6], streamed=True)
+    path = tmp_path / "input"
+    path.write_bytes(b"abcd")
+    for buf in (resident, weight):
+        buf.write(b"0123")
+        assert buf.load(str(path)) == 4 and buf.read(4) == b"abcd"
+    k = agent.kernels[0]
+    k(resident, 1, process=7)
+    assert _ints(resident)[1] == int.from_bytes(b"abcd", "little") + 1
+    agent.pipeline([(k, 6, [weight, 1]), (k, 0, [resident, 2]), (k, 6, [weight, 3]), (k, 4, [weight, 4])], 2)
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    expected = [(4, 0), (3, 0), (3, 1), (4, 1), (4, 2), (3, 2), (3, 3), (4, 3)]
+    assert trace[:8] == ["open sequence&_dom=cdsp" + ("1" if d == 4 else "") + (f"&_session={k}" if k else "") for d, k in expected]
+    ids = [d | k << 16 for d, k in expected]
+    # A single allocation per buffer, plus the turn page at first pipeline.
+    fds = list(dict.fromkeys(int(line.split()[1]) for line in trace if line.startswith("map ")))
+    assert len(fds) == 3
+    for fd, procs, delayed, modes in [
+        (fds[0], [0, 2, 7], 0, [0, 0, 1, 1]),
+        (fds[1], [1, 4, 6], 1, [0, 0]),
+        (fds[2], range(8), 0, [0]),
+    ]:
+        assert [line for line in trace if line.startswith(f"map {fd} ")] == [f"map {fd} {ids[p]} {delayed}" for p in procs]
+        assert [line for line in trace if line.startswith(f"unmap {fd} ")] == [f"unmap {fd} {ids[p]}" for p in procs]
+        syncs = [line for line in trace if line.startswith(f"sync {fd} ")]
+        assert syncs == [f"sync {fd} {p} {mode}" for mode in modes for p in procs]
+    assert trace[-8:] == [f"close {p}" for p in range(8)]
 
 
 def _ints(buffer):
@@ -613,3 +711,317 @@ def test_pipeline_thread_creation_failure_starts_no_stage_and_recovers(agent, cr
     assert after[3] == 3 and after[4] == after[5] == before[4] + 3
     assert agent.run_sequence([Run(agent.kernels[0], (buffer, 7))]).completed_operations == 1
     assert _ints(buffer)[1] == 7
+
+
+@pytest.mark.parametrize("agent", [2], indirect=True)
+def test_streamed_pipeline_groups_by_process_and_budgets_whole_allocations(agent, tmp_path):
+    k = agent.kernels[0]
+    agent.streamed_budget = 384
+    a = agent.buffer(256, streamed=True)
+    b = agent.buffer(128, [0], streamed=True)
+    c = agent.buffer(256, [0], streamed=True)
+    d = agent.buffer(256, [1], streamed=True)
+    view = a.at(128)
+    assert view.streamed
+    view.write(b"weight")
+    assert view.read(6) == b"weight"
+    path = tmp_path / "data"
+    path.write_bytes(b"replacement")
+    assert view.load(str(path)) == 11
+    assert view.read(11) == b"replacement"
+
+    def stage(buf, process=0):
+        return (k, process, [buf, session.Session.STEP + 5])
+
+    # Distinct processes have independent budgets. Aliases and repeated
+    # arguments count once, but a 128-byte view still costs 256 bytes.
+    stages = [stage(view), stage(d, 1), stage(a), stage(b), stage(c)]
+    agent.pipeline(stages, 1)
+    with pytest.raises(ValueError, match="512 streamed bytes"):
+        agent.pipeline(stages, 2)  # last -> first
+    with pytest.raises(ValueError, match="512 streamed bytes"):
+        agent.pipeline([stage(view), stage(d, 1), stage(c)], 1, prefetch=False)
+    with pytest.raises(ValueError, match="runs on process"):
+        agent.pipeline([stage(b, 1)], 1)
+    agent.pipeline([stage(a), stage(b), stage(a)], 2, prefetch=False)
+    stats = agent.buffer(128)
+    agent.pipeline([stage(stats), stage(stats)], 1)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [4, 2, 2]
+    view.free()
+    with pytest.raises(ValueError, match="no longer live"):
+        agent.pipeline([stage(a)], 1)
+    replacement = agent.buffer(128)
+    assert replacement.id == a.id and not replacement.streamed
+    k(replacement, 1)
+
+
+@pytest.mark.parametrize("agent", [2], indirect=True)
+def test_streamed_host_update_requires_every_process(agent, tmp_path):
+    state = agent.buffer(128)
+    weight = agent.buffer(256, streamed=True).at(128)
+    weight.write(b"old")
+    path = tmp_path / "update"
+    path.write_bytes(b"new")
+    for update in (lambda: weight.write(b"new"), lambda: weight.load(str(path))):
+        agent.kernels[2](state, 2)  # reject the second notification
+        with pytest.raises(session._KernelError):
+            update()
+        assert weight.read(3) == b"old"
+    assert weight.load(str(path)) == 3
+    assert weight.read(3) == b"new"
+
+
+@pytest.mark.parametrize(("agent", "registered"), [(([3, 4], "SECOND_MAP"), 1), (([3, 4], "SECOND_STREAM"), 2)], indirect=["agent"])
+def test_stream_registration_rolls_back_before_reusing_slot(agent, registered):
+    with pytest.raises(RuntimeError, match="could not allocate"):
+        agent.buffer(128, streamed=True)
+    replacement = agent.buffer(128, [0], streamed=True)
+    assert replacement.id == 0 and replacement._allocation.generation == 1
+    replacement.free()
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert sum(line.startswith("map 100 ") for line in trace) == registered
+    for p in range(registered):
+        assert trace.index(f"release 100 {p}") < trace.index(f"unmap 100 {3 + p}") < trace.index("free 100")
+    assert trace.index("free 100") < trace.index("map 101 3 1")
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "ROLLBACK")], indirect=True)
+def test_failed_stream_rollback_quarantines_and_closes(agent):
+    with pytest.raises(RuntimeError, match="rollback unconfirmed.*quarantined"):
+        agent.buffer(128, streamed=True)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace.count("release 100 0") == 1 and "unmap 100 3" not in trace
+    assert trace.index("release 100 1") < trace.index("unmap 100 4")
+    assert "free 100" not in trace and trace[-1] == "retained 100 at close 1"
+
+
+@pytest.mark.parametrize(("agent", "host"), [(([3, 4], "DSP_RELEASE"), False), (([3, 4], "HOST_UNREGISTER"), True)], indirect=["agent"])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_unconfirmed_stream_release_invalidates_session(agent, host, explicit):
+    weight = agent.buffer(128, streamed=True)
+    other = agent.buffer(128)
+    agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
+    with pytest.raises(RuntimeError, match="streamed release unconfirmed.*quarantined"):
+        if explicit:
+            weight.free()
+        else:
+            agent.close()
+    assert agent._closed and not weight._allocation.alive and not other._allocation.alive
+    with pytest.raises(ValueError, match="closed"):
+        agent.buffer(128)
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert "free 100" not in trace and "free 101" in trace
+    for p in range(2):
+        assert trace.count(f"release 100 {p}") == 1 and f"unmap 100 {3 + p}" not in trace
+        assert trace.index(f"release 100 {p}") < trace.index(f"close {p}") < trace.index(f"retained 100 at close {p}")
+        assert trace.count(f"failed unmap 100 {3 + p}") == int(host)
+
+
+def test_streamed_buffers_require_stages_and_explicit_writes(agent):
+    k = agent.kernels[0]
+    ro = agent.buffer(128, streamed=True)
+    with pytest.raises(ValueError, match="pipeline"):
+        k(ro, 1)
+    with pytest.raises(ValueError, match="pipeline"):
+        agent.run_sequence([Run(k, (ro, 1))])
+    with pytest.raises(ValueError, match="writable"):
+        agent.buffer(128, writable=True)
+    with pytest.raises(ValueError, match="prefetch"):
+        agent.pipeline([(k, 0, [ro, 1])], 1, prefetch=2)
+    k.out_idx = [0]
+    with pytest.raises(ValueError, match="writable"):
+        agent.pipeline([(k, 0, [ro, 1])], 1)
+    state = agent.buffer(128, streamed=True, writable=True)
+    agent.pipeline([(k, 0, [state, 1])], 1)
+    with pytest.raises(RuntimeError, match="closing the session"):
+        agent.pipeline([(agent.kernels[1], 0, [ro, 0])], 1)
+    assert agent._closed
+    with pytest.raises(ValueError, match="no longer live"):
+        state.read()
+
+
+@pytest.mark.parametrize("budget", [True, -1, 0, 2**32, 1.5])
+def test_bad_streamed_budget_fails_before_build(budget):
+    with pytest.raises(ValueError, match="streamed_budget"):
+        session.Session.of_lowered([], streamed_budget=budget)
+
+
+@pytest.mark.parametrize("agent", [[4, 3, 4]], indirect=True)
+def test_gang_and_ring_protocol(agent):
+    k = agent.kernels[0]
+    page = agent.buffer(4096)
+    page.write(b"\x01" * 4096)
+    weight = agent.buffer(128, streamed=True)
+    a, b, c = ((k, p, [weight, agent.STEP]) for p in range(3))
+    agent.pipeline([a, [b, c], b], 4, control=page)
+    assert page.read(128) == bytes(128)
+    agent.pipeline([agent.Stage([b, a], ring_depth=2), agent.Stage(c, ring_depth=3), b], 6, prefetch=False)
+    assert len(agent._allocations) == 2  # automatically allocated page released
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    for p in range(3):
+        assert [line for line in trace if line.startswith(f"edge {p} ")] == [
+            f"edge {p} {i} {depth} {mask}"
+            for depths, masks in [([0, 0, 0], [2, 3, 1]), ([2, 3, 0], [3, 2, 1])]
+            for i, (depth, mask) in enumerate(zip(depths, masks))
+        ]
+
+
+@pytest.mark.parametrize("agent", [[3, 4, 3]], indirect=True)
+def test_gang_rejects_invalid_schedules_before_launch(agent):
+    k = agent.kernels[0]
+    buf = agent.buffer(128)
+    a, b, c = ((k, p, [buf, 1]) for p in range(3))
+    for invalid in ([], [a, a], [a, c], [a, b, c]):
+        with pytest.raises(ValueError, match="gang"):
+            agent.pipeline([invalid], 1)
+    for depth in (0, -1, True, 2**31, 1.5):
+        with pytest.raises(ValueError, match="ring_depth"):
+            agent.pipeline([agent.Stage(a, depth), b], 2)
+    for invalid in ([agent.Stage(a, 2)], [agent.Stage(a, 2), b, a], [agent.Stage(a, 2), c]):
+        with pytest.raises(ValueError, match="ring_depth|both cDSPs"):
+            agent.pipeline(invalid, 2)
+    for page in (buf, agent.buffer(4096, [0]), agent.buffer(4096, streamed=True), agent.buffer(8192).at(128)):
+        with pytest.raises(ValueError, match="control"):
+            agent.pipeline([[a, b]], 1, control=page)
+    with pytest.raises(ValueError, match="control"):
+        agent.pipeline([a, b], 1, control=buf)
+    for size in (0, True, 2.5, 1025):
+        with pytest.raises(ValueError):
+            agent.control_bytes(size)
+    assert agent.control_bytes(20) >= (6 + 2 * 20) * 128
+    assert _ints(buf) == [0] * 32
+
+
+@pytest.mark.parametrize("agent", [[3, 4, 3]], indirect=True)
+def test_agent_rejects_two_gang_members_on_same_domain(agent):
+    page = agent.buffer(4096)
+    # Bypass host validation. Stage 0 illegally names PDs 0 and 2.
+    wire = struct.pack("<BiiiIiiii", session._OP_EDGES, 2, 1, 1, 4096, 0, 45000, page.id, 0)
+    for p in (0, 2):
+        wire += struct.pack("<11i", p, 9, 0, 0, 2, 0, page.id, 0, 3, 1, 0)
+    agent._sock.sendall(wire)
+    assert agent._sock.recv(1) == b""
+    agent._broken = True
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "LATE_RPC")], indirect=True)
+def test_gang_agent_deadline_allows_rpc_cleanup(agent, monkeypatch):
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.1)
+    buf = agent.buffer(128)
+    with pytest.raises(RuntimeError, match="DSP state unknown.*timed out"):
+        agent.pipeline([[(agent.kernels[0], p, [buf, 1]) for p in range(2)]], 1)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace[-2:] == ["close 0", "close 1"]
+
+
+@pytest.mark.parametrize("agent", [([3, 4], "HUNG_RPC")], indirect=True)
+def test_gang_stuck_driver_exits_without_freeing_live_arguments(agent, monkeypatch):
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.1)
+    agent._sock.settimeout(8)
+    buf = agent.buffer(128)
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        agent.pipeline([[(agent.kernels[0], p, [buf, 1]) for p in range(2)]], 1)
+    assert agent._closed and agent._proc.returncode == 124
+    trace = agent._proc.stderr.read().decode()
+    assert "FastRPC did not return after abort" in trace and "unmap " not in trace
+
+
+@pytest.mark.parametrize("budget", [0, -1, 1 << 32, True, 3.5])
+def test_bad_iova_budget_fails_before_build(budget):
+    with pytest.raises(ValueError, match="iova_budget"):
+        session.Session.of_lowered([], iova_budget=budget)
+
+
+@pytest.mark.parametrize("agent", [[4, 3, 4]], indirect=True)
+def test_iova_recycling_across_gangs_and_rings(agent):
+    agent._recycle_iova = True
+    agent.iova_budget = 8192
+    k = agent.kernels[0]
+    weight = agent.buffer(4096, streamed=True)
+    weight.at(128).write(b"updated")
+    a, b, c = ((k, p, [weight.at(128), agent.STEP]) for p in range(3))
+    agent.pipeline([a, [b, c]], 2)
+    agent.pipeline([agent.Stage([a, b], 2), c], 1, prefetch=False)
+    weight.free()
+    # Reusing the logical id must not inherit a previous registration.
+    never = agent.buffer(4096, streamed=True)
+    assert never.id == weight.id
+    never.free()
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    # One fd in three PDs. Only actual map requests register it.
+    maps = [line.split() for line in trace if line.startswith("map ") and line.endswith(" 1")]
+    assert len(maps) == 9 and len({row[1] for row in maps}) == 1
+    for domain in (4, 3, 4 | 1 << 16):
+        assert trace.count(f"unmap {maps[0][1]} {domain}") == 3
+
+
+@pytest.mark.parametrize("agent", [2], indirect=True)
+def test_streamed_iova_validation(agent):
+    agent._recycle_iova = True
+    agent.iova_budget = 8192
+    a = agent.buffer(4097, streamed=True).at(128, 128)
+    b = agent.buffer(128, streamed=True)
+    mid = agent.buffer(128)
+    k = agent.kernels[0]
+
+    def stage(buf, p=0):
+        return k, p, [buf, agent.STEP]
+
+    # Alias the same whole fd, with a nonstreamed gap before the other.
+    plan = [stage(a), stage(a), stage(mid), stage(b)]
+    agent.pipeline(plan, 1)
+    with pytest.raises(ValueError, match="12288 streamed IOVA"):
+        agent.pipeline(plan, 2)  # wrap
+    with pytest.raises(ValueError, match="12288 streamed IOVA"):
+        agent.pipeline([stage(a), stage(b, 1)], 1)  # same domain
+    agent.pipeline([stage(b), stage(b, 1)], 2)  # reuse after local validation errors
+
+
+@pytest.mark.parametrize(
+    ("agent", "registered", "unregisters"),
+    [((1, "IOVA_REGISTER"), False, 0), ((1, "IOVA_RETIRE"), True, 1), ((1, "IOVA_NO_MAP"), True, 0)],
+    indirect=["agent"],
+)
+def test_recycle_driver_error_closes_session(agent, registered, unregisters):
+    agent._recycle_iova = True
+    weight = agent.buffer(128, streamed=True)
+    with pytest.raises(RuntimeError, match="mapping or RPC failed"):
+        agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
+    assert agent._closed
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace.count("map 100 3 1") == int(registered)
+    assert trace.count("failed unmap 100 3") == unregisters
+    if registered:
+        assert "free 100" not in trace and trace[-1] == "retained 100 at close 0"
+        assert "unmap 100 3" not in trace
+    else:
+        assert "free 100" in trace
+
+
+@pytest.mark.parametrize("agent", [(1, "HUNG_IOVA")], indirect=True)
+def test_stalled_iova_service_exits_without_freeing_live_request(agent, monkeypatch):
+    agent._recycle_iova = True
+    monkeypatch.setattr(session, "CALL_TIMEOUT", 6.1)
+    agent._sock.settimeout(8)
+    weight = agent.buffer(128, streamed=True)
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        agent.pipeline([(agent.kernels[0], 0, [weight, 1])], 1)
+    assert agent._closed and agent._proc.returncode == 124
+
+
+@pytest.mark.parametrize("agent", [(1, 0), (1, 1), ([4, 3], 2)], indirect=True)
+def test_partial_iova_thread_launch_starts_no_rpc(agent):
+    agent._recycle_iova = True
+    weight = agent.buffer(128, streamed=True)
+    plan = [(agent.kernels[0], p, [weight, 1]) for p in range(agent.processes)]
+    with pytest.raises(session._KernelError):
+        agent.pipeline(plan, 1)
+    assert weight.read(4) == bytes(4)
+    agent.close()
+    assert not any(line.startswith("map ") and line.endswith(" 1") for line in agent._proc.stderr.read().decode().splitlines())

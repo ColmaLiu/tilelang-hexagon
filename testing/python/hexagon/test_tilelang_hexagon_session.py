@@ -16,14 +16,13 @@ import torch
 from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime import fastrpc, session
 from tilelang.hexagon.runtime.config import domain_id, hlos
+from session_test_utils import HEAVY, N, dma_step, stamp
 
 DEVICE = pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires an authorized Hexagon device and SDK")
 MULTI_PROCESS = pytest.mark.skipif(
     hlos() == "android" and domain_id() != 3,
     reason="multiple DSP processes on Android require the default cDSP domain",
 )
-
-N = 4096
 
 
 @T.prim_func
@@ -53,21 +52,6 @@ def deep(a: T.Tensor((N,), "float32"), out: T.Tensor((N,), "float32")):
 
 
 @T.prim_func
-def dma_step(a: T.Tensor((N,), "float32"), out: T.Tensor((N,), "float32")):
-    """out = a + 1 through VTCM, its DDR buffers moved by DMA alone: data that
-    crosses DSP processes, whose caches are their own."""
-    with T.Kernel(1):
-        T.annotate_dma_only(a, out)
-        s = T.alloc_shared((N,), "float32")
-        T.dma_copy(a, s)
-        T.dma_wait()
-        for i in T.Parallel(N):
-            s[i] = s[i] + T.float32(1)
-        T.dma_copy(s, out)
-        T.dma_wait()
-
-
-@T.prim_func
 def hmx_gemm(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 32), "float16"), C: T.Tensor((64, 32), "float32")):
     with T.Kernel(1):
         a = T.alloc_shared((64, 64), "float16")
@@ -77,13 +61,6 @@ def hmx_gemm(A: T.Tensor((64, 64), "float16"), B: T.Tensor((64, 32), "float16"),
         T.copy(B, b)
         T.gemm(a, b, c, clear_accum=True)
         T.copy(c, C)
-
-
-@T.prim_func
-def stamp(step: T.int32, out: T.Tensor((128,), "int32")):
-    """out[step] = step + 1: a pipeline stage's step index."""
-    with T.Kernel(1):
-        out[step] = step + 1
 
 
 def _exp(fast: bool):
@@ -512,11 +489,24 @@ def test_uint32_tensor_and_scalar_arguments_keep_all_bits():
             assert struct.unpack("<4I", dst.read()) == tuple((word + first + 1) & 0xFFFFFFFF for word in words)
 
 
-def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
+@pytest.fixture
+def offline_jit(monkeypatch):
+    """Capture the adapter's Session inputs without SDK setup or device discovery."""
+    from tilelang.hexagon.runtime.env import HexagonSDK
+
+    seen = []
+    fake = SimpleNamespace(kernels=[lambda *args: None], close=lambda: None)
+    # The JIT cache resolves its deployment identity before opening a Session.
+    monkeypatch.setenv("TILELANG_HEXAGON_DEVICE", "offline-jit")
+    monkeypatch.setattr(HexagonSDK, "validate", lambda self: self)
+    monkeypatch.setattr(session.Session, "of_lowered", classmethod(lambda cls, lowered, **kw: seen.extend(lowered) or fake))
+    return seen
+
+
+def test_imported_helper_preceding_the_kernel_entry(offline_jit):
     import tilelang
     from tilelang import tvm
     from tilelang.hexagon.runtime.adapter import HexagonKernelAdapter
-    from tilelang.hexagon.runtime.env import HexagonSDK
 
     @T.prim_func
     def add_one(x: T.Tensor((1,), "int32"), y: T.Tensor((1,), "int32")):
@@ -529,13 +519,9 @@ def test_imported_helper_preceding_the_kernel_entry(monkeypatch):
     assert name == "add_one_kernel"
     assert source.index("int increment(") < source.index(f"int32_t {name}(")
 
-    captured = []
-    monkeypatch.setattr(HexagonSDK, "validate", lambda self: self)
-    fake = SimpleNamespace(kernels=[lambda *args: None], close=lambda: None)
-    monkeypatch.setattr(session.Session, "of_lowered", classmethod(lambda cls, kernels, **kwargs: captured.extend(kernels) or fake))
     tilelang.compile(add_one, target="hexagon", out_idx=[1])
-    assert captured[0][:2] == lowered[:2]
-    assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("jit", [(captured[0][0], captured[0][1], [])])
+    assert offline_jit[0][:2] == lowered[:2]
+    assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("jit", [(offline_jit[0][0], offline_jit[0][1], [])])
     # The exported C symbol and the IRModule's lookup key can differ.
     func = add_one.with_attr("global_symbol", name).with_attr("tl.readonly_param_indices", [0])
     mod = tvm.IRModule({"internal": func})
@@ -746,7 +732,7 @@ def test_mixed_session_selects_resource_policy_per_kernel():
     assert "return tl_hexagon_run_kernel<true>([&]() { return cooperative(); });" in oneshot
 
 
-def test_session_skips_take_and_give_only_for_proven_resource_free_kernels(tmp_path, monkeypatch):
+def test_session_skips_take_and_give_only_for_proven_resource_free_kernels(tmp_path, monkeypatch, offline_jit):
     import json
     import tilelang
     from tilelang.env import env
@@ -783,15 +769,10 @@ def test_session_skips_take_and_give_only_for_proven_resource_free_kernels(tmp_p
         assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("mixed", [*kernels, opaque])
 
     from tilelang.hexagon.runtime.adapter import HexagonKernelAdapter
-    from tilelang.hexagon.runtime.env import HexagonSDK
 
-    seen = []
-    fake = SimpleNamespace(kernels=[lambda *args: None], close=lambda: None)
-    monkeypatch.setattr(HexagonSDK, "validate", lambda self: self)
-    monkeypatch.setattr(session.Session, "of_lowered", classmethod(lambda cls, lowered, **kw: seen.extend(lowered) or fake))
     tilelang.compile(add, target="hexagon", out_idx=2)
     HexagonKernelAdapter(kernels[0][2], [], None, str(source)).close()
-    generated, supplied = [(n, src, []) for n, src, _, _ in seen]
+    generated, supplied = [(n, src, []) for n, src, _, _ in offline_jit]
     assert "tl_hexagon_run_kernel<false, false>" in session.gen_dsp("jit", [generated])
     assert "tl_hexagon_run_kernel<false, false>" not in session.gen_dsp("raw", [supplied])
 
@@ -848,8 +829,8 @@ def test_the_skel_and_agent_report_the_dsp_worker_capacity():
     body = dsp[dsp.index("AEEResult tl_session_x_worker_capacity(") :]
     assert "*workers = tl_num_workers();" in body[: body.index("}")]
     agent = session.gen_agent("tl_session_x")
-    handler = agent[agent.index(f"if (op == {session._OP_WORKER_CAPACITY})") :]
-    assert "tl_session_x_worker_capacity(g_handles[0], &workers)" in handler[: handler.index("write_full")]
+    handler = agent[agent.index(f"if (op == {session._OP_WORKER_CAPACITY} || op == {session._OP_PROCESS_CAPACITY})") :]
+    assert "tl_session_x_worker_capacity(g_handles[p], &workers)" in handler[: handler.index("write_full")]
     assert session._OP_WORKER_CAPACITY not in {session._OP_PIPELINE, session.sequence.OP_SEQUENCE}
 
 
@@ -857,7 +838,8 @@ def test_the_skel_and_agent_report_the_dsp_worker_capacity():
 def test_a_session_asks_its_worker_capacity_once(reported):
     sent = []
     instance = session.Session.__new__(session.Session)
-    instance._closed, instance._holds_device, instance._worker_capacity = False, False, None
+    instance._closed, instance._holds_device = False, False
+    instance.processes, instance._capacities = 1, {}
     instance._sock = SimpleNamespace(sendall=sent.append, recv=lambda n: struct.pack("<i", reported)[:n])
     if reported < 1:
         instance.close = lambda: None
@@ -934,7 +916,7 @@ def test_a_pipeline_stage_runs_its_steps_in_turns():
     source = session.gen_dsp("tl_session_x", [("fill_kernel", "int32_t fill_kernel(float* a) { return 0; }", plans)])
     stage = source[source.index("AEEResult tl_session_x_pipeline(") :]
     assert (
-        stage.index("tl_turn_wait(word, mine)")
+        stage.index("tl_turn_wait(word, mine, word + 32)")
         < stage.index("tl_session_dispatch_run(kernel, a)")
         < stage.index("tl_turn_write(word, mine + 1)")
     )
@@ -956,13 +938,13 @@ def test_pipeline_stages_take_resident_buffers_and_scalars_on_their_processes():
     s._allocations = {0: a0, 1: a1}
     on0 = session.DeviceBuffer(s, 0, N * 4, processes=(0,), _allocation=a0)
     on1 = session.DeviceBuffer(s, 1, N * 4, processes=(1,), _allocation=a1)
-    with pytest.raises(ValueError, match="distinct processes"):
-        s.pipeline([(k, 0, [on0, on0]), (k, 0, [on0, on0])], 1)
+    with pytest.raises(ValueError, match="at least one stage"):
+        s.pipeline([], 1)
     with pytest.raises(ValueError, match=r"runs on process 1, its buffer is mapped into \[0\]"):
         s.pipeline([(k, 1, [on0, on1])], 1)
     with pytest.raises(ValueError, match="Session.STEP stands for a scalar"):
         s.pipeline([(k, 0, [session.Session.STEP, on0])], 1)
-    with pytest.raises(TypeError, match="resident buffers and scalars"):
+    with pytest.raises(TypeError, match="device buffers and scalars"):
         s.pipeline([(k, 0, [torch.zeros(N), on0])], 1)
 
 
@@ -975,10 +957,11 @@ def test_session_agent_maps_a_buffer_into_the_processes_it_names():
     # domain.
     assert "remote_session_control(FASTRPC_RESERVE_NEW_SESSION" in agent
     linux = agent[agent.index("#ifndef __ANDROID__") : agent.index("#else", agent.index("#ifndef __ANDROID__"))]
-    assert '"%s%s&_session=%d", tl_session_x_URI, d->uri, p' in linux
-    assert "mapped = domain_id | p << 16;" in linux
+    assert '"%s%s&_session=%d", tl_session_x_URI, d->uri, session' in linux
+    assert "mapped = domain_id | session << 16;" in linux
     assert "g_domains[p] = mapped;" in agent
-    assert "fastrpc_mmap(g_domains[q], fd, p, 0, size, FASTRPC_MAP_FD)" in agent
+    assert "fastrpc_mmap(g_domains[q], fd, p, 0, size," in agent
+    assert "streamed ? FASTRPC_MAP_FD_DELAYED : FASTRPC_MAP_FD" in agent
     # A host access syncs the lines every process caches.
     assert "if (ok) ok = sync_buffer(id, offset, size, 1) == AEE_SUCCESS;" in agent
 
@@ -1032,7 +1015,7 @@ def test_session_pipeline_error_propagation_on_host(tmp_path):
     agent = session.gen_agent("tl_session_x")
     launch = agent[agent.index("struct launch_gate {") : agent.index("static int sync_buffer(")]
     start = agent.index(f"  if (op == {session._OP_PIPELINE}) {{")
-    handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC}) {{", start)]
+    handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC} ||", start)]
     harness = Path(__file__).with_name("session_pipeline_host.c").read_text()
     source, executable = tmp_path / "pipeline.c", tmp_path / "pipeline"
     source.write_text(harness.replace("// GENERATED_PIPELINE_LAUNCH", launch).replace("// GENERATED_PIPELINE_HANDLER", handler))
@@ -1088,8 +1071,10 @@ def _start(monkeypatch, agent, domain=3):
     monkeypatch.setattr(session, "socket", SimpleNamespace(create_connection=lambda *args, **kwargs: sock, IPPROTO_TCP=0, TCP_NODELAY=0))
     s = session.Session.__new__(session.Session)
     s._conn, s._closed, s._holds_device = _LocalAgent(agent), False, False
-    s._device_dir, s._domain = "/tmp/session", domain
-    s.processes = 1
+    s._device_dir = "/tmp/session"
+    s._domains = (domain,) if isinstance(domain, int) else domain
+    s.processes = len(s.domains)
+    s._multiple_domains = len(set(s.domains)) > 1
     s._artifacts = SimpleNamespace(dsp_skel="skel.so", agent_exe="agent")
     try:
         s._start(5.0)
@@ -1104,11 +1089,11 @@ def test_a_session_reports_what_its_agent_printed_when_it_exits(monkeypatch):
         _start(monkeypatch, "echo 'cannot load the skel'; exit 3")
 
 
-@pytest.mark.parametrize("domain", [3, 4])
-def test_a_session_starts_its_agent_on_its_domain(monkeypatch, domain):
-    s = _start(monkeypatch, "echo 'AGENT_READY port=1'; sleep 30", domain)
-    assert s.domain == domain
-    assert s._conn.args[2] == str(domain)
+@pytest.mark.parametrize(("placement", "argument"), [((3,), "3"), ((4,), "4"), ((4, 4), "4"), ((4, 3, 4), "4,3,4")])
+def test_a_session_starts_its_agent_on_its_domain(monkeypatch, placement, argument):
+    s = _start(monkeypatch, "echo 'AGENT_READY port=1'; exec sleep 30", placement)
+    assert s.domain == placement[0]
+    assert s._conn.args == ["0", str(len(placement)), argument, "5000"]
     s._proc.kill()
     s._broken = True
     s.close()
@@ -1234,6 +1219,7 @@ int32_t stack_info(int32_t* out) {
 
 
 @DEVICE
+@HEAVY
 def test_a_large_resident_argument_adds_no_cost(sess):
     _, k_add = sess.kernels
     x = torch.randn(N)
@@ -1260,12 +1246,16 @@ def _f32(buf):
 
 @DEVICE
 @MULTI_PROCESS
-def test_processes_have_their_own_addresses():
-    # The same 2.5 GiB mapped into two processes: 5 GiB of mappings, more than
-    # one process's 4 GB of addresses hold.
+@pytest.mark.parametrize("size", [pytest.param(N * 4, id="small"), pytest.param(512 << 20, id="5GiB-mapped", marks=HEAVY)])
+def test_processes_have_their_own_addresses(size):
+    # Keep the same five mappings on both processes in the small case.
+    # The stress case exceeds a single process's 4 GB address space.
     with session.Session([(fill, [1])], processes=2) as s:
-        bufs = [s.buffer(512 << 20) for _ in range(5)]
-        for buf in bufs:
+        bufs = [s.buffer(size) for _ in range(5)]
+        for i, buf in enumerate(bufs):
+            s.kernels[0](torch.tensor([float(i + 1)]), buf.at(0, N * 4), process=i % 2)
+        for i, buf in enumerate(bufs):
+            torch.testing.assert_close(_f32(buf.at(0, N * 4)), torch.full((N,), float(i + 1)))
             buf.free()
 
 
@@ -1398,6 +1388,29 @@ def test_an_invalid_session_domain_fails_before_build(monkeypatch, domain):
         session.Session.of_lowered([], domain=domain)
 
 
+@pytest.mark.parametrize("constructor", [session.Session, session.Session.of_lowered])
+def test_domain_placement_before_build(monkeypatch, constructor):
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "linux")
+    monkeypatch.setenv("TILELANG_HEXAGON_DOMAIN", "4")
+    monkeypatch.setattr(session.Session, "_open", lambda self, *args: setattr(self, "_domains", args[6]))
+    assert constructor([], processes=2).domains == (4, 4)
+    assert constructor([], processes=2, domain=3).domains == (3, 3)
+    domains = [3, 4] * 4
+    s = constructor([], processes=8, domains=domains)
+    domains[0] = 4
+    assert s.domain == 3 and s.domains == (3, 4) * 4
+    with pytest.raises(ValueError, match="either domain or domains"):
+        constructor([], processes=2, domain=3, domains=[3, 4])
+    with pytest.raises(ValueError, match="per domain"):
+        constructor([], processes=6, domains=[3] * 5 + [4])
+    for bad in ([], [3], [3, 4, 4], "34", [3, False], [3, -1], [4, 1 << 31], [0, 4]):
+        with pytest.raises(ValueError):
+            constructor([], processes=2, domains=bad)
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "android")
+    with pytest.raises(NotImplementedError, match="default cDSP"):
+        constructor([], processes=2, domains=[3, 4])
+
+
 # The FastRPC domains of the device's cDSPs, "3,4" on an SA8650.
 DOMAINS = [int(d) for d in os.environ.get("TL_HEXAGON_DOMAINS", str(domain_id())).split(",")]
 
@@ -1491,6 +1504,50 @@ def _wire_session(sock):
     return instance, session.DeviceBuffer(instance, 0, 128, _allocation=allocation)
 
 
+def test_mixed_domain_requests_use_logical_process_ids():
+    sock = _WireSocket(reply=struct.pack("<4i", 6, 0, 4, 1) + bytes(1))
+    s, _ = _wire_session(sock)
+    s._domains, s._multiple_domains, s.processes = (4, 3), True, 2
+    s._capacities = {}
+    for invalid in (-1, 2, True, 1.0):
+        with pytest.raises(ValueError):
+            s.worker_capacity_for(invalid)
+    assert s.worker_capacity == 6
+    with pytest.raises(RuntimeError, match="process 1"):
+        s.worker_capacity_for(1)
+    assert s.worker_capacities == (6, 4)
+    assert s.worker_capacity_for(1) == 4
+    s.buffer(128, processes=[1])
+    k = s.kernels[0]
+    s.pipeline([(k, 1, []), (k, 0, [])], 3)
+    assert sock.sent == [
+        bytes([11]),
+        struct.pack("<Bi", 14, 1),
+        struct.pack("<Bi", 14, 1),
+        struct.pack("<BQI", 3, 128, 2),
+        struct.pack("<BiiiIi10i", 13, 2, 3, 2, s.streamed_budget, 1, 1, 3, 0, 0, 0, 0, 3, 1, 0, 0),
+    ]
+    s.close()
+
+
+def test_resident_allocation_run_and_pipeline_keep_original_frames():
+    from tilelang.engine.param import KernelParam
+
+    sock = _WireSocket(reply=struct.pack("<i", 1) + bytes(2))
+    instance, _ = _wire_session(sock)
+    instance.processes = 2
+    kernel = session.SessionKernel(instance, 0, "read", [KernelParam("int32", [32]), KernelParam("int32", [])], [])
+    buffer = instance.buffer(256).at(128)
+    kernel(buffer, 7, process=1)
+    instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3)
+    assert sock.sent == [
+        struct.pack("<BQI", 3, 256, 3),
+        struct.pack("<B11i", 1, 0, 2, 0, 1, 0, 1, 128, 3, 7, 0, 0),
+        struct.pack("<B20i", 9, 2, 3, 0, 1, 2, 0, 1, 128, 3, 7, 0, 0, 0, 2, 0, 1, 128, 4, 0, 0),
+    ]
+    instance.close()
+
+
 @pytest.mark.parametrize("reply_kind", ["success", "kernel error", "truncated"])
 def test_inline_writeback_waits_for_the_complete_success_reply(reply_kind):
     from tilelang.engine.param import KernelParam
@@ -1568,7 +1625,7 @@ def test_resident_writes_keep_large_contiguous_storage_and_preserve_byte_order()
     "operation,phase",
     [
         (op, phase)
-        for op in ("run", "pipeline", "write", "read", "load", "timing", "allocate", "free", "sequence")
+        for op in ("run", "pipeline", "write", "read", "load", "timing", "allocate", "free", "stream_free", "sequence")
         for phase in ("send", "reply")
         if (op, phase) != ("free", "reply")
     ],
@@ -1580,6 +1637,7 @@ def test_interrupted_wire_operation_invalidates_session_and_buffers(operation, p
     sock = _WireSocket(prefix, failure("interrupted exchange"), phase == "send")
     instance, buffer = _wire_session(sock)
     kernel = instance.kernels[0]
+    buffer._allocation.streamed = operation == "stream_free"
     invoke = {
         "run": lambda: kernel(),
         "pipeline": lambda: instance.pipeline([(kernel, 0, [])], 1),
@@ -1589,9 +1647,11 @@ def test_interrupted_wire_operation_invalidates_session_and_buffers(operation, p
         "timing": instance.last_run_seconds,
         "allocate": lambda: instance.buffer(128),
         "free": buffer.free,
+        "stream_free": buffer.free,
         "sequence": lambda: instance.run_sequence([session.Run(kernel, ())]),
     }[operation]
-    with pytest.raises(failure, match="interrupted exchange"):
+    unknown = operation == "pipeline" and failure is TimeoutError
+    with pytest.raises(failure, match="DSP state unknown.*interrupted exchange" if unknown else "interrupted exchange"):
         invoke()
     assert instance._closed and sock.closed
     assert len(sock.sent) == 1  # Do not append SHUTDOWN to an incomplete frame.
