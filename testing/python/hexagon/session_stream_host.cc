@@ -26,7 +26,7 @@ static uint8_t *mapped[4];
 static uint8_t backing[4] = {0, 2, 0, 11}, cached[4];
 static int invalidations[4];
 static int maps[4], live, peak, flushes, unmaps, calls;
-static bool cleaned, ahead, recycling, ranges;
+static bool cleaned, ahead, recycling, ranges, dynamic;
 static std::vector<int> offsets;
 static bool granted[4];
 static std::atomic<int> speculative;
@@ -40,7 +40,8 @@ static void *map_page(void *base, int bytes, int prot, int flags, int fd,
   assert(!recycling || granted[fd]);
   bool helper = std::this_thread::get_id() != caller;
   assert(!helper || ahead);
-  if ((failure == "first" && fd == 1) || (failure == "next" && fd == 2)) {
+  if ((failure == "first" && fd == 1) ||
+      ((failure == "next" || failure == "stop_map") && fd == 2)) {
     if (helper)
       ++speculative;
     return (void *)-1;
@@ -98,6 +99,8 @@ static int unmap_page(void *ptr, int bytes) {
     }
     if (failure == "unmap" && !unmaps++)
       return -1;
+    if (failure == "stop_retire" && fd == 1 && calls == 4 && !unmaps++)
+      return -1;
     --live;
     mapped[fd] = nullptr;
     return 0;
@@ -113,8 +116,14 @@ static int unmap_page(void *ptr, int bytes) {
 #endif
 
 alignas(128) static uint32_t turn[1024];
+alignas(128) static uint32_t schedule_page[65536 / 4];
 static int roots[256], gets, puts_count;
 static int HAP_mmap_get(int fd, void **p, uint64 *) {
+  if (fd == 10) {
+    *p = schedule_page;
+    ++gets;
+    return 0;
+  }
   assert(fd == 9 || (fd >= 100 && fd < 356));
   *p = fd == 9 ? (void *)turn : (void *)(roots + (fd - 100));
   ++gets;
@@ -152,6 +161,7 @@ static void qurt_sleep(int us) {
   else
     std::this_thread::yield();
 }
+#include <tl_templates/hexagon/schedule.h>
 // GENERATED_WAIT
 static void check_turn_wait() {
   volatile uint32_t word = 0, cancel = 0;
@@ -166,7 +176,8 @@ static void check_turn_wait() {
   publish_on_sleep = nullptr;
 }
 static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
-                        volatile uint32_t *cancel, bool bounded = false) {
+                        volatile uint32_t *cancel, bool bounded = false,
+                        tl_sched::stop_check check = {}) {
   assert(word == turn && cancel == turn + 32);
   seen.push_back(mine);
   if (failure == "peer" && mine == 2)
@@ -174,7 +185,7 @@ static int tl_turn_wait(volatile uint32_t *word, uint32_t mine,
   // Model the other PD publishing its turn, or a stuck shared word.
   if (failure != "timeout" || mine != 2)
     *word = mine;
-  return test_wait(word, mine, cancel, bounded);
+  return test_wait(word, mine, cancel, bounded, check);
 }
 static void tl_turn_write(volatile uint32_t *word, uint32_t value) {
   *word = value;
@@ -190,6 +201,14 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
   assert(step == 17 + calls / 4);
   assert(cached[fd] == backing[fd]);
   ++calls;
+  if (dynamic && calls == 1) {
+    // This kernel runs on the persistent dispatch thread. Its workers
+    // share the context, including when the mapper is active.
+    std::thread peer([] { assert(!tl_sched_stop()); });
+    assert(!tl_sched_stop());
+    peer.join();
+    assert(schedule_page[32] == 1);
+  }
   if (ranges && fd == 2 && failure != "range_unmarked") {
     tl_stream_cache_range(mapped[fd], 64, 64,
                           failure == "range_bad" ? 96 : 128);
@@ -207,7 +226,43 @@ static int tl_session_kernel_0(int32_t *p, int32_t fd, int32_t step) {
       std::this_thread::yield();
     }
   }
-  return failure == "kernel" ? 3 : 0;
+  return failure == "kernel" || failure == "stop_kernel" ? 3 : 0;
+}
+
+// The first stage releases both mappings before the last stage runs.
+// Only cross-step prefetch can bring them back while that stage is active.
+static int tl_session_kernel_1(int32_t *weight, int32_t *out) {
+  if (failure == "guard_keep") {
+    assert(calls % 2 == 1 && (void *)weight == mapped[1] &&
+           (void *)out == mapped[2]);
+    ++calls;
+    return 0;
+  }
+  assert(calls == 0 && (void *)weight == mapped[1] && (void *)out == mapped[2]);
+  ++calls;
+  return 0;
+}
+
+static int tl_session_kernel_2(int32_t step) {
+  if (failure == "guard" || failure == "guard_keep") {
+    assert(step == calls / 2 && resources_live);
+    if (calls % 2)
+      assert(!mapped[1] && !mapped[2]);
+    ++calls;
+    return 0;
+  }
+  assert(calls == 1 && step == 0 && resources_live);
+  ++calls;
+  assert(!tl_sched_stop());
+  if (ahead) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (speculative.load() < 2) {
+      assert(std::chrono::steady_clock::now() < until);
+      std::this_thread::yield();
+    }
+    assert(mapped[1] && mapped[2]);
+  }
+  return 0;
 }
 
 // GENERATED_STREAM
@@ -238,6 +293,8 @@ static void serve() {
     else
       ++drops;
     assert(grants - drops <= 2);
+    if (failure == "stop_iova" && drops == 3)
+      line[65] = 1;
     tl_gang::publish(line + 64, ticket);
   }
 }
@@ -263,34 +320,72 @@ int main(int argc, char **argv) {
     return 0;
   }
   ranges = failure.find("range") == 0;
+  bool guarded = failure == "guard" || failure == "guard_keep";
+  dynamic = failure.find("stop") == 0 || guarded;
   for (int fd = 1; fd <= 3; ++fd)
     assert(tl_stream_register(fd, 256, fd == 2) == 0);
   std::vector<int32_t> schedule;
-  // Keep fd 2 over consecutive stages. The next step reacquires fd 1.
-  int index = 0;
-  bool keep = !ranges || failure == "range_keep";
-  for (int fd : {1, 2, keep ? 2 : 3, 3}) {
-    schedule.insert(schedule.end(), {index, 0, 3, TL_STREAMED, fd, 128,
-                                     TL_SCALAR, fd, 0, TL_STEP, 17, 0});
-    index += index == 0 ? 2 : 1; // another process owns turn 1
+  bool wrap = failure == "stop_wrap";
+  if (guarded) {
+    // The false guard on stage 1 is resolved only after stage 0 has
+    // finished prefetching. Stage 2 either needs both maps or neither.
+    schedule = {0,           2, 1, TL_STEP,     0, 0, 1,       1,   3,
+                TL_STREAMED, 1, 0, TL_STREAMED, 2, 0, TL_WHEN, 100, 4};
+    if (failure == "guard_keep")
+      schedule.insert(schedule.end(),
+                      {2, 1, 2, TL_STREAMED, 1, 0, TL_STREAMED, 2, 0});
+    else
+      schedule.insert(schedule.end(), {2, 2, 1, TL_STEP, 0, 0});
+  } else if (wrap) {
+    schedule = {0, 1, 2, TL_STREAMED, 1, 0, TL_STREAMED, 2, 0,
+                1, 2, 1, TL_STEP,     0, 0};
+  } else {
+    // Keep fd 2 over consecutive stages. The next step reacquires fd 1.
+    int index = 0;
+    bool keep = !ranges || failure == "range_keep";
+    // A dynamic step retains its last fd for the next step's first stage.
+    // On stop, only shutdown can release that mapping.
+    for (int fd : {1, 2, keep ? 2 : 3, dynamic ? 1 : 3}) {
+      schedule.insert(schedule.end(), {index, 0, 3, TL_STREAMED, fd, 128,
+                                       TL_SCALAR, fd, 0, TL_STEP, 17, 0});
+      index += index == 0 ? 2 : 1; // another process owns turn 1
+    }
   }
   std::thread service;
+  if (dynamic) {
+    schedule_page[0] = tl_sched::version;
+    schedule.insert(schedule.begin(), {10, 0, 1});
+  }
   if (recycling) {
     schedule.insert(schedule.begin(), {9, 0});
     if (failure != "iova_timeout")
       service = std::thread(serve);
   }
-  bool single =
-      recycling || failure == "single" || (ranges && failure != "range_peer");
-  int rc = tl_session_stages(schedule.data(), schedule.size(), 2, 5,
+  bool single = guarded || recycling || failure == "single" ||
+                (ranges && failure != "range_peer");
+  int rc = tl_session_stages(schedule.data(), schedule.size(), 2,
+                             guarded ? 3
+                             : wrap  ? 2
+                                     : 5,
                              single ? -1 : 9, failure == "budget" ? 255 : 512,
                              ahead | (failure == "timeout" ? 2 : 0) |
+                                 (dynamic ? TL_DYNAMIC : 0) |
                                  (recycling ? TL_RECYCLE_IOVA : 0));
   if (service.joinable()) {
+    if (wrap || guarded) {
+      // The last retirement must already be acknowledged at RPC return.
+      auto *line = turn + 128;
+      assert(tl_gang::load(line + 64) == tl_gang::load(line));
+    }
     stop = true;
     service.join();
     assert(grants == drops + (failure == "first" || failure == "next" ||
-                              failure == "stuck"));
+                              failure == "stuck" || failure == "stop_map" ||
+                              failure == "stop_retire"));
+  }
+  if (failure == "stop_retire") {
+    assert(rc == AEE_EFAILED && calls == 4 && live == 1 && mapped[1]);
+    assert(!stream_test_release(0, 1) && !live);
   }
   if (failure == "stuck") {
     assert(rc && unmaps == 2 && live == 1 && mapped[1]);
@@ -301,7 +396,36 @@ int main(int argc, char **argv) {
     return 0;
   }
   assert(!live && peak <= 2 && !resources_live);
-  if (ranges) {
+  if (guarded) {
+    int expected = ahead || failure == "guard_keep" ? 2 : 0;
+    assert(!rc && calls == 4 && !schedule_page[32]);
+    assert(maps[1] == expected && maps[2] == expected && flushes == expected);
+    assert(speculative == (ahead ? 4 : 0));
+    assert(!recycling || (grants == 2 * expected && grants == drops));
+  } else if (dynamic) {
+    assert(schedule_page[32] == 1 && tl_sched_stop() != 0);
+    if (wrap) {
+      int expected_maps = ahead ? 2 : 1;
+      assert(!rc && calls == 2 && speculative == (ahead ? 2 : 0));
+      assert(maps[1] == expected_maps && maps[2] == expected_maps);
+      assert(flushes == expected_maps);
+      assert(!mapped[1] && !mapped[2]);
+      if (recycling) {
+        assert(grants == 2 * expected_maps && drops == grants);
+        assert(!granted[1] && !granted[2]);
+      }
+    } else if (failure == "stop_kernel")
+      assert(rc == 0x1003 && calls == 1);
+    else if (failure == "stop_map")
+      assert(rc == AEE_EFAILED && calls == 1);
+    else {
+      assert(rc == (failure == "stop" ? AEE_SUCCESS : AEE_EFAILED));
+      assert(calls == 4 && flushes == 1);
+      assert(maps[1] == 2 && maps[2] == 1 && !maps[3]);
+      assert(!recycling || grants == 3);
+      assert(speculative == (ahead ? 2 : 0));
+    }
+  } else if (ranges) {
     if (failure == "range") {
       assert(!rc && flushes == 0 &&
              offsets == std::vector<int>({64, 192, 64, 192}));

@@ -49,12 +49,13 @@ import time
 import uuid
 import weakref
 import warnings
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from tilelang.hexagon.codegen import _GeneratedSource, single_device_kernel
 
-from . import fastrpc, iova
+from . import events, fastrpc, iova
 from .device import DEVICE_LOCK
 from . import sequence
 from .sequence import Copy, Run, SequenceError, SequenceResult, SequenceTiming  # noqa: F401
@@ -96,15 +97,19 @@ _OP_EDGES = 15  # grouped schedules with a shared control fd and per-edge depths
 _EDGE_SCHEDULE, _SECOND_DSP = 4, 8  # grouped RPC flags
 _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
 _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
+_OP_CANCEL = 19  # one-way, also accepted after a dynamic call
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
+_DYNAMIC = 32  # grouped RPC flag, adds a schedule page and a framed reply
+_DEBUG_WORDS = 64  # dynamic calls only, emit each guard and indirect scalar read
 _DEFAULT_IOVA_BUDGET = 3 << 30
 _MAX_EDGE_STAGES = 1024
 _PROCESSES_PER_DOMAIN = 4
 _BOUND_TURN_WAIT = 2  # grouped RPC flags, bit zero enables prefetch
 _STREAMED = 6  # (fd, byte offset) resolved again on each use
+_WORD, _WHEN, _UNLESS = 7, 8, 9  # resident int32, optional final guard triple
 _MAX_SCHEDULE_WORDS = 1 << 18
-_TURN_TIMEOUT = 253  # mixed-domain stage timed out waiting for its turn
+_TURN_TIMEOUT = 253  # timed out waiting for a turn, dependency or ring space
 _STREAM_ERROR = 254  # mapping state unsafe, retire the session
 _DEFAULT_STREAMED_BUDGET = 512 << 20
 
@@ -116,6 +121,16 @@ _TURN_GAVE_UP = fastrpc.KERNEL_STATUS_BASE + 0xFF
 _ALIGN = 128
 _MAX_BUFFERS = 256
 _TURN_BYTES = 4096
+
+
+class _SchedulePage:
+    """Shared with schedule.h. Offsets are in 128-byte cache lines."""
+
+    BYTES, VERSION, PROCESSES = 65536, 2, 8
+    HEADER, STOPS, CANCEL, SINGLE_ABORT = 0, 1, 9, 10
+    WRITES, READS, RINGS, RING_BYTES = 16, 24, 32, 4096
+    RECORD_BYTES = struct.calcsize("<IIii")
+    CAPACITY = RING_BYTES // RECORD_BYTES
 
 
 def _align(n: int) -> int:
@@ -269,6 +284,7 @@ def _skel_headers(iface: str) -> str:
         f'#include "{iface}.h"\n\n'
         + fastrpc.SKEL_INCLUDES
         + "#include <tl_templates/hexagon/worker_capacity.h>\n#include <tl_templates/hexagon/gang.h>\n"
+        + "#include <tl_templates/hexagon/schedule.h>\n"
         + "#include <tl_templates/hexagon/stream_access.h>\n"
     )
 
@@ -354,7 +370,9 @@ static void tl_turn_write(volatile uint32_t* t, uint32_t v) {{
 // letting idle PDs starve the active PD's workers at grid checkpoints.
 #define TL_TURN_SLEEP_US QURT_TIMER_MIN_DURATION
 #define TL_TURN_TIMEOUT -2
-static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr, bool bounded = false) {{
+#define TL_TURN_STOPPED -3
+static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* abort = nullptr,
+                        bool bounded = false, tl_sched::stop_check stop = {{}}) {{
   // A broken cross-cDSP handoff must not leave a PD polling indefinitely.
   // The 19.2 MHz qtimer bounds only this wait, never a running kernel or RPC.
   const uint64_t start = bounded ? HAP_perf_get_qtimer_count() : 0;
@@ -363,6 +381,7 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
     uint32_t now = tl_turn_read(t);
     if (now == mine) return 0;
     if (now == TL_TURN_FAILED) return -1;
+    if (stop()) return TL_TURN_STOPPED;
     if (spins < TL_TURN_SPINS)
       asm volatile("pause(#255)");
     else {{
@@ -373,6 +392,10 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
 }}
 
 #define TL_STAGE_PARAMS {max_params}
+#define TL_DYNAMIC {_DYNAMIC}
+#define TL_DEBUG_WORDS {_DEBUG_WORDS}
+#define TL_GUARD_TAG ({Session.GUARD_TAG})
+#define TL_WORD_TAG ({Session.WORD_TAG})
 #define TL_RECYCLE_IOVA {_RECYCLE_IOVA}
 #define TL_EDGE_SCHEDULE {_EDGE_SCHEDULE}
 #define TL_SECOND_DSP {_SECOND_DSP}
@@ -384,6 +407,9 @@ static int tl_turn_wait(volatile uint32_t* t, uint32_t mine, volatile uint32_t* 
 #define TL_STREAMED {_STREAMED}
 #define TL_STEP {_STEP}
 #define TL_SCALAR {_SCALAR}
+#define TL_WORD {_WORD}
+#define TL_WHEN {_WHEN}
+#define TL_UNLESS {_UNLESS}
 #include <tl_templates/hexagon/session_pipeline.h>
 
 #ifdef __cplusplus
@@ -545,6 +571,7 @@ def gen_agent(iface: str, kernels=()) -> str:
 #include <AEEStdErr.h>
 #include <remote.h>
 #include "rpcmem.h"
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -720,7 +747,7 @@ struct launch_gate {{
   pthread_mutex_t mutex;
   int run;
   pthread_cond_t done;
-  int remaining, count, iova_error, expired;
+  int remaining, count, iova_error, expired, cli, disconnected;
   struct timespec start;
 }};
 struct stage {{
@@ -732,9 +759,19 @@ struct stage {{
   int words, flags, turn;
   int deadline_ms;
   uint8_t* control;  // explicit resident page for gang and ring schedules
+  uint32_t* schedule_page;  // on the first caller, shared with the service thread
   uint32_t budget, iova_budget;
 }};
+#define TL_SINGLE_ABORT {_SchedulePage.SINGLE_ABORT * _ALIGN // 4}
+#define TL_CANCEL {_SchedulePage.CANCEL * _ALIGN // 4}
+#define TL_WRITES {_SchedulePage.WRITES * _ALIGN // 4}
+#define TL_READS {_SchedulePage.READS * _ALIGN // 4}
+#define TL_RINGS {_SchedulePage.RINGS * _ALIGN // 4}
+#define TL_RING_CAPACITY {_SchedulePage.CAPACITY}
+#define TL_RECORD_BYTES {_SchedulePage.RECORD_BYTES}
+#define TL_OP_CANCEL {_OP_CANCEL}
 {iova.AGENT}
+{events.AGENT}
 static void* run_stage(void* arg) {{
   struct stage* s = (struct stage*)arg;
   pthread_mutex_lock(&s->gate->mutex);
@@ -753,7 +790,7 @@ static void* run_stage(void* arg) {{
     uint8_t* page = s->control ? s->control : g_turn;
     __atomic_store_n((uint32_t*)(page + 128), 1, __ATOMIC_RELEASE);
   }}
-  if (s->turn >= 0 || s->iova_budget) {{
+  if (s->turn >= 0 || s->iova_budget || s->schedule_page) {{
     pthread_mutex_lock(&s->gate->mutex);
     if (!--s->gate->remaining) pthread_cond_signal(&s->gate->done);
     pthread_mutex_unlock(&s->gate->mutex);
@@ -794,6 +831,24 @@ static void* watch_single(void* arg) {{
   return NULL;
 }}
 
+static int pipeline_reply(int cli, const struct stage* st, int count, uint8_t status) {{
+  if (!st->schedule_page) return reply(cli, status, 0, 0);
+  // The agent's mapping is uncached. All callers have joined and each
+  // writer published its own line before leaving the dispatch.
+  uint32_t done = st->steps;
+  uint8_t stopped = 0;
+  for (int i = 0; i < count; ++i) {{
+    int p = st[i].process;
+    uint32_t* line = st->schedule_page + ({_SchedulePage.STOPS} + p) * {_ALIGN // 4};
+    uint32_t at = __atomic_load_n(line, __ATOMIC_ACQUIRE);
+    if (at && at <= done) {{ done = at; stopped = 1; }}
+  }}
+  uint8_t final[6] = {{status}};
+  memcpy(final + 1, &done, 4);
+  final[5] = stopped | (__atomic_load_n(st->schedule_page + TL_CANCEL, __ATOMIC_ACQUIRE) ? 2 : 0);
+  return reply(cli, 0, final, sizeof(final));  // type 0: final frame
+}}
+
 static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   int grouped = st[0].words != 0;
   int turns = !st[0].control && count > 1;
@@ -803,7 +858,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     if ({iface}_sync(g_handles[p], g_turn_fd, 0, 256, 0) != AEE_SUCCESS) {{
       // A stage must not wait on a turn whose initialization failed.
       for (int i = 0; i < count; ++i) free(st[i].args);
-      return reply(cli, 255, 0, 0);
+      return pipeline_reply(cli, st, count, 255);
     }}
   }}
   struct timespec t0, t1;
@@ -811,9 +866,12 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   struct launch_gate gate = {{.mutex = PTHREAD_MUTEX_INITIALIZER}};
   int started = 0, guarded = 0;
   int recycle = st[0].iova_budget != 0;
+  int dynamic = st->schedule_page != NULL;
+  int service_needed = recycle || dynamic;
+  int bounded = dynamic || (st[0].flags & {_BOUND_TURN_WAIT});
   if (recycle)
     for (int i = 0; i < count; ++i) memset(iova_channel(st[i].process), 0, 384);
-  if (count > 1 || recycle) {{
+  if (count > 1 || service_needed) {{
     // The original resident and strict grouped frames have no deadline
     // field. Bound the whole call by the existing socket timeout, never
     // impose a per-turn deadline on a long same-domain kernel.
@@ -825,7 +883,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     }}
     if (!guarded) ok = 0;
   }}
-  if (ok && count == 1 && !recycle) {{
+  if (ok && count == 1 && !service_needed) {{
     // Reuse this caller's FastRPC thread for a single process. Repeatedly
     // creating callers can exhaust the DSP's mirrored thread resources.
     gate.run = 1;
@@ -837,10 +895,11 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     pthread_mutex_lock(&gate.mutex);
     gate.start = t0;
     gate.count = count;
-    int direct = recycle && count == 1;
+    gate.cli = cli;
+    int direct = service_needed && count == 1;
     st[0].gate = &gate;
-    int servicing = recycle && ok && pthread_create(&service, NULL, run_iova, st) == 0;
-    if (recycle && !servicing) ok = 0;
+    int servicing = service_needed && ok && pthread_create(&service, NULL, dynamic ? run_dynamic : run_iova, st) == 0;
+    if (service_needed && !servicing) ok = 0;
     for (; ok && started < count; ++started) {{
       st[started].gate = &gate;
       if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
@@ -875,7 +934,7 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   if (grouped && gate.run) {{
     for (int i = 0; i < started; ++i) {{
       AEEResult e = st[i].result;
-      if ((st[i].flags & {_BOUND_TURN_WAIT}) && e == {fastrpc.KERNEL_STATUS_BASE + _TURN_TIMEOUT:#x}) {{
+      if (bounded && e == {fastrpc.KERNEL_STATUS_BASE + _TURN_TIMEOUT:#x}) {{
         status = {_TURN_TIMEOUT};
         break;
       }}
@@ -889,11 +948,12 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
   if (gate.expired) {{
     // Only bounded grouped frames reserve the timeout status. Send EOF
     // for older frames to avoid reporting a recoverable kernel error.
-    if (!(st[0].flags & {_BOUND_TURN_WAIT})) return 1;
+    if (!bounded) return 1;
     status = {_TURN_TIMEOUT};
   }}
-  int rc = reply(cli, status, 0, 0);
-  return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && (st[0].flags & {_BOUND_TURN_WAIT}))));
+  if (gate.disconnected) return 1;
+  int rc = pipeline_reply(cli, st, count, status);
+  return rc || (grouped && (status == {_STREAM_ERROR} || (status == {_TURN_TIMEOUT} && bounded)));
 }}
 
 // Each process caches its own lines of a buffer: a host access syncs them all.
@@ -939,26 +999,34 @@ static int free_buffer(int id) {{
 
 {sequence.agent_source(iface, kernels)}
 
-// Each group is a process and a flat list of (turn index, kernel, arity,
-// argument triples). Validate the merged order before starting any RPC:
+// Each group is a process and a flat list of (turn index, kernel, count,
+// argument triples). Count includes an optional trailing guard triple.
+// Validate the merged order before starting any RPC:
 // a missing or duplicate turn could leave every process blocked.
 static int serve_stages(int cli, int edges) {{
   uint32_t h[5]; // processes, steps, stages, VA budget, flags
   if (read_full(cli, h, sizeof(h)) || !h[0] || h[0] > (unsigned)g_processes ||
       h[1] > INT32_MAX || !h[2] || h[2] > INT32_MAX || (uint64_t)h[1] * h[2] > UINT32_MAX ||
-      !h[3] || (h[4] & ~(1u | {_RECYCLE_IOVA}u))) return 1;
+      !h[3] || (h[4] & ~(1u | {_RECYCLE_IOVA}u | {_DYNAMIC}u | {_DEBUG_WORDS}u)) ||
+      ((h[4] & {_DEBUG_WORDS}) && !(h[4] & {_DYNAMIC}))) return 1;
   struct stage st[MAX_PROCESSES] = {{0}};
   int used = 0, at[MAX_PROCESSES] = {{0}};
-  int32_t control = -1, *plan = 0;
+  int32_t control = -1, page = -1, *plan = 0;
   int recycle = !!(h[4] & {_RECYCLE_IOVA});
   uint32_t iova_budget = 0;
   if ((edges || recycle) && (read_full(cli, &st[0].deadline_ms, 4) || st[0].deadline_ms <= 6000)) return 1;
   if (recycle && (read_full(cli, &iova_budget, 4) || !iova_budget)) return 1;
   int prefix = recycle ? 2 : 0;
+  if (h[4] & {_DYNAMIC}) {{
+    if (read_full(cli, &page, 4) || page < 0 || page >= MAX_BUFFERS ||
+        !g_buffers[page].ptr || g_buffers[page].fd < 0 || g_buffers[page].streamed ||
+        g_buffers[page].size < {_SchedulePage.BYTES}) return 1;
+    prefix += 3;
+  }}
   if (edges) {{
     if (!g_multiple_domains || h[0] < 2 || h[2] > {_MAX_EDGE_STAGES} ||
         read_full(cli, &control, 4) || control < 0 || control >= MAX_BUFFERS ||
-        !g_buffers[control].ptr || g_buffers[control].streamed ||
+        control == page || !g_buffers[control].ptr || g_buffers[control].streamed ||
         g_buffers[control].size < (6 + 2 * h[2]) * {_ALIGN}u) return 1;
     // Prefix each PD's local schedule with depths and domain masks. The
     // agent derives the masks from the actual placements and member lists.
@@ -983,25 +1051,44 @@ static int serve_stages(int cli, int edges) {{
   int active = 0;
   for (int index = 0; index < (int)h[2]; ++index) {{
     int mask = 0;
+    int32_t guard[3] = {{0}};
     for (unsigned i = 0; i < h[0]; ++i) {{
       int32_t* record = st[i].args + prefix + at[i];
       if (at[i] == st[i].words || record[0] != index) continue;
       if (st[i].words - at[i] < 3 || (!edges && mask)) goto invalid;
       int bit = g_placement[st[i].process].domain == CDSP1_DOMAIN_ID ? 2 : 1;
       if (mask & bit) goto invalid;
-      mask |= bit;
       unsigned kernel = record[1], n = record[2];
-      if (kernel >= TL_SEQ_KERNELS || n != tl_seq_kernels[kernel].count ||
-          n > (unsigned)(st[i].words - at[i] - 3) / 3) goto invalid;
+      if (kernel >= TL_SEQ_KERNELS || n > (unsigned)(st[i].words - at[i] - 3) / 3) goto invalid;
+      unsigned arity = tl_seq_kernels[kernel].count;
+      // Compare ids before replacing them with fds. A gang cannot admit
+      // one member while the other skips the rendezvous.
+      if (n != arity) {{
+        if (page < 0 || n != arity + 1) goto invalid;
+        int32_t* condition = record + 3 + arity * 3;
+        if (condition[0] != {_WHEN} && condition[0] != {_UNLESS}) goto invalid;
+        if (mask && memcmp(guard, condition, sizeof(guard))) goto invalid;
+        memcpy(guard, condition, sizeof(guard));
+      }} else if (guard[0]) goto invalid;
+      mask |= bit;
       for (unsigned j = 0; j < n; ++j) {{
         int32_t* arg = record + 3 + j * 3;
         unsigned param = tl_seq_kernels[kernel].first + j;
+        unsigned id = arg[1], offset = arg[2];
+        if (j == arity || arg[0] == {_WORD}) {{
+          if (page < 0 || (j < arity && !tl_seq_params[param].integer) ||
+              id >= MAX_BUFFERS || id == (unsigned)page || id == (unsigned)control ||
+              !g_buffers[id].ptr || g_buffers[id].fd < 0 || g_buffers[id].streamed ||
+              !(g_buffers[id].procs >> st[i].process & 1) || offset % 4 ||
+              (uint64_t)offset + 4 > g_buffers[id].size) goto invalid;
+          arg[1] = g_buffers[id].fd;
+          continue;
+        }}
         if (tl_seq_params[param].scalar) {{
           if (arg[0] != {_SCALAR} && arg[0] != {_STEP}) goto invalid;
           continue;
         }}
-        unsigned id = arg[1], offset = arg[2];
-        if (id >= MAX_BUFFERS || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
+        if (id >= MAX_BUFFERS || id == (unsigned)page || !g_buffers[id].ptr || !(g_buffers[id].procs >> st[i].process & 1) ||
             (g_buffers[id].streamed && g_buffers[id].recycle != recycle) ||
             arg[0] != (g_buffers[id].streamed ? {_STREAMED} : {_RESIDENT}) ||
             offset % {_ALIGN} || offset > g_buffers[id].size ||
@@ -1016,19 +1103,22 @@ static int serve_stages(int cli, int edges) {{
   }}
   for (unsigned i = 0; i < h[0]; ++i)
     if (at[i] != st[i].words) goto invalid;
+  if (edges && (active != 3 || (g_buffers[control].procs & used) != (unsigned)used)) goto invalid;
+  if (page >= 0) {{
+    if ((g_buffers[page].procs & used) != (unsigned)used) goto invalid;
+    st->schedule_page = (uint32_t*)g_buffers[page].ptr;
+    memset(st->schedule_page, 0, {_SchedulePage.BYTES});
+    st->schedule_page[{_SchedulePage.HEADER * _ALIGN // 4}] = {_SchedulePage.VERSION};
+    for (unsigned i = 0; i < h[0]; ++i)
+      if ({iface}_sync(g_handles[st[i].process], g_buffers[page].fd, 0, {_SchedulePage.BYTES}, 0) != AEE_SUCCESS)
+        goto failed;
+  }}
   if (edges) {{
-    if (active != 3 || (g_buffers[control].procs & used) != (unsigned)used) goto invalid;
     uint32_t bytes = (6 + 2 * h[2]) * {_ALIGN}u;
-    if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) {{
-      reply(cli, {_STREAM_ERROR}, 0, 0);
-      goto invalid;
-    }}
+    if (sync_buffer(control, 0, bytes, 0) != AEE_SUCCESS) goto failed;
     memset(g_buffers[control].ptr, 0, bytes);
   }}
-  if ((recycle || (!edges && h[0] > 1)) && !g_turn && open_turn()) {{
-    reply(cli, {_STREAM_ERROR}, 0, 0);
-    goto invalid;
-  }}
+  if ((recycle || (!edges && h[0] > 1)) && !g_turn && open_turn()) goto failed;
   for (unsigned i = 0; i < h[0]; ++i) {{
     st[i].turn = h[0] == 1 ? -1 : g_turn_fd;
     if (recycle || (g_multiple_domains && h[0] > 1)) st[i].flags |= {_BOUND_TURN_WAIT};
@@ -1037,6 +1127,11 @@ static int serve_stages(int cli, int edges) {{
     if (recycle) {{
       *dst++ = g_turn_fd;
       *dst++ = st[i].process;
+    }}
+    if (page >= 0) {{
+      *dst++ = g_buffers[page].fd;
+      *dst++ = st[i].process;
+      *dst++ = used;
     }}
     if (edges) {{
       memcpy(dst, plan, 8u * h[2]);
@@ -1048,6 +1143,8 @@ static int serve_stages(int cli, int edges) {{
   }}
   free(plan);
   return launch_pipeline(cli, st, h[0], 1);
+failed:
+  pipeline_reply(cli, st, h[0], {_STREAM_ERROR});
 invalid:
   free(plan);
   for (unsigned i = 0; i < h[0]; ++i) free(st[i].args);
@@ -1056,6 +1153,7 @@ invalid:
 
 // One operation of the host; nonzero ends the connection.
 static int serve(int cli, unsigned char op, int* running) {{
+  if (op == {_OP_CANCEL}) return 0;  // raced with the final frame
   if (op == {_OP_CLOSE}) return 1;
   if (op == {_OP_SHUTDOWN}) {{ *running = 0; return 1; }}
   if (op == {_OP_CLOSE_STREAM}) {{
@@ -1119,7 +1217,12 @@ static int serve(int cli, unsigned char op, int* running) {{
       if (!st[i].args || read_full(cli, st[i].args, sizeof(int32_t) * 3 * sh[2])) {{ ++read; break; }}
       // Resident arguments name buffers the stage's process maps; the DSP takes their fds.
       for (int j = 0; j < sh[2]; ++j) {{
-        if (st[i].args[3 * j] != {_RESIDENT}) continue;
+        int kind = st[i].args[3 * j];
+        if (kind == {_SCALAR} || kind == {_STEP}) continue;
+        if (kind != {_RESIDENT}) {{
+          for (int k = 0; k <= i; ++k) free(st[k].args);
+          return 1;
+        }}
         int id = st[i].args[3 * j + 1];
         int mapped = id >= 0 && id < MAX_BUFFERS && g_buffers[id].ptr && (g_buffers[id].procs >> sh[1] & 1);
         ok = ok && mapped;
@@ -1234,7 +1337,7 @@ static int serve_session(int port, int connect_timeout_ms) {{
   printf("AGENT_READY port=%d\\n", ntohs(addr.sin_port)); fflush(stdout);
   // One control connection owns this Session. Its EOF also handles legacy
   // adbd, which may keep the shell's stdin open after the host disappears.
-  // A synchronous FastRPC call must return before EOF can be observed.
+  // During a dynamic call the service thread also watches for EOF.
   struct pollfd incoming = {{srv, POLLIN, 0}};
   int cli = poll(&incoming, 1, connect_timeout_ms) > 0 && (incoming.revents & POLLIN) ? accept(srv, 0, 0) : -1;
   close(srv);
@@ -1251,6 +1354,7 @@ static int serve_session(int port, int connect_timeout_ms) {{
 }}
 
 int main(int argc, char** argv) {{
+  configure_service();
   // A lost release acknowledgement must still reach the PD close loop.
   signal(SIGPIPE, SIG_IGN);
   // The port to listen on, 0 for one the kernel picks, which it reports.
@@ -1560,6 +1664,24 @@ def lower_kernels(kernels, target="hexagon") -> list[tuple[str, str, list, list]
     return lowered
 
 
+class PipelineEvent(NamedTuple):
+    """One emission, with zero-based process, step and global stage indices."""
+
+    process: int
+    step: int
+    stage: int
+    tag: int
+    value: int
+
+
+class PipelineResult(NamedTuple):
+    """Completed steps, a stop bound, and whether the agent observed cancellation."""
+
+    steps: int
+    stopped: bool
+    cancelled: bool = False
+
+
 @dataclass
 class _PipelineStage:
     """One process's work at a global stage index."""
@@ -1569,6 +1691,7 @@ class _PipelineStage:
     process: int
     streamed: dict[int, int]  # allocation id -> full fd length
     words: list[int]
+    word_ids: tuple[int, ...] = ()
 
 
 def _adjacent_allocations(stages, i, steps):
@@ -1633,6 +1756,7 @@ class Session:
     _recycle_iova = False
     prefetch = True
     _multiple_domains = False
+    _schedule_id: int | None = None
 
     # This limit applies independently to each FastRPC domain.
     MAX_PROCESSES = _PROCESSES_PER_DOMAIN
@@ -1664,6 +1788,10 @@ class Session:
 
     # In a pipeline stage's arguments, the step's index.
     STEP = _Step()
+
+    # Reserved PipelineEvent tags for pipeline(debug_words=True).
+    GUARD_TAG = -(1 << 31)
+    WORD_TAG = GUARD_TAG + 1
 
     def __init__(
         self,
@@ -2041,6 +2169,34 @@ class Session:
             raise ValueError(f"argument {i} of {kernel.name} runs on process {process}, its buffer is mapped into {list(buf.processes)}")
         return allocation
 
+    @dataclass(frozen=True)
+    class Word:
+        """An int32 read at stage admission from a resident buffer.
+
+        The byte offset is relative to the supplied view and must be a
+        multiple of four. Map the buffer in every process that reads it.
+        Kernel writers must use DMA into a DMA-only buffer and finish
+        before the reading stage. See :meth:`Session.pipeline`.
+        """
+
+        buffer: DeviceBuffer
+        offset: int
+
+    def _pipeline_word(self, word: Session.Word, process: int, kind: int) -> list[int]:
+        if not isinstance(word, Session.Word) or not isinstance(word.buffer, DeviceBuffer):
+            raise TypeError("a pipeline word requires Session.Word(buffer, offset)")
+        buf = word.buffer
+        if buf.session is not self:
+            raise ValueError("Session.Word buffer belongs to another session")
+        if buf.streamed:
+            raise ValueError("Session.Word requires a resident buffer")
+        if process not in buf.processes:
+            raise ValueError(f"Session.Word buffer is not mapped in process {process}")
+        offset = operator.index(word.offset)
+        if isinstance(word.offset, bool) or offset < 0 or offset + 4 > buf.nbytes or offset % 4 or buf.offset % 4:
+            raise ValueError("Session.Word offset must be 4-byte aligned and within the buffer view")
+        return [kind, buf.id, buf.offset + offset]
+
     def _pipeline_member(self, index: int, kernel: SessionKernel, process: int, args) -> _PipelineStage:
         """Encode one member independently of group placement and turn order."""
         if kernel.session is not self or not 0 <= process < self.processes:
@@ -2049,8 +2205,14 @@ class Session:
             raise TypeError(f"{kernel.name} takes all its {len(kernel.plans)} arguments in a pipeline, got {len(args)}")
         needed = {}
         words = []
+        word_ids = []
         for i, (plan, value) in enumerate(zip(kernel.plans, args)):
-            if isinstance(value, _Step):
+            if isinstance(value, Session.Word):
+                if not plan.is_integer_scalar:
+                    raise ValueError(f"argument {i} of {kernel.name}: Session.Word requires a 32-bit integer scalar")
+                words += self._pipeline_word(value, process, _WORD)
+                word_ids.append(value.buffer.id)
+            elif isinstance(value, _Step):
                 if not plan.is_scalar:
                     raise ValueError(f"argument {i} of {kernel.name} is a buffer; Session.STEP stands for a scalar")
                 if plan.ctype == "float":
@@ -2065,18 +2227,22 @@ class Session:
                 words += [_STREAMED if allocation.streamed else _RESIDENT, value.id, value.offset]
             else:
                 raise TypeError(f"argument {i} of {kernel.name}: a pipeline takes device buffers and scalars")
-        return _PipelineStage(index, kernel.index, process, needed, words)
+        return _PipelineStage(index, kernel.index, process, needed, words, tuple(word_ids))
 
     @dataclass(frozen=True)
     class Stage:
-        """A member triple or list of triples with an outgoing handoff ring.
+        """A member triple or list of triples with an optional guard and ring.
 
-        Supply the depth on every edge except the final stage, which has
-        no outgoing edge. Kernels use STEP modulo the depth to address slots.
+        Supply a positive depth on every edge except the final stage for
+        overlap. Zero means no outgoing ring. Kernels use STEP modulo the
+        depth to address slots. Pass one Session.Word as ``when`` (nonzero)
+        or ``unless`` (zero) to condition the entire stage, including a gang.
         """
 
         members: Sequence
-        ring_depth: int | None = None
+        ring_depth: int | None = 0
+        when: Session.Word | None = field(default=None, kw_only=True)
+        unless: Session.Word | None = field(default=None, kw_only=True)
 
     @staticmethod
     def control_bytes(stages: int) -> int:
@@ -2090,11 +2256,16 @@ class Session:
         depths = []
         for index, stage in enumerate(stages):
             depth = None
+            guard = None
             if isinstance(stage, Session.Stage):
+                if stage.when is not None and stage.unless is not None:
+                    raise ValueError("a stage cannot specify both when and unless")
+                guard = stage.when if stage.when is not None else stage.unless
+                kind = _WHEN if stage.when is not None else _UNLESS
                 depth = stage.ring_depth
                 stage = stage.members
-            if depth is not None and (type(depth) is not int or not 1 <= depth < 1 << 31):
-                raise ValueError("ring_depth must be a positive int32")
+            if depth is not None and (type(depth) is not int or not 0 <= depth < 1 << 31):
+                raise ValueError("ring_depth must be a nonnegative int32")
             depths.append(depth or 0)
             if not stage:
                 raise ValueError("an empty gang has no members")
@@ -2104,6 +2275,10 @@ class Session:
             local = [self._pipeline_member(index, *member) for member in members]
             if len(local) == 2 and (not self._multiple_domains or self.domains[local[0].process] == self.domains[local[1].process]):
                 raise ValueError("gang members must run on distinct cDSPs")
+            if guard is not None:
+                for record in local:
+                    record.words += self._pipeline_word(guard, record.process, kind)
+                    record.word_ids += (guard.buffer.id,)
             records.extend(local)
         if any(depths) and (depths[-1] or not all(depths[:-1])):
             raise ValueError("set ring_depth on every stage except the last")
@@ -2114,7 +2289,17 @@ class Session:
             raise ValueError("overlapped steps require both cDSPs")
         return records, groups, depths
 
-    def pipeline(self, stages, steps: int, *, prefetch: bool | None = None, control: DeviceBuffer | None = None) -> None:
+    def pipeline(
+        self,
+        stages,
+        steps: int,
+        *,
+        prefetch: bool | None = None,
+        control: DeviceBuffer | None = None,
+        dynamic: bool = False,
+        on_event: Callable[[PipelineEvent], object] | None = None,
+        debug_words: bool = False,
+    ) -> PipelineResult:
         """Run ordered ``(kernel, process, args)`` stages for each of ``steps`` steps.
 
         A list of triples at one stage runs as a gang on distinct cDSPs.
@@ -2124,12 +2309,45 @@ class Session:
         the page automatically. Use :class:`Stage` with outgoing ring depths
         to overlap steps. Otherwise stages and steps run in strict order.
 
+        Return ``PipelineResult(steps, stopped, cancelled)``. With ``dynamic=True``, a
+        kernel can call ``tl_sched_stop()`` to finish the current step and
+        stop. The count includes that step, even on a last-step request.
+        Strict schedules start no later step. In a ring, already admitted
+        stages of later steps can finish with unspecified outputs. Without a
+        request, or with the default ``dynamic=False``, the result is
+        ``(steps, False, False)``. Dynamic calls share one 64 KiB resident buffer.
+
+        Passing ``on_event`` enables dynamic scheduling. One worker per process
+        may call ``tl_sched_emit(tag, value)``. Each call queues one record in a
+        256-entry ring. A full ring blocks for up to five seconds. The host
+        invokes ``on_event(PipelineEvent(process, step, stage, tag, value))``
+        in arrival order, preserving each process's order. Without a callback
+        it drains and discards events. Do not reenter this Session from the callback.
+
+        A truthy return sends one cancellation request. If the callback raises,
+        the host requests cancellation, drains the reply without further callbacks
+        and re-raises the exception. The first stage to observe cancellation
+        asks to finish its step and stop. Kernels can poll ``tl_sched_cancelled()``.
+        A late request can set ``cancelled`` without shortening the run.
+
+        A ``Session.Word`` as a 32-bit integer argument or a stage's
+        ``when`` or ``unless`` guard enables dynamic scheduling. A skipped
+        stage still signals completion. Use DMA into a DMA-only buffer to
+        publish words before their readers. Strict schedules allow earlier
+        stages or steps, edge schedules require a predecessor, and rings
+        require a same-step predecessor. Keep the value stable until all
+        readers finish. With ``debug_words=True``, each process emits the
+        raw guard value (GUARD_TAG), then each indirect argument (WORD_TAG)
+        in parameter order, including for skipped stages.
+
         Each participating process gets one FastRPC call. Arguments are device
         buffers, scalars and ``Session.STEP + k`` for the step index plus k.
         Data exchanged between processes must move by DMA. Each pair of
         consecutive stages on a process must fit its streamed budget together,
         including the last and first across steps. Views count their entire
         allocation once. ``prefetch=False`` maps inline for this invocation.
+        Dynamic strict schedules can prefetch across steps and retire
+        unused mappings on stop. Dynamic rings always map inline.
         Gang, ring and IOVA waits each have a five-second DSP deadline. Ordinary
         multi-domain turns retain their 30-second limit. Expiration or a
         mapping failure aborts the pipeline and retires the Session.
@@ -2141,17 +2359,26 @@ class Session:
             prefetch = self.prefetch
         if not isinstance(prefetch, bool):
             raise ValueError("prefetch must be a bool")
+        if not isinstance(dynamic, bool):
+            raise ValueError("dynamic must be a bool")
+        if not isinstance(debug_words, bool):
+            raise ValueError("debug_words must be a bool")
+        if on_event is not None:
+            if not callable(on_event):
+                raise TypeError("on_event must be callable")
+            dynamic = True
         steps = operator.index(steps)
         if steps >= 1 << 31 or steps * len(stages) >= 1 << 32:
             raise ValueError("pipeline steps or turn numbers overflow the wire format")
         if steps < 0:
             raise ValueError(f"a pipeline runs 0 steps or more, not {steps}")
         records, groups, depths = self._pipeline_plan(stages)
+        dynamic = dynamic or debug_words or any(record.word_ids for record in records)
         edges = len(records) != len(stages) or any(depths)
         recycle = self._recycle_iova and any(record.streamed for record in records)
         if control is not None and not edges:
             raise ValueError("control requires gang stages or a ring")
-        grouped = self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
+        grouped = dynamic or self._multiple_domains or len(groups) != len(stages) or any(record.streamed for record in records)
         if not grouped:
             # Preserve the original resident pipeline frame, including stage order.
             wire = [struct.pack("<Bii", _OP_PIPELINE, len(stages), steps)]
@@ -2160,7 +2387,9 @@ class Session:
                 wire.append(struct.pack(f"<iii{len(words)}i", stage.kernel, stage.process, len(words) // 3, *words))
         else:
             op = _OP_EDGES if edges else _OP_STAGES
-            flags = int(prefetch) | (_RECYCLE_IOVA if recycle else 0)
+            flags = int(prefetch) | (_RECYCLE_IOVA if recycle else 0) | (_DYNAMIC if dynamic else 0)
+            if debug_words:
+                flags |= _DEBUG_WORDS
             wire = [struct.pack("<BiiiIi", op, len(groups), steps, len(stages), self.streamed_budget, flags)]
             for process, local in groups.items():
                 wire.append(_stage_schedule(process, local, steps, self.streamed_budget))
@@ -2169,9 +2398,7 @@ class Session:
         temporary = None
         if edges:
             size = self.control_bytes(len(stages))
-            if control is None:
-                temporary = control = self.buffer(size, processes=list(groups))
-            elif (
+            if control is not None and (
                 not isinstance(control, DeviceBuffer)
                 or control.session is not self
                 or control.streamed
@@ -2180,18 +2407,31 @@ class Session:
                 or not groups.keys() <= set(control.processes)
             ):
                 raise ValueError(f"control must be a shared resident buffer of at least {size} bytes at offset zero")
+            if control is not None and any(control.id in record.word_ids for record in records):
+                raise ValueError("Session.Word requires a buffer separate from control")
+        extra = b""
         if edges or recycle:
             extra = struct.pack("<i", math.ceil(CALL_TIMEOUT * 1000))
-            if recycle:
-                extra += struct.pack("<I", self.iova_budget)
-            if edges:
-                extra += struct.pack(f"<i{len(depths)}i", control.id, *depths)
+        if recycle:
+            extra += struct.pack("<I", self.iova_budget)
+        if dynamic:
+            if self._schedule_id is None:
+                self._schedule_id = self.buffer(_SchedulePage.BYTES).id
+            extra += struct.pack("<i", self._schedule_id)
+        if edges:
+            if control is None:
+                temporary = control = self.buffer(size, processes=list(groups))
+            extra += struct.pack(f"<i{len(depths)}i", control.id, *depths)
+        if extra:
             wire.insert(1, extra)
         try:
             # One write: adb relays each as a packet (see the agent's reply()).
             with self._exchange():
                 self._sock.sendall(b"".join(wire))
-                self._status("a pipeline", grouped=grouped)
+                if not dynamic:
+                    self._status("a pipeline", grouped=grouped)
+                    return PipelineResult(steps, False)
+                result, callback_error = self._pipeline_frames(groups, steps, on_event)
         except (OSError, RuntimeError) as exc:
             if self._closed and not isinstance(exc, _KernelError):
                 if isinstance(exc, TimeoutError) and not (edges or recycle):
@@ -2201,10 +2441,54 @@ class Session:
         finally:
             if temporary is not None and not self._closed:
                 temporary.free()
+        # The exchange completed. A user exception must not poison the Session.
+        if callback_error is not None:
+            raise callback_error
+        return result
 
-    def _status(self, what: str, *, grouped: bool = False) -> None:
-        status = self._recv(1)[0]
-        if grouped and (self._multiple_domains or self._recycle_iova) and status == _TURN_TIMEOUT:
+    def _pipeline_frames(self, groups, steps, on_event):
+        sent_cancel = False
+        callback_error = None
+        indices = {p: {stage.index for stage in local} for p, local in groups.items()}
+        while True:
+            kind = self._recv(1)[0]
+            if kind == 0:
+                status, done, flags = struct.unpack("<BIB", self._recv(6))
+                stopped = bool(flags & 1)
+                if flags & ~3 or done > steps or (not stopped and done != steps) or (stopped and not done):
+                    raise RuntimeError("invalid dynamic pipeline reply")
+                try:
+                    self._status("a pipeline", grouped=True, status=status, dynamic=True)
+                except _KernelError:
+                    if callback_error is None:
+                        raise
+                return PipelineResult(done, stopped, bool(flags & 2)), callback_error
+            if kind != 1:
+                raise RuntimeError("invalid dynamic pipeline frame type")
+            process, count = struct.unpack("<BH", self._recv(3))
+            if process not in indices or not 1 <= count <= _SchedulePage.CAPACITY:
+                raise RuntimeError("invalid dynamic pipeline event header")
+            records = self._recv(count * _SchedulePage.RECORD_BYTES)
+            for step, stage, tag, value in struct.iter_unpack("<IIii", records):
+                if step >= steps or stage not in indices[process]:
+                    raise RuntimeError("invalid dynamic pipeline event")
+                if on_event is None or callback_error is not None:
+                    continue
+                try:
+                    cancel = bool(on_event(PipelineEvent(process, step, stage, tag, value)))
+                except BaseException as exc:
+                    callback_error = exc
+                    cancel = True
+                if cancel and not sent_cancel:
+                    self._sock.sendall(bytes([_OP_CANCEL]))
+                    sent_cancel = True
+
+    def _status(self, what: str, *, grouped: bool = False, status: int | None = None, dynamic: bool = False) -> None:
+        if status is None:
+            status = self._recv(1)[0]
+        if grouped and (dynamic or self._multiple_domains or self._recycle_iova) and status == _TURN_TIMEOUT:
+            if dynamic:
+                raise RuntimeError("Hexagon session: dynamic pipeline timed out, closing the session")
             raise RuntimeError("Hexagon session: a DSP pipeline turn timed out, closing the session")
         if grouped and status == _STREAM_ERROR:
             # A failed HAP map can wedge a subsequent kernel in the same PD.

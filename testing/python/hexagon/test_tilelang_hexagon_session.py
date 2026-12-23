@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 from threading import Barrier
 import time
 from types import SimpleNamespace
@@ -1006,19 +1007,34 @@ def test_session_dispatch_lifecycle_on_host(tmp_path):
             subprocess.run([str(executable), mode, failure], check=True, timeout=10)
 
 
-def test_session_pipeline_error_propagation_on_host(tmp_path):
+@pytest.fixture(scope="module")
+def pipeline_agent(tmp_path_factory):
+    from tilelang.engine.param import KernelParam
+
+    tmp_path = tmp_path_factory.mktemp("pipeline-agent")
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("a host C compiler is required for the pipeline error test")
     # Compile the actual generated handler and launch function. Only the
     # FastRPC/I/O boundary is replaced; pthread synchronization remains real.
-    agent = session.gen_agent("tl_session_x")
+    agent = session.gen_agent(
+        "tl_session_x",
+        [
+            ("work", "", fastrpc._plan([KernelParam("int32", [32])], [])),
+            ("integer", "", fastrpc._plan([KernelParam("int32", [])], [])),
+            ("floating", "", fastrpc._plan([KernelParam("float32", [])], [])),
+        ],
+    )
     launch = agent[agent.index("struct launch_gate {") : agent.index("static int sync_buffer(")]
+    metadata = agent[agent.index("#define TL_SEQ_KERNELS") : agent.index("struct tl_seq_op {")]
+    groups = agent[agent.index("static int serve_stages(") : agent.index("// One operation of the host")]
     start = agent.index(f"  if (op == {session._OP_PIPELINE}) {{")
     handler = agent[start : agent.index(f"  if (op == {session._OP_ALLOC} ||", start)]
     harness = Path(__file__).with_name("session_pipeline_host.c").read_text()
     source, executable = tmp_path / "pipeline.c", tmp_path / "pipeline"
-    source.write_text(harness.replace("// GENERATED_PIPELINE_LAUNCH", launch).replace("// GENERATED_PIPELINE_HANDLER", handler))
+    source.write_text(
+        harness.replace("// GENERATED_PIPELINE_LAUNCH", launch + metadata + groups).replace("// GENERATED_PIPELINE_HANDLER", handler)
+    )
     subprocess.run(
         [
             compiler,
@@ -1031,6 +1047,9 @@ def test_session_pipeline_error_propagation_on_host(tmp_path):
             f"-DTEST_PIPELINE_OP={session._OP_PIPELINE}",
             f"-DTEST_RESIDENT={session._RESIDENT}",
             f"-DTEST_STEP={session._STEP}",
+            f"-DTEST_DYNAMIC={session._DYNAMIC}",
+            f"-DTEST_DEBUG_WORDS={session._DEBUG_WORDS}",
+            f"-DTEST_STREAM_ERROR={session._STREAM_ERROR}",
             f"-DTEST_TURN_GAVE_UP={session._TURN_GAVE_UP}",
             f"-DTEST_KERNEL_STATUS_BASE={fastrpc.KERNEL_STATUS_BASE}",
             str(source),
@@ -1040,7 +1059,45 @@ def test_session_pipeline_error_propagation_on_host(tmp_path):
         check=True,
         timeout=30,
     )
-    subprocess.run([str(executable)], check=True, timeout=10)
+    return executable
+
+
+def test_session_pipeline_error_propagation_on_host(pipeline_agent):
+    subprocess.run([pipeline_agent], check=True, timeout=10)
+
+
+@pytest.mark.parametrize("mode", ["default", "sleep", "unpinned"])
+def test_dynamic_poll_mode(pipeline_agent, monkeypatch, mode):
+    if mode == "default":
+        monkeypatch.delenv("TL_HEXAGON_SERVICE_POLL", raising=False)
+    else:
+        monkeypatch.setenv("TL_HEXAGON_SERVICE_POLL", mode)
+    subprocess.run([pipeline_agent, "poll", mode], check=True, timeout=5)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux CPU affinity")
+def test_dynamic_service_cpu(pipeline_agent, tmp_path):
+    def selected():
+        return int(subprocess.check_output([pipeline_agent, "cpu", tmp_path], timeout=5))
+
+    # Only CPUs 1 and 3 are allowed. CPU 0 is smaller than both.
+    for cpu, freq in enumerate([100, 400, 200, 800]):
+        path = tmp_path / f"cpu{cpu}" / "cpufreq"
+        path.mkdir(parents=True)
+        (path / "cpuinfo_max_freq").write_text(str(freq))
+    assert selected() == 1
+    for cpu, capacity in enumerate([10, 100, 20, 50]):
+        (tmp_path / f"cpu{cpu}" / "cpu_capacity").write_text(str(capacity))
+    assert selected() == 3
+    capacity = tmp_path / "cpu3/cpu_capacity"
+    capacity.write_text("100")
+    assert selected() == -1
+    capacity.write_text("invalid")
+    assert selected() == 1  # Retry the full set using frequency.
+    frequency = tmp_path / "cpu1/cpufreq/cpuinfo_max_freq"
+    frequency.unlink()
+    frequency.mkdir()  # Read fails even under a privileged test runner.
+    assert selected() == -1
 
 
 class _LocalAgent:
@@ -1539,13 +1596,187 @@ def test_resident_allocation_run_and_pipeline_keep_original_frames():
     kernel = session.SessionKernel(instance, 0, "read", [KernelParam("int32", [32]), KernelParam("int32", [])], [])
     buffer = instance.buffer(256).at(128)
     kernel(buffer, 7, process=1)
-    instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3)
+    assert instance.pipeline([(kernel, 1, [buffer, 7]), (kernel, 0, [buffer, instance.STEP])], 3) == session.PipelineResult(3, False)
     assert sock.sent == [
         struct.pack("<BQI", 3, 256, 3),
         struct.pack("<B11i", 1, 0, 2, 0, 1, 0, 1, 128, 3, 7, 0, 0),
         struct.pack("<B20i", 9, 2, 3, 0, 1, 2, 0, 1, 128, 3, 7, 0, 0, 0, 2, 0, 1, 128, 4, 0, 0),
     ]
     instance.close()
+
+
+def test_pipeline_word_frames_and_guard_debug_events():
+    from tilelang.engine.param import KernelParam
+
+    final = struct.pack("<BBIB", 0, 0, 1, 0)
+    events = struct.pack("<BBHIIiiIIii", 1, 0, 2, 0, 0, session.Session.GUARD_TAG, -1, 0, 0, session.Session.WORD_TAG, -7)
+    sock = _WireSocket(struct.pack("<ii", 1, 2) + final * 2 + events + final + bytes(1))
+    s, _ = _wire_session(sock)
+    state = s.buffer(256).at(128, 12)
+    k = session.SessionKernel(s, 0, "position", [KernelParam("int32", [])], [])
+    call = (k, 0, [s.Word(state, 8)])
+    flag = s.Word(state, 0)
+    assert s.pipeline([call], 1) == (1, False, False)
+    assert sock.sent[-1] == struct.pack("<BiiiIi9i", 13, 1, 1, 1, s.streamed_budget, 33, 2, 0, 6, 0, 0, 1, 7, 1, 136)
+    assert s.pipeline([s.Stage((k, 0, [3]), when=flag)], 1) == (1, False, False)
+    assert sock.sent[-1] == struct.pack("<BiiiIi12i", 13, 1, 1, 1, s.streamed_budget, 33, 2, 0, 9, 0, 0, 2, 3, 3, 0, 8, 1, 128)
+    seen = []
+    s.pipeline([s.Stage(call, unless=flag)], 1, debug_words=True, on_event=seen.append)
+    assert sock.sent[-1] == struct.pack("<BiiiIi12i", 13, 1, 1, 1, s.streamed_budget, 97, 2, 0, 9, 0, 0, 2, 7, 1, 136, 9, 1, 128)
+    assert seen == [(0, 0, 0, s.GUARD_TAG, -1), (0, 0, 0, s.WORD_TAG, -7)]
+    s.pipeline([s.Stage((k, 0, [4]), ring_depth=0)], 1)
+    assert sock.sent[-1] == struct.pack("<B8i", 9, 1, 1, 0, 0, 1, 3, 4, 0)
+    s.close()
+
+
+def test_pipeline_word_validation_before_submission():
+    from tilelang.engine.param import KernelParam
+
+    sock = _WireSocket()
+    s, buf = _wire_session(sock)
+    other, foreign = _wire_session(_WireSocket())
+    s._domains, s._multiple_domains, s.processes = (3, 4), True, 2
+    a, b = ((s.kernels[0], p, []) for p in (0, 1))
+    word = s.Word(buf, 0)
+    for offset in (-4, 1, 128, 1 << 32, True):
+        with pytest.raises(ValueError, match="offset"):
+            s.pipeline([s.Stage(a, when=s.Word(buf, offset))], 1)
+    with pytest.raises(ValueError, match="offset"):
+        s.pipeline([s.Stage(a, when=s.Word(buf.at(0, 7), 4))], 1)
+    with pytest.raises(TypeError, match="Session.Word"):
+        s.pipeline([s.Stage(a, unless=buf)], 1)
+    with pytest.raises(ValueError, match="both"):
+        s.pipeline([s.Stage(a, when=word, unless=word)], 1)
+    with pytest.raises(ValueError, match="another session"):
+        s.pipeline([s.Stage(a, when=s.Word(foreign, 0))], 1)
+    with pytest.raises(ValueError, match="process 1"):
+        s.pipeline([s.Stage([a, b], unless=word)], 1)
+    with pytest.raises(ValueError, match="debug_words"):
+        s.pipeline([a], 1, debug_words=1)
+    for param in (KernelParam("int32", [1]), KernelParam("float32", [])):
+        k = session.SessionKernel(s, 0, "k", [param], [])
+        with pytest.raises(ValueError, match="integer scalar"):
+            s.pipeline([(k, 0, [word])], 1)
+    k = session.SessionKernel(s, 0, "k", [KernelParam("uint32", [])], [])
+    assert s._pipeline_member(0, k, 0, [word]).words == [7, 0, 0]
+    with pytest.raises(ValueError, match="process 1"):
+        s.pipeline([(k, 1, [word])], 1)
+    buf._allocation.streamed = True
+    with pytest.raises(ValueError, match="resident"):
+        s.pipeline([(k, 0, [word])], 1)
+    buf._allocation.streamed = False
+    buf._allocation.alive = False
+    with pytest.raises(ValueError, match="no longer live"):
+        s.pipeline([s.Stage(a, unless=word)], 1)
+    assert not sock.sent
+    s.close()
+    other.close()
+
+
+def test_dynamic_pipeline_frames_reuse_one_page_and_consume_complete_errors():
+    cases = [(3, 2, 1), (3, 3, 1), (3, 3, 0), (0, 0, 0)]
+    replies = b"".join(struct.pack("<BBIB", 0, 0, done, flags) for _, done, flags in cases)
+    sock = _WireSocket(struct.pack("<iBBIB", 1, 0, 7, 1, 1) + replies + b"\0")
+    s, _ = _wire_session(sock)
+    s.processes = 2
+    plan = [(s.kernels[0], 1, [])]
+    with pytest.raises(session._KernelError):
+        s.pipeline(plan, 3, dynamic=True)
+    assert sock.sent[0] == struct.pack("<BQI", 3, 65536, 3)
+    page = s._allocations[1]
+    assert not page.streamed and page.processes == (0, 1)
+    for steps, done, flags in cases:
+        result = s.pipeline(plan, steps, dynamic=True)
+        assert isinstance(result, session.PipelineResult)
+        assert result.steps == done and result.stopped is bool(flags)
+        assert sock.sent[-1] == struct.pack("<BiiiIi6i", 13, 1, steps, 1, s.streamed_budget, 33, 1, 1, 3, 0, 0, 0)
+    assert s.pipeline(plan, 3) == session.PipelineResult(3, False)
+    assert len(sock.sent) == 7 and sock.sent[-1] == struct.pack("<B5i", 9, 1, 3, 0, 1, 0)
+    assert not sock.reply
+    s.close()
+    assert not page.alive
+
+
+def test_dynamic_ring_with_recycling_keeps_prefix_order():
+    from tilelang.engine.param import KernelParam
+
+    sock = _WireSocket(struct.pack("<iiiBBIB", 1, 2, 3, 0, 0, 1, 1))
+    s, _ = _wire_session(sock)
+    s._domains, s.processes, s._multiple_domains, s._recycle_iova = (3, 4), 2, True, True
+    k = session.SessionKernel(s, 0, "read", [KernelParam("int32", [32])], [])
+    buf = s.buffer(4096, streamed=True)
+    plan = [s.Stage((k, 0, [buf]), ring_depth=2), (k, 1, [buf])]
+    assert s.pipeline(plan, 4, dynamic=True, prefetch=False) == session.PipelineResult(1, True)
+    header = struct.pack("<BiiiIiiI4i", 15, 2, 4, 2, s.streamed_budget, 48, 600000, s.iova_budget, 2, 3, 2, 0)
+    groups = b"".join(struct.pack("<8i", p, 6, p, 0, 1, 6, 1, 0) for p in range(2))
+    assert sock.sent[-2:] == [header + groups, struct.pack("<Bi", 4, 3)]
+    sock.reply = b"\0"
+    s.close()
+
+
+def test_dynamic_pipeline_validation_precedes_allocation():
+    sock = _WireSocket(struct.pack("<i", -1))
+    s, buf = _wire_session(sock)
+    plan = [(s.kernels[0], 0, [])]
+    with pytest.raises(ValueError, match="dynamic must be a bool"):
+        s.pipeline(plan, 1, dynamic=1)
+    with pytest.raises(TypeError, match="on_event"):
+        s.pipeline(plan, 1, on_event=True)
+    with pytest.raises(ValueError, match="control requires"):
+        s.pipeline(plan, 1, dynamic=True, control=buf)
+    with pytest.raises(ValueError, match="overflow"):
+        s.pipeline(plan, 1 << 31, dynamic=True)
+    with pytest.raises(ValueError, match="at least one stage"):
+        s.pipeline([], 0, dynamic=True)
+    assert not sock.sent
+    with pytest.raises(RuntimeError, match="could not allocate"):
+        s.pipeline(plan, 1, dynamic=True)
+    assert s._schedule_id is None and not s._closed
+    s.close()
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        b"\x00\x00",
+        struct.pack("<BBIB", 1, 0, 2, 0),
+        struct.pack("<BBIB", 0, 0, 3, 1),
+        struct.pack("<BBIB", 0, 0, 1, 0),
+        struct.pack("<BBIB", 0, 0, 2, 4),
+        struct.pack("<BBIB", 0, 0, 0, 1),
+        struct.pack("<BBIB", 0, session._STREAM_ERROR, 1, 1),
+        struct.pack("<BBIB", 0, session._TURN_TIMEOUT, 2, 0),
+        struct.pack("<BBIB", 0, 0, 1, 2),
+        b"\x02",
+        struct.pack("<BBH", 1, 0, 0),
+        struct.pack("<BBH", 1, 0, 257),
+        struct.pack("<BBHIIii", 1, 1, 1, 0, 0, 0, 0),
+        struct.pack("<BBHIIii", 1, 0, 1, 2, 0, 0, 0),
+        struct.pack("<BBHIIii", 1, 0, 1, 0, 1, 0, 0),
+    ],
+)
+def test_invalid_or_unsafe_dynamic_reply_retires_session(frame):
+    sock = _WireSocket(struct.pack("<i", 1) + frame)
+    s, buf = _wire_session(sock)
+    with pytest.raises(RuntimeError, match="DSP state unknown"):
+        s.pipeline([(s.kernels[0], 0, [])], 2, dynamic=True)
+    assert sock.closed and not buf._allocation.alive
+
+
+def test_dynamic_callback_sends_one_cancel_and_accepts_late_flag():
+    records = struct.pack("<BBHIIiiIIii", 1, 0, 2, 0, 0, -1, 2, 0, 0, 3, -4)
+    sock = _WireSocket(struct.pack("<i", 1) + records * 2 + struct.pack("<BBIB", 0, 0, 1, 2))
+    s, _ = _wire_session(sock)
+    seen = []
+
+    def cancel(event):
+        seen.append(event)
+        return "stop"
+
+    assert s.pipeline([(s.kernels[0], 0, [])], 1, on_event=cancel) == (1, False, True)
+    assert seen == [(0, 0, 0, -1, 2), (0, 0, 0, 3, -4)] * 2
+    assert len(sock.sent) == 3 and sock.sent[-1] == bytes([session._OP_CANCEL])
+    s.close()
 
 
 @pytest.mark.parametrize("reply_kind", ["success", "kernel error", "truncated"])
