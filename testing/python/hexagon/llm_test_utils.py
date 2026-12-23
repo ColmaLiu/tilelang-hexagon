@@ -4,6 +4,7 @@ import math
 import os
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -117,6 +118,32 @@ def _write_model(path, wide):
         c, w, q = tiny_qwen3(vocab=3971)
         tensors, quant = build_tensors(c, w, q)
     return c, bundle.write(path, c.to_dict(), tensors, quant)
+
+
+# From the same logits the device routes a MoE token exactly as the NumPy
+# model (engine/weights/moe.py) does. Logits from another arithmetic, such as
+# a whole model's hidden state on the host, differ by their rounding, and the
+# HVX sigmoid (route's exact=False) by about 1e-6, so two experts whose scores
+# (sigmoid plus bias) lie closer than this may then trade places.
+ROUTE_TIE = 4e-6
+
+
+def near_tie_routes(sel, ref_sel, ref_score, tie=ROUTE_TIE) -> int:
+    """The number of routes sel [..., k] that differ from the model's
+    ref_sel, all at near ties: each expert the device took scores, by the
+    model's ref_score [..., E], within `tie` of the best expert not yet
+    taken. Usually the model's 4th and 5th experts are that close. Any other
+    difference fails."""
+    k = np.shape(sel)[-1]
+    sel, ref_sel = np.reshape(sel, (-1, k)), np.reshape(ref_sel, (-1, k))
+    score = np.reshape(ref_score, (len(sel), -1)).astype(np.float64)
+    differ = np.flatnonzero((sel != ref_sel).any(-1))
+    for r in differ:
+        free = np.ones(score.shape[1], bool)
+        for e in sel[r]:
+            assert free[e] and score[r, e] >= score[r, free].max() - tie, f"route {r}: {sel[r].tolist()}, the model's {ref_sel[r].tolist()}"
+            free[e] = False
+    return len(differ)
 
 
 def rounding_rows(cols: int = 1024) -> torch.Tensor:
