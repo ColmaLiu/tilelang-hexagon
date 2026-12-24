@@ -23,13 +23,14 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
-from engine.kernels.common.moe import route  # noqa: E402
+from engine.kernels.common.moe import route, router_logits  # noqa: E402
 from engine.kernels.lfm import prefill_moe_w8a8 as pk  # noqa: E402
-from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, quantize_down  # noqa: E402
+from engine.kernels.common.w8a8 import ATT, R  # noqa: E402
+from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, GATE_ROWS, gate_scales, quantize_down, write_gate_chunk  # noqa: E402
 from engine.weights import moe  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
-from engine.weights.w8a8 import quantize_rows  # noqa: E402
-from llm_test_utils import ROUTE_TIE, SIGMOID_ERROR, near_tie_routes  # noqa: E402
+from engine.weights.w8a8 import quantize_rows, requantize_block  # noqa: E402
+from llm_test_utils import LOGIT_ERROR, ROUTE_TIE, SIGMOID_ERROR, logit_error, near_tie_routes  # noqa: E402
 
 pytestmark = [
     pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="requires the Hexagon SDK simulator"),
@@ -55,8 +56,10 @@ def _ties(router, bias):
 
 
 def test_router_rows_and_routes(arch, tmp_path):
-    """Eight rows at a time: the router logits bit for bit as the decode's
-    (weights.moe.router_logits), and the decode's routing macro on them."""
+    """Eight rows at a time: the decode's router logits (HVX dot products in
+    qf32) within LOGIT_ERROR of weights.moe.router_logits, and the decode's
+    routing macro on them: from the device's own scores the model's routes
+    bit for bit, from the model's logits the same but for near ties."""
     rows = 64
 
     @T.prim_func
@@ -72,18 +75,17 @@ def test_router_rows_and_routes(arch, tmp_path):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
             rt = pk.routing_state(rows, E, D, K)
-            group = T.alloc_shared((8, D), "float32")
-            lanes = T.alloc_shared((8 * E, pk.LANES), "float32")
-            logit = T.alloc_shared((8 * E,), "float32")
+            group = T.alloc_shared((pk.ROUTE_ROWS, D), "float32")
+            logit = T.alloc_shared((pk.ROUTE_ROWS, E), "float32")
             T.copy(router, rt.rv)
             for g in T.serial(rows // 8):
                 T.copy(X[g * 8 : g * 8 + 8, :], group)
-                pk.router_rows(rt.rv, group, lanes, logit, 8, E, D)
+                router_logits(rt.rv, group, logit)
                 for r in T.serial(8):
                     for e in T.Parallel(E):
-                        logits[g * 8 + r, e] = logit[r * E + e]
+                        logits[g * 8 + r, e] = logit[r, e]
                     route(
-                        lambda j, r=r: logit[r * E + j],
+                        lambda j, r=r: logit[r, j],
                         lambda j: bias[0, j],
                         rt.s,
                         rt.score,
@@ -113,15 +115,17 @@ def test_router_rows_and_routes(arch, tmp_path):
     args += [torch.zeros(rows, E), torch.zeros(rows, E), torch.zeros(rows, K, dtype=torch.int32), torch.zeros(rows, K)]
     ((logits, scores, sel, wts),) = _simulate(tmp_path, arch, kernel, [args], 4)
     want = moe.router_logits(x, router)
-    assert np.array_equal(logits.numpy().view(np.int32), want.view(np.int32))
+    error = logit_error(logits.numpy(), want, x, router)
+    assert error <= LOGIT_ERROR, error
     s = scores.numpy()
-    assert np.abs(s - moe.sigmoid(want)).max() <= SIGMOID_ERROR
+    assert np.abs(s - moe.sigmoid(logits.numpy())).max() <= SIGMOID_ERROR
     own_sel, own_wts, _ = moe.route(s, bias, K)
     assert np.array_equal(sel.numpy(), own_sel) and np.array_equal(wts.numpy().view(np.int32), own_wts.view(np.int32))
+    # Equal router rows give equal logits: the tie goes to the lower expert.
     assert (sel.numpy()[:, :3] == [3, 7, 19]).all()
     ref_sel, _, ref_score = moe.route(moe.sigmoid(want), bias, K)
     ties = near_tie_routes(sel.numpy(), ref_sel, ref_score, ROUTE_TIE)
-    print(f"\n{arch}: {rows} rows routed, {ties} near ties")
+    print(f"\n{arch}: {rows} rows routed, logits within {error:.2e} of the model's, {ties} near ties")
 
 
 def _norm_route_kernel(valid_rows):
@@ -140,7 +144,7 @@ def _norm_route_kernel(valid_rows):
         with T.Kernel(1):
             T.annotate_dma_only(X, codes)
             rt = pk.routing_state(TB, E, D, K)
-            work = T.alloc_shared((pk.NORM_BYTES * D + 8 * E * (pk.LANES + 1) * 4,), "uint8", align=2048)
+            work = T.alloc_shared((pk.route_bytes(D, E),), "uint8", align=2048)
             T.copy(router[0, :, :], rt.rv)
             for w in list(range(WORKERS)):
                 bf = SimpleNamespace(worker=w, profile=False, work=work, x=X, codes=codes, eps=EPS)
@@ -188,7 +192,8 @@ def test_norm_route_pass(arch, tmp_path):
 def test_routing_table(arch, tmp_path):
     """The counting sort of the valid rows' routes: each expert's rows in token
     order, their weights, and each (row, k)'s place; routes past valid count
-    for nothing."""
+    for nothing. Each group's counts (count_routes), then each worker's
+    share of the table, as the routing pass and the table phase build them."""
     tb = 64
 
     @T.prim_func
@@ -205,7 +210,10 @@ def test_routing_table(arch, tmp_path):
             rt = pk.routing_state(tb, E, 64, K)
             T.copy(sel, rt.sel)
             T.copy(wts, rt.wts)
-            pk.route_table(rt, valid, E, K)
+            for g in T.serial(tb // pk.ROUTE_ROWS):
+                pk.count_routes(rt, g, valid)
+            for w in list(range(WORKERS)):
+                pk.route_table(rt, valid, w, WORKERS)
             T.copy(rt.offsets, offsets)
             T.copy(rt.toks, toks)
             T.copy(rt.tw, tw)
@@ -295,10 +303,64 @@ def test_gather_waves(arch, tmp_path):
         assert not rows[padded:].any() and not sa[padded:].any()
 
 
-def test_hidden_rows_with_routing_weights(arch, tmp_path):
+def test_gate_chunks_in_64_row_blocks(arch, tmp_path):
+    """The experts' gate/up epilogue in 64-row blocks (write_gate_chunk with
+    span R), each block's hidden rows stored from a two-slot ring: the rows
+    LFM2's 128-row blocks give, bit for bit, and none past the last block."""
+    valid, F, n = 300, 128, 384
+
+    @T.prim_func
+    def kernel(
+        gate: T.Tensor((n, 64), "int16"),
+        up: T.Tensor((n, 64), "int16"),
+        sa: T.Tensor((n,), "float32"),
+        by128: T.Tensor((n, F), "float16"),
+        by64: T.Tensor((n, F), "float16"),
+    ):
+        T.annotate_pass_configs({"tl.enable_fast_math": True})
+        with T.Kernel(1):
+            T.annotate_dma_only(by128, by64)
+            sa_v = T.alloc_global((n,), "float32", scope="global.vtcm")
+            narrow = T.alloc_shared((R, 64), "int16")
+            up_v = T.alloc_shared((R, 64), "int16")
+            sg = T.alloc_shared((64,), "float32")
+            su = T.alloc_shared((64,), "float32")
+            hg = T.alloc_shared((64,), "float16")
+            hu = T.alloc_shared((64,), "float16")
+            ok = T.alloc_shared((1,), "int32")
+            T.copy(sa, sa_v)
+            for j in T.Parallel(64):
+                sg[j] = T.float32(2**-12)
+                su[j] = T.float32(2**-11)
+            gate_scales(sg, su, hg, hu, ok)
+            for span, hid in ((ATT, by128), (R, by64)):
+                bf = SimpleNamespace(worker=0, profile=False, out_ring=T.alloc_shared((2 * GATE_ROWS, 64), "float16"), hid=hid)
+                for c in T.serial(T.ceildiv(valid, span) * (span // R)):
+                    T.copy(gate[c * R : c * R + R, :], narrow)
+                    T.copy(up[c * R : c * R + R, :], up_v)
+                    write_gate_chunk(bf, narrow, up_v, sa_v, c * R, sg, su, hg, hu, ok, c, 0, valid, span)
+                T.dma_wait()
+
+    rng = np.random.default_rng(23)
+    gate, up = (torch.from_numpy(rng.integers(-20000, 20000, (n, 64)).astype(np.int16)) for _ in range(2))
+    # Rows of the fp16 path, and two chunks of the fp32 one: a scale too
+    # large for half in each.
+    sa = torch.full((n,), 2.0**-6)
+    sa[[70, 200]] = 4.0
+    blank = torch.full((n, F), 7.0, dtype=torch.float16)
+    ((by128, by64),) = _simulate(tmp_path, arch, kernel, [[gate, up, sa, blank, blank.clone()]], 2)
+    assert not torch.equal(by128[:valid, :64], blank[:valid, :64])
+    assert torch.equal(by64[:valid, :64].view(torch.int16), by128[:valid, :64].view(torch.int16))
+    # The 64-row blocks end at row 320; the 128-row blocks wrote to 384.
+    assert torch.equal(by64[320:], blank[320:]) and not torch.equal(by128[320:384, :64], blank[320:384, :64])
+
+
+@pytest.mark.parametrize(("rows", "span"), [(100, ATT), (40, R)])
+def test_hidden_rows_with_routing_weights(arch, tmp_path, rows, span):
     """An expert's hidden rows for w2, two K-slices each with its own scale,
-    the routing weight folded into it: (peak / 127) * weight."""
-    F, parts, slab, rows = 512, 2, 128, 100
+    the routing weight folded into it: (peak / 127) * weight; in blocks of
+    `span` rows, so the rows past the last block keep their scales."""
+    F, parts, slab = 512, 2, 128
     fq = F // parts
 
     @T.prim_func
@@ -329,7 +391,7 @@ def test_hidden_rows_with_routing_weights(arch, tmp_path):
                     down_ring=T.Tensor((2, DOWN_ROWS, F), "float16", data=column.data, scope="shared.dyn"),
                     down_codes=T.alloc_shared((DOWN_ROWS, fq), "uint8"),
                 )
-                quantize_down(bf, 0, rows, slab, parts, fq, WORKERS, lambda i: rt.tw[T.min(at + i, TB * K - 1)])
+                quantize_down(bf, 0, rows, slab, parts, fq, WORKERS, lambda i: rt.tw[T.min(at + i, TB * K - 1)], span)
             T.copy(aq, codes)
             T.copy(sa_e, sa)
 
@@ -351,6 +413,82 @@ def test_hidden_rows_with_routing_weights(arch, tmp_path):
         assert np.array_equal(codes.numpy()[part * slab : part * slab + rows], want)
         weighted = scale[:, 0] * tw[at : at + rows]
         assert np.array_equal(sa.numpy()[part * slab : part * slab + rows].view(np.int32), weighted.view(np.int32))
+        # The last block's rows past valid get scales too, the rows after it none.
+        end = part * slab - (-rows // span) * span
+        got = sa.numpy()
+        assert (got[part * slab + rows : end] > 0).all() and not got[end : (part + 1) * slab].any()
+
+
+def test_w2_panel_conversion(arch, tmp_path):
+    """An expert's w2 panel of 896 columns, converted in line from Q4 to
+    int8 as expert_down converts it, with and without the grouped
+    conversion (hexagon.batch_panel_loads): the NumPy requantization's
+    bytes, scales, biases and shifts either way."""
+    from engine.kernels.common.w8a8 import B as Bw, prepare, weight_tile
+    from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout, pack_panel
+
+    K, rows = 896, 128
+
+    def kernel(grouped):
+        @T.prim_func
+        def convert(
+            W: T.Tensor((1, 1, rows, K), "int4"),
+            S: T.Tensor((1, 1, 1, K // 64, rows), "float16"),
+            Q: T.Tensor((2, Bw, K), "int8"),
+            Scale: T.Tensor((2, Bw), "float32"),
+            Bias: T.Tensor((2, Bw), "int32"),
+            Shift: T.Tensor((2, Bw), "int32"),
+        ):
+            T.annotate_pass_configs({"tl.enable_fast_math": True})
+            with T.Kernel(1):
+                work = T.alloc_shared(((2 * Bw + 6) * 2048,), "uint8", align=2048)
+                tile = weight_tile(work, 0, K)
+                scale = T.alloc_shared((Bw,), "float32")
+                bias = T.alloc_shared((Bw,), "int32")
+                shift = T.alloc_shared((Bw,), "int32")
+                T.annotate_layout(
+                    {
+                        W: make_hvx_panel_layout(W),
+                        tile.raw: make_hvx_panel_layout(tile.raw),
+                        tile.w: make_hvx_panel_layout(tile.w, paired=True),
+                        Q: make_hvx_panel_layout(Q, paired=True),
+                    }
+                )
+                bf = SimpleNamespace(profile=False)
+                for p in list(range(2)):
+                    pk.fetch_panel(bf, W, S, 0, 0, p * Bw, tile, p)
+                T.dma_wait()
+                for p in list(range(2)):
+                    prepare(bf, tile, p, tile.w, scale, bias, shift, K, outline=False)
+                    T.copy(tile.w, Q[p, :, :])
+                    T.copy(scale, Scale[p, :])
+                    T.copy(bias, Bias[p, :])
+                    T.copy(shift, Shift[p, :])
+
+        return convert.with_attr("hexagon.batch_panel_loads", 1) if grouped else convert
+
+    torch.manual_seed(5)
+    raw = torch.randint(-8, 8, (rows, K), dtype=torch.int8)
+    scales = torch.rand(rows, K // 64).half() / 32
+    scales[::64] = 0
+    raw[2::64] = -8
+    args = [pack_panel(raw[None], 4), scales.t()[None, None, None], torch.empty(2, 64, K, dtype=torch.uint8), torch.empty(2, 64)]
+    args += [torch.empty(2, 64, dtype=torch.int32)] * 2
+    results = []
+    for grouped in (False, True):
+        (tmp_path / str(grouped)).mkdir()
+        results.append(_simulate(tmp_path / str(grouped), arch, kernel(grouped), [args], 4)[0])
+    for got in results:
+        q, s, bias, shift = got
+        for p in range(2):
+            want, scale = requantize_block(raw[p * 64 : (p + 1) * 64].numpy(), scales[p * 64 : (p + 1) * 64].numpy(), token_batch=True)
+            assert torch.equal(q[p].flatten(), pack_panel(torch.from_numpy(want), 8, paired=True))
+            bound = torch.from_numpy(want).int().abs().sum(1) * 128
+            expected = (torch.frexp(bound.double()).exponent - 15).clamp_min(0)
+            assert torch.equal(shift[p], expected)
+            assert torch.equal(bias[p], ((1 << expected) >> 1) - 128 * torch.from_numpy(want).int().sum(1))
+            torch.testing.assert_close(s[p], torch.from_numpy(scale) * (1 << expected), rtol=1e-6, atol=0)
+    assert all(torch.equal(a, b) for a, b in zip(*results))
 
 
 def test_expert_row_stores(arch, tmp_path):
