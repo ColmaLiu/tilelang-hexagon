@@ -3,12 +3,16 @@
     python quantize.py --model Qwen3-8B-dir --rtn --out qwen3.bundle
     python quantize.py --model Qwen3-8B-dir --calib train.txt --samples 32 --out qwen3-gptq.bundle
     python quantize.py --model LiquidAI-LFM2-1.2B-dir --out lfm2.bundle
+    python quantize.py --model LiquidAI-LFM2-8B-A1B-dir --rtn --out lfm2-8b-a1b.bundle
     python quantize.py --model ... --eval lfm2.bundle --text wikitext2_test.txt
 
 RTN reads one layer at a time, with symmetric 4-bit codes and one fp16
 scale per 64 columns. Qwen3's embedding and head each have 8-bit rows.
 For an untied head the panel has zero rows up to the next multiple of 512.
 The reference scores just the vocabulary in the config.
+
+LFM2-MoE packs with RTN only, one expert at a time
+([docs/lfm2_moe.md](docs/lfm2_moe.md)).
 
 Qwen3 GPTQ calibrates the projections layer by layer, keeping the same
 8-bit RTN embedding and head. Use a disk-backed TMPDIR for the packed
@@ -27,7 +31,8 @@ token more. WikiText-2 perplexity (40 windows of 1024 tokens; bf16 16.29):
 `--eval` runs the bundle through the reference model with the device's
 arithmetic: its dequantized weights, and each projection's input rounded to
 int16 with one scale per row, as the decode kernels do. Use --prefill for
-the FP16 prefill reference or --w8a8 for token-batch integer prefill.
+the FP16 prefill reference or --w8a8 for token-batch integer prefill
+(LFM2-MoE: its W8A8 prefill, each window a 1024-row batch).
 """
 
 from __future__ import annotations
@@ -88,9 +93,9 @@ def main():
         config = Config.from_dict(bundle.read_header(args.eval)["config"])
         windows = text_windows(args.model, args.text or _wikitext("test"), config.bos, args.windows)
         if args.prefill or args.w8a8:
-            if config.model_type == "qwen3":
+            if config.model_type in ("qwen3", "lfm2_moe"):
                 if args.prefill:
-                    p.error("Qwen3 supports --w8a8 or streamed decode evaluation")
+                    p.error("Qwen3 and LFM2-MoE support --w8a8 or streamed decode evaluation")
                 model = StreamedW8A8Model(args.eval, arch=args.arch)
             else:
                 model = BundleModel(args.eval, prefill_int8=frozenset(), token_batch=args.w8a8, arch=args.arch)

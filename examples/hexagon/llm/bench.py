@@ -1,10 +1,11 @@
-"""LFM2, LFM3 and Qwen3 in the style of llama-bench: prompt processing (ppN, a
-random prompt of N tokens through the prefill) and token generation (tgN, N
-tokens after a one-token prompt, greedy or sampled at `--temperature`), each
-the median of `--runs` runs. A run is timed on the phone around the kernel's
-FastRPC calls (`Decoder.last_run_seconds`). With `--depth D`, each test runs
-after D positions of context, a random prompt prefilled outside its timing
-(llama-bench's -d): tgN @ dD decodes at positions D on.
+"""LFM2, LFM3, Qwen3 and LFM2-MoE in the style of llama-bench: prompt
+processing (ppN, a random prompt of N tokens through the prefill) and token
+generation (tgN, N tokens after a one-token prompt, greedy or sampled at
+`--temperature`), each the median of `--runs` runs. A run is timed on the
+phone around the kernel's FastRPC calls (`Decoder.last_run_seconds`). With
+`--depth D`, each test runs after D positions of context, a random prompt
+prefilled outside its timing (llama-bench's -d): tgN @ dD decodes at
+positions D on.
 Use `--stream-decode` for a dynamic tg run with one event per token.
 
     python bench.py <bundle> <bundle on the device> --pp 512,1024 --tg 128
@@ -20,7 +21,10 @@ Use four workers for 1024 rows or `--no-w8a8` for forced decode.
 A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
-auto`), its layers split among them (stages.plan_stages).
+auto`), its layers split among them (stages.plan_stages). LFM2-MoE prefills
+with its W8A8 kernel on the layer split (`--processes`, `--domains`) or
+`--streamed`, in 512-row batches, or 1024-row batches for ppN of 1024 or
+more; `--prefill-rows none` runs the prompt through forced decode.
 """
 
 import argparse
@@ -30,7 +34,7 @@ import time
 import torch
 
 from engine.kernels.common import profile_decode as prof
-from engine.kernels.common.profile_prefill import COUNTERS, PHASES
+from engine.kernels.common.profile_prefill import COUNTERS, MOE_COUNTERS, MOE_PHASES, PHASES
 from engine.weights import bundle
 from engine.runtime.decoder import Decoder
 from engine.runtime.cli import add_placement_arguments, add_prefill_arguments, placement_options, prefill_options
@@ -42,6 +46,9 @@ def prefill_name(decoder) -> str:
     if not decoder.prefill_rows:
         return "none (the decode, a token a step)"
     if decoder.w8a8:
+        if decoder.moe:
+            rows = "512 or 1024 rows" if decoder.adaptive_prefill else f"{decoder.prefill_rows} rows"
+            return f"W8A8, {decoder.prefill_workers} workers, {rows} a batch"
         return f"W8A8, {decoder.prefill_workers} workers"
     return "fp16" if decoder.fp16 else "4-bit"
 
@@ -76,6 +83,29 @@ def print_qwen3_prefill_profile(stages, rows, n, seconds, workers, counters):
                 amount = str(value) if label.endswith(" chunks") else f"{value / workers.shape[2] / 1e6:.3f}"
                 fields.append(f"{label}={amount}")
         print(f"{name} {avg:.3f} {avg / total:.2%} {times.min():.3f} {times.max():.3f} | " + " ".join(fields))
+
+
+def print_moe_prefill_profile(decoder, n, seconds, phases, counters):
+    """LFM2-MoE's phases are durations from one barrier to the next, summed
+    over a layer's experts. Print each worker's phases that ran, with their
+    counters, then each expert's rows and each worker's cycles for it."""
+    print(f"LFM2-MoE pp{n} last run {seconds * 1000:.3f} ms including embedding, handoffs and RPC")
+    print("Pcycles per worker. A phase runs from one barrier to the next, the wait at the barrier included.")
+    print("Timers overlap: LFM2's norm passes and the hidden quantize count their I/O waits in quantize, and epilogue includes gate work.")
+    print("batch layer phase worker phase_cycles " + " | ".join(MOE_COUNTERS))
+    for b, batch in enumerate(phases.tolist()):
+        for l, layer in enumerate(batch):
+            for i, name in enumerate(MOE_PHASES):
+                if any(worker[i] for worker in layer):
+                    for w, worker in enumerate(layer):
+                        print(b, l, name, w, worker[i], *counters[b, l, w, i].tolist())
+    rows, cycles = decoder.prefill_expert_profile(n)
+    print("batch layer expert rows cycles_by_worker")
+    for b in range(rows.shape[0]):
+        for l in range(rows.shape[1]):
+            if decoder.c.is_moe_layer(l):
+                for e in range(rows.shape[3]):
+                    print(b, l, e, rows[b, l, 0, e].item(), *cycles[b, l, :, e].tolist())
 
 
 def print_decode_profile(decoder, n):
@@ -136,8 +166,12 @@ def main():
         p.error(f"--depth plus each --pp or --tg length must fit --max-pos {capacity}")
     if tg and max(tg) + 1 > capacity:
         p.error(f"--tg needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
-    # Only Qwen3 can suppress the final prediction at capacity.
-    if args.prefill_rows is None and capacity in pp and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type != "qwen3":
+    # Only the Qwen3 and LFM2-MoE stages can suppress the final prediction at capacity.
+    if (
+        args.prefill_rows is None
+        and capacity in pp
+        and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type not in ("qwen3", "lfm2_moe")
+    ):
         p.error(f"LFM --pp with --prefill-rows none needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
     t0 = time.time()
     try:
@@ -161,7 +195,7 @@ def main():
 def _run(decoder, args, seconds):
     pp, tg = args.pp, args.tg
     stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
-    if decoder.qwen3 and stages:
+    if (decoder.qwen3 or decoder.moe) and stages:
         if args.tensor_parallel:
             stages = f"[0, {decoder.c.layers}) tensor parallel"
         stages += f" on domains {decoder.session.domains}"
@@ -178,7 +212,7 @@ def _run(decoder, args, seconds):
     start = decoder.c.bos if decoder.c.bos is not None else 0
 
     def prefill(tokens, pos0=0):
-        if decoder.prefill_rows or decoder.qwen3:
+        if decoder.prefill_rows or decoder.qwen3 or decoder.moe:
             decoder.prefill(tokens, pos0)
         else:
             decoder.run(tokens, pos0, len(tokens), len(tokens))
@@ -201,7 +235,9 @@ def _run(decoder, args, seconds):
     for n in pp:
         s, last = measure(lambda n=n: prefill(prompt[depth : depth + n], depth))
         print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
-        if decoder.profile_prefill:
+        if decoder.profile_prefill and decoder.moe:
+            print_moe_prefill_profile(decoder, n, last, *decoder.prefill_profile(n, details=True))
+        elif decoder.profile_prefill:
             workers, counters = decoder.prefill_profile(n, details=True)
             if decoder.qwen3:
                 print_qwen3_prefill_profile(decoder.stages, decoder.prefill_rows, n, last, workers, counters)

@@ -4,6 +4,7 @@ import math
 import os
 from dataclasses import replace
 
+import numpy as np
 import pytest
 import torch
 
@@ -117,6 +118,52 @@ def _write_model(path, wide):
         c, w, q = tiny_qwen3(vocab=3971)
         tensors, quant = build_tensors(c, w, q)
     return c, bundle.write(path, c.to_dict(), tensors, quant)
+
+
+# The decode kernels route with the accurate HVX sigmoid. In hexagon-sim it is
+# within 8.4e-7 (v79) and 8.9e-7 (v73) of the NumPy model's
+# (engine/weights/moe.py), fp64 rounded to fp32: every fp32 in [-20, 20] at
+# steps of 2^-12, to +-100 at 2^-6, and random logits.
+SIGMOID_ERROR = 1e-6
+# From the same logits, two experts' scores (sigmoid plus bias) can then move
+# by up to twice that against each other, so experts whose scores lie closer
+# than this may trade places. Logits from another arithmetic, such as a whole
+# model's hidden state on the host, need a tie of their own.
+ROUTE_TIE = 4e-6
+
+
+# The decode's and the prefill's router logits (kernels.common.moe's HVX dot
+# products, whose qf32 lanes round once) against weights.moe.router_logits,
+# which rounds every step, over a logit's sum of absolute products
+# sum_c |x_c r_c| (logit_error): in hexagon-sim 0 on v79 and up to 5.0e-8 on
+# v73. That moves a score by far less than ROUTE_TIE.
+LOGIT_ERROR = 2e-7
+
+
+def logit_error(logits, want, x, router) -> float:
+    """The largest difference of the device's router logits [..., E] from the
+    model's `want`, each over its sum of absolute products of x [..., D] and
+    router [E, D]."""
+    scale = np.abs(np.asarray(x, np.float64)) @ np.abs(np.asarray(router, np.float64)).T
+    return float((np.abs(np.asarray(logits, np.float64) - want) / scale).max())
+
+
+def near_tie_routes(sel, ref_sel, ref_score, tie=ROUTE_TIE) -> int:
+    """The number of routes sel [..., k] that differ from the model's
+    ref_sel, all at near ties: each expert the device took scores, by the
+    model's ref_score [..., E], within `tie` of the best expert not yet
+    taken. Usually the model's 4th and 5th experts are that close. Any other
+    difference fails."""
+    k = np.shape(sel)[-1]
+    sel, ref_sel = np.reshape(sel, (-1, k)), np.reshape(ref_sel, (-1, k))
+    score = np.reshape(ref_score, (len(sel), -1)).astype(np.float64)
+    differ = np.flatnonzero((sel != ref_sel).any(-1))
+    for r in differ:
+        free = np.ones(score.shape[1], bool)
+        for e in sel[r]:
+            assert free[e] and score[r, e] >= score[r, free].max() - tie, f"route {r}: {sel[r].tolist()}, the model's {ref_sel[r].tolist()}"
+            free[e] = False
+    return len(differ)
 
 
 def rounding_rows(cols: int = 1024) -> torch.Tensor:

@@ -61,18 +61,20 @@ def select_w8a8(header: dict, prefill_rows, w8a8: bool | None, *, config=None) -
         except ValueError as error:
             reason = str(error)
     if reason is not None:
-        if w8a8 or (config.model_type == "qwen3" and prefill_rows is not None):
+        if w8a8 or (config.model_type in ("qwen3", "lfm2_moe") and prefill_rows is not None):
             raise ValueError(f"the W8A8 prefill is unavailable: {reason} (--w8a8)")
         return False
-    if config.model_type == "lfm2" and prefill_rows != "auto" and (prefill_rows <= 0 or prefill_rows % 128):
+    if config.model_type in ("lfm2", "lfm2_moe") and prefill_rows != "auto" and (prefill_rows <= 0 or prefill_rows % 128):
+        alternative = (
+            "--prefill-rows none (prefill_rows=None) for forced decode" if config.is_moe else "--no-w8a8 (w8a8=False) for the 4-bit prefill"
+        )
         raise ValueError(
-            f"--prefill-rows for LFM2 W8A8 must be a positive multiple of 128 rows, got {prefill_rows}. "
-            "Use --no-w8a8 (w8a8=False) for the 4-bit prefill"
+            f"--prefill-rows for {'LFM2-MoE' if config.is_moe else 'LFM2'} W8A8 must be a positive multiple of 128 rows, got {prefill_rows}. Use {alternative}"
         )
     return True
 
 
-def _qwen3_processes(c, processes, domains, *, streamed, streamed_kv, overlap, tensor_parallel, rows):
+def _stage_processes(c, processes, domains, *, streamed, streamed_kv, overlap, tensor_parallel, rows, family):
     """Validate physical placement before choosing layer cuts."""
     from tilelang.hexagon.runtime.session import Session
 
@@ -103,8 +105,25 @@ def _qwen3_processes(c, processes, domains, *, streamed, streamed_kv, overlap, t
         raise ValueError(f"{stream_flag} uses one process, got --processes {processes} and --domains {domains}")
     most = min(c.layers, Session.MAX_PROCESSES * (len(set(domains)) if domains else 1))
     if not tensor_parallel and processes != "auto" and processes > most:
-        raise ValueError(f"Qwen3 --processes must be auto or 1 to {most}, got {processes}")
+        raise ValueError(f"{family} --processes must be auto or 1 to {most}, got {processes}")
     return processes, domains
+
+
+def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8):
+    """Reject what LFM2-MoE's stages cannot run yet. Return its prefill rows:
+    W8A8 by default; --no-w8a8 or --prefill-rows none run prompts through
+    forced decode."""
+    if tensor_parallel:
+        raise ValueError("LFM2-MoE does not support --tensor-parallel yet. Use --domains 3,4 to split its layers across both cDSPs")
+    if overlap:
+        raise ValueError("LFM2-MoE does not overlap prefill batches yet. Use --domains 3,4 without --overlap")
+    if streamed_kv:
+        raise ValueError("LFM2-MoE keeps its KV resident. Use --streamed to stream its weights")
+    if w8a8 is False:
+        if prefill_rows not in ("auto", None):
+            raise ValueError(f"--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows {prefill_rows}")
+        return None
+    return prefill_rows
 
 
 def normalize_placement(
@@ -133,6 +152,8 @@ def normalize_placement(
     fp16 = not header["quant"]
     c.require_device_model(fp16=fp16)
     qwen3 = c.model_type == "qwen3"
+    # Qwen3 and LFM2-MoE place their decode stages over processes and domains.
+    staged = qwen3 or c.is_moe
     for name, value in (
         ("streamed", streamed),
         ("streamed_kv", streamed_kv),
@@ -154,9 +175,19 @@ def normalize_placement(
     if prefill_workers is not None and (type(prefill_workers) is not int or prefill_workers < 1):
         raise ValueError(f"--workers must be a positive integer, got {prefill_workers!r}")
     profile_decode = prof.enabled(profile_decode, tensor_parallel, error="--profile-decode requires --tensor-parallel")
-    if not qwen3:
+    if c.is_moe:
+        prefill_rows = _moe_options(
+            streamed_kv=streamed_kv,
+            overlap=overlap,
+            tensor_parallel=tensor_parallel,
+            prefill_rows=prefill_rows,
+            w8a8=w8a8,
+        )
+    elif not qwen3:
         if streamed or domains is not None or tensor_parallel or overlap:
-            raise ValueError("--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4")
+            raise ValueError(
+                "--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4. LFM2-MoE takes --streamed and --domains"
+            )
         if not fp16 and processes not in ("auto", 1):
             raise ValueError(f"LFM2 Q4 supports --processes auto or 1, got {processes}")
     elif w8a8 is False:
@@ -182,17 +213,28 @@ def normalize_placement(
         if not fp16 and rows % 32:
             raise ValueError(f"LFM2 Q4 --prefill-rows must be a multiple of 32, got {rows}")
 
-    if qwen3:
-        processes, domains = _qwen3_processes(
-            c, processes, domains, streamed=streamed, streamed_kv=streamed_kv, overlap=overlap, tensor_parallel=tensor_parallel, rows=rows
+    if staged:
+        processes, domains = _stage_processes(
+            c,
+            processes,
+            domains,
+            streamed=streamed,
+            streamed_kv=streamed_kv,
+            overlap=overlap,
+            tensor_parallel=tensor_parallel,
+            rows=rows,
+            family="Qwen3" if qwen3 else "LFM2-MoE",
         )
 
     workers = prefill_workers
     # Offline plans naming the second cDSP describe the board even when
     # generated in the phone SDK environment.
     arch = None
-    if qwen3 or workers is not None:
+    if staged or workers is not None:
         arch = "v73" if offline and target is None and domains and 4 in domains else target_arch(target)
+    if c.is_moe and rows and workers is None:
+        # The DSP's worker capacity, which the stages' cooperative grids take.
+        workers = 6 if arch == "v79" else 4
     if qwen3 and rows:
         if workers is None:
             workers = 6 if arch == "v79" and rows <= 512 and not tensor_parallel else 4
@@ -204,7 +246,7 @@ def normalize_placement(
         if workers > capacity:
             allowed = "4" if qwen3 else f"1 to {capacity}"
             raise ValueError(f"{arch} supports {allowed} workers, got --workers {workers}")
-    if qwen3 and not offline:
+    if staged and not offline:
         from tilelang.hexagon.runtime.config import domain_id, hlos
 
         selected = domains or (domain_id(),)
