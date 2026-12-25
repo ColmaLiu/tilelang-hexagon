@@ -23,9 +23,9 @@ def _check(argv, *, cwd, env, verbose):
     return p.stdout
 
 
-def build_linux_host(project_dir, name, sdk, env, verbose=False):
-    """Build the project's POSIX agent or one-shot driver against BSP libraries."""
-    root = Path(project_dir).resolve()
+def _bsp_project(root, name, sdk, env, verbose):
+    """Generate the project's FastRPC stub. Returns the output directory, the
+    BSP's libraries, the C compiler, and the include flags."""
     out = root / "linux_aarch64"
     out.mkdir(exist_ok=True)
     sdk_root = Path(sdk.sdk_root)
@@ -42,31 +42,77 @@ def build_linux_host(project_dir, name, sdk, env, verbose=False):
     includes = [out, sdk_root / "incs", sdk_root / "incs/stddef", sdk_root / "utils/examples", sdk_root / "ipc/fastrpc/incs"]
     inc_flags = ["-I" + str(p) for p in includes]
     _check([sdk.qaic, "-mdll", "-o", str(out), *inc_flags, str(root / (name + ".idl"))], cwd=root, env=env, verbose=verbose)
+    return out, runtime, cc, inc_flags
+
+
+_COMPILE_FLAGS = ("-O2", "-fPIC", "-ffunction-sections", "-fdata-sections", "-DVERIFY_PRINT_ERROR")
+
+
+def _link_flags(runtime):
+    return ["-Wl,--gc-sections", "-L" + str(runtime), "-Wl,-rpath-link," + str(runtime), "-l:libcdsprpc.so", "-ldl", "-lpthread"]
+
+
+def build_linux_host(project_dir, name, sdk, env, verbose=False):
+    """Build the project's POSIX agent or one-shot driver against BSP libraries."""
+    root = Path(project_dir).resolve()
+    out, runtime, cc, inc_flags = _bsp_project(root, name, sdk, env, verbose)
     agent = (root / (name + "_agent.c")).is_file()
     exe = out / (name + ("_agent" if agent else "_test"))
     source = root / (name + ("_agent.c" if agent else "_host.c"))
-    sources = [out / (name + "_stub.c"), sdk_root / "utils/examples/dsp_capabilities_utils.c", source]
+    sources = [out / (name + "_stub.c"), Path(sdk.sdk_root) / "utils/examples/dsp_capabilities_utils.c", source]
     command = [
         cc,
         "-std=gnu11",
-        "-O2",
-        "-fPIC",
-        "-ffunction-sections",
-        "-fdata-sections",
-        "-DVERIFY_PRINT_ERROR",
+        *_COMPILE_FLAGS,
         *inc_flags,
         *map(str, sources),
-        "-Wl,--gc-sections",
-        "-L" + str(runtime),
-        "-Wl,-rpath-link," + str(runtime),
-        "-l:libcdsprpc.so",
-        "-ldl",
-        "-lpthread",
+        *_link_flags(runtime),
         "-o",
         str(exe),
     ]
     _check(command, cwd=root, env=env, verbose=verbose)
-    # Check the host ABI against supplied BSP libraries before deployment.
+    check_linux_executable(exe, runtime, env)
+    return str(exe)
+
+
+def build_linux_client(project_dir, name, sources, include_dirs, sdk, env, verbose=False):
+    """Build a package's program (client.py): the project's embedded agent and
+    ``sources``. A make rule beside each object lists what it was built from."""
+    root = Path(project_dir).resolve()
+    out, runtime, cc, inc_flags = _bsp_project(root, name, sdk, env, verbose)
+    cxx = env.get("TILELANG_HEXAGON_LINUX_CXX", "aarch64-linux-gnu-g++")
+    compile_c = [cc, "-std=gnu11"]
+    # The generated and SDK sources do not see the program's own headers.
+    units = [
+        ([*compile_c, *inc_flags], out / (name + "_stub.c")),
+        ([*compile_c, *inc_flags], Path(sdk.sdk_root) / "utils/examples/dsp_capabilities_utils.c"),
+        ([*compile_c, *inc_flags, "-DTL_AGENT_EMBEDDED"], root / (name + "_agent.c")),
+    ]
+    own_flags = ["-Wall", *("-I" + str(path) for path in include_dirs)]
+    linker = [cc]
+    for source in map(Path, sources):
+        if source.suffix == ".c":
+            units.append(([*compile_c, *own_flags], source))
+            continue
+        if len(linker) == 1:
+            if not (cxx := shutil.which(cxx, path=env["PATH"])):
+                raise RuntimeError("Linux ARM64 C++ compiler not found. Set TILELANG_HEXAGON_LINUX_CXX")
+            # The BSP may have an older C++ runtime, or none.
+            linker = [cxx, "-static-libstdc++", "-static-libgcc"]
+        units.append(([cxx, "-std=gnu++17", *own_flags], source))
+    objects = []
+    for i, (compiler, source) in enumerate(units):
+        objects.append(str(out / f"{i}.o"))
+        _check([*compiler, *_COMPILE_FLAGS, "-MD", "-c", str(source), "-o", objects[-1]], cwd=root, env=env, verbose=verbose)
+    exe = out / (name + "_client")
+    _check([*linker, *objects, *_link_flags(runtime), "-lm", "-o", str(exe)], cwd=root, env=env, verbose=verbose)
+    check_linux_executable(exe, runtime, env)
+    return str(exe)
+
+
+def check_linux_executable(exe, runtime, env):
+    """Check a program's ABI against the supplied BSP libraries before deployment."""
+    root = exe.parent
     readelf = shutil.which("aarch64-linux-gnu-readelf", path=env["PATH"])
     if not readelf:
         raise RuntimeError("aarch64-linux-gnu-readelf not found")
@@ -120,7 +166,6 @@ def build_linux_host(project_dir, name, sdk, env, verbose=False):
     missing = required - exports
     if missing:
         raise RuntimeError(f"Target runtime lacks required dynamic symbols: {sorted(missing)}")
-    return str(exe)
 
 
 def validate_dsp_artifact(path, arch):
