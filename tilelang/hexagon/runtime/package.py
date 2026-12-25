@@ -317,6 +317,11 @@ class OfflineSession(Session):
         yield
 
     # ---- setup ------------------------------------------------------------
+    @property
+    def setup(self) -> tuple[dict, ...]:
+        """The steps recorded so far, as the manifest lists them."""
+        return tuple(dict(record) for record in self._setup)
+
     def _store_request(self, wire: bytes) -> dict:
         at = len(self._requests)
         self._requests += wire
