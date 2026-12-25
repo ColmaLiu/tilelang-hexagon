@@ -3,6 +3,7 @@
 over a scripted agent (llm_wire_utils.Wire), with the same bytes."""
 
 import hashlib
+import io
 import json
 import os
 import random
@@ -10,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,13 +19,15 @@ from types import SimpleNamespace
 import pytest
 
 from tilelang.hexagon.runtime import client
-from tilelang.hexagon.runtime.package import OfflineSession
+from tilelang.hexagon.runtime.package import OfflineSession, load_package
 
+from llm_text_utils import small_checkpoint
 from llm_wire_utils import PLACEMENTS, read_calls, target
 from llm_wire_utils import headers as headers, no_kernels as no_kernels, wired as wired
 from session_test_utils import ARCH
 from test_tilelang_hexagon_client import device_kernels as device_kernels
 from test_tilelang_hexagon_llm_export import EXPORTED, _export, _open_live
+from engine.model.text import Text
 from engine.runtime import export
 
 HERE = Path(__file__).parent
@@ -38,7 +42,7 @@ def programs(tmp_path_factory):
     host = Path(client.template_dir())
     flags = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-I", str(host), "-I", str(NATIVE), "-I", str(HERE)]
     flags += ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
-    common = [host / "json.c", HERE / "llm_session_host.cc", *(NATIVE / name for name in ("llm.cc", "decoder.cc", "sha256.cc"))]
+    common = [host / "json.c", HERE / "llm_session_host.cc", *(NATIVE / name for name in export.SOURCES if name != "main.cc")]
     objects = []
     for source in [*common, HERE / "llm_driver_host.cc", NATIVE / "main.cc"]:
         compiler = ["cc", "-std=gnu11"] if source.suffix == ".c" else ["c++", "-std=gnu++17"]
@@ -420,8 +424,12 @@ def test_generate_prints_the_decoders_tokens(programs, wired, headers, monkeypat
         assert done.returncode == 0 and "[prompt 3 tokens" in done.stdout and "reused" not in done.stdout
     for arguments, message in (
         ([], "expected generate or bench"),
-        (["generate"], "give one of --ids"),
-        (["generate", "--ids", "1", "--ids-file", tmp_path / "ids"], "give one of --ids"),
+        (["generate"], "give one of --prompt, --chat, --ids"),
+        (["generate", "--ids", "1", "--ids-file", tmp_path / "ids"], "give one of --prompt, --chat, --ids"),
+        (["generate", "--ids", "1", "--prompt", "x"], "give one of --prompt, --chat, --ids"),
+        (["generate", "--chat", "--prompt", "x"], "give one of --prompt, --chat, --ids"),
+        (["generate", "--ids", "1", "--no-think"], "--no-think needs --prompt or --chat"),
+        (["generate", "--ids", "1", "--system", "x"], "--system needs --prompt or --chat"),
         (["generate", "--ids", " "], "the prompt is empty"),
         (["generate", "--ids", "1,x"], "got 'x'"),
         (["generate", "--ids"], "needs a value"),
@@ -435,6 +443,9 @@ def test_generate_prints_the_decoders_tokens(programs, wired, headers, monkeypat
     ):
         done, _ = _run([program, *arguments], tmp_path)
         assert done.returncode == 2 and message in done.stderr, arguments
+    for source in (["--prompt", "x"], ["--chat"]):
+        done, _ = _run([program, "generate", *source, *bundle], tmp_path)
+        assert done.returncode == 1 and "takes token ids only. Export it with --checkpoint" in done.stderr
     done, _ = _run([program, "generate", "--ids", "1", "--bundle", tmp_path / "ids"], tmp_path)
     assert done.returncode == 1 and "is not the bundle" in done.stderr
 
@@ -461,6 +472,122 @@ def test_ctrl_c(exported, programs, tmp_path):
     assert status == 130 and 0 < tokens < 1000 and len(out.split("\n")[0].split()) == tokens
     status, out = interrupted(2, LLM_HOST_DEAF="1")
     assert status == 130 and "[prompt" not in out
+
+
+# ---- text ------------------------------------------------------------------------------
+def _export_text(name, headers, monkeypatch, tmp_path, **options):
+    family = "qwen3" if name.startswith("qwen3") else "lfm2"
+    checkpoint = small_checkpoint(tmp_path / "checkpoint", family)
+    _export(name, headers, tmp_path / "package", checkpoint=str(checkpoint), **options)
+    return checkpoint
+
+
+# A white space that only str.strip() knows, each kind of line end, a special
+# token that no text spells out, and no newline at the end.
+TURNS = "Hello, world!\r\n\n  \x1c 今天天气怎么样？\u3000\n \t \r\npython\rcafe\u0301 <think>\n\nBye".encode()
+
+
+@pytest.mark.parametrize("name", ["qwen3", "moe", "lfm2 q4"])
+def test_text_equals_generate_py(name, programs, wired, headers, monkeypatch, tmp_path, capsys):
+    """The printed text, the ids and the requests, for single prompts and a chat."""
+    import generate
+
+    model, arch, options = PLACEMENTS[name]
+    with target(monkeypatch, arch):
+        checkpoint = _export_text(name, headers, monkeypatch, tmp_path)
+        package = load_package(tmp_path / "package")
+        cases = [
+            ["--prompt", "Hello", "--prompt", "", "--prompt", "e\u0301\n\n中文 ", "--max-new", "1400", "--show-ids"],
+            ["--prompt", "Hi", "--system", "Be brief.", "--no-think", "--temperature", "0.5", "--seed", "7", "--max-new", "30"],
+            ["--chat", "--max-new", "150", "--show-ids"],
+            ["--chat", "--system", " x\n", "--no-think", "--max-new", "60"],
+        ]
+        stopped = 0
+        for arguments in cases:
+            requests = []
+
+            def opened(*_, requests=requests, **__):
+                d, _ = _open_live(name, headers)
+                close = d.close
+                d.close = lambda: (requests.extend(d.session._sock.log), close())
+                return d
+
+            monkeypatch.setattr(generate, "Decoder", opened)
+            monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(TURNS), encoding="utf-8"))
+            command = [
+                "generate.py",
+                "bundle",
+                "device",
+                str(checkpoint),
+                *arguments,
+                *(["--reuse-prefix"] if "--chat" in arguments else []),
+            ]
+            monkeypatch.setattr(sys, "argv", [*command, "--max-pos", str(options["max_pos"])])
+            capsys.readouterr()
+            generate.main()
+            expected = re.sub("\r\n?", "\n", capsys.readouterr().out)  # as subprocess reads the program's output
+            command = [programs.llm, "generate", "--package", tmp_path / "package", "--bundle", headers(model), *arguments]
+            done, log = _run(command, tmp_path, TURNS.decode())
+            assert done.returncode == 0, done.stderr
+            wall = re.compile(r"[\d.]+ s in all")
+            assert wall.sub("", done.stdout) == wall.sub("", expected), arguments
+            assert log == _lines(package, requests)
+            stopped += sum(int(n) != 1400 for n in re.findall(r"; (\d+) tokens", expected)) if "1400" in arguments else 0
+        assert stopped  # by the model's own stop token
+        assert expected.count("[prompt") == 5
+
+        done, log = _run([*command, "--stop", "1"], tmp_path, "x")
+        assert done.returncode == 0
+        # What does not fit is refused, a fixed prompt before the model opens.
+        done, log = _run([*command[:5], *command[5:6], "--prompt", "a b " * 2000], tmp_path)
+        assert done.returncode == 2 and "must fit the context of 2560" in done.stderr and "session" not in done.stderr and not log
+        done, _ = _run([*command[:6], "--chat", "--max-new", "9"], tmp_path, "Hi\n" + "a b " * 2000)
+        assert done.returncode == 2 and "must fit the context of 2560" in done.stderr and done.stdout.count("[prompt") == 1
+
+
+@pytest.mark.parametrize("exported", ["qwen3"], indirect=True)
+def test_ctrl_c_in_a_chat(exported, programs, headers, monkeypatch, tmp_path):
+    """The first during a reply ends that reply. Between turns it ends the program."""
+    with target(monkeypatch, "v79"):
+        checkpoint = _export_text("qwen3", headers, monkeypatch, tmp_path / "text")
+    text = Text(str(checkpoint))
+    command = [programs.llm, "generate", "--package", tmp_path / "text" / "package", "--bundle", exported.header]
+    command += ["--chat", "--max-new", "1000", "--show-ids", "--stop", "1408"]
+    env = {**os.environ, "LLM_HOST_LOG": str(tmp_path / "log"), "LLM_HOST_DELAY_US": "10000"}
+    process = subprocess.Popen(list(map(str, command)), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+    def turn(question, wait):
+        process.stdin.write(question.encode() + b"\n")
+        process.stdin.flush()
+        time.sleep(wait)
+        process.send_signal(signal.SIGINT)
+        lines = [b""]
+        while not lines[-1].startswith(b"reply IDs"):
+            lines.append(process.stdout.readline())
+            assert lines[-1], process.stderr.read()
+        return [json.loads(line.split(b" ", 2)[2]) for line in lines[-2:]]
+
+    try:
+        first, reply = turn("One?", 1.5)
+        assert 0 < len(reply) < 900
+        messages = [
+            {"role": "user", "content": "One?"},
+            {"role": "assistant", "content": text.decode(reply)},
+            {"role": "user", "content": "Two?"},
+        ]
+        assert first == text.chat(messages[:1])
+        second, reply = turn("Two?", 0.5)
+        assert second == text.chat(messages) and 0 < len(reply) < 900
+        time.sleep(0.3)
+        assert process.poll() is None
+        process.send_signal(signal.SIGINT)
+        assert process.wait(timeout=10) == 130
+    finally:
+        process.kill()
+        process.communicate()
+    # The second prompt starts from an empty context.
+    runs = [line for line in (tmp_path / "log").read_text().splitlines() if line.startswith("run prefill")]
+    assert len(runs) == 2 and runs[1].split("n=")[1].split()[0] == str(len(second) - 1)
 
 
 @pytest.mark.parametrize("depth", [0, 700])

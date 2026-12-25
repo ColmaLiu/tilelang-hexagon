@@ -220,6 +220,22 @@ def test_export_rejects(wired, headers, monkeypatch, tmp_path):
             export.export_decoder(str(short), DEVICE_BUNDLE, tmp_path / "package", executable=False, max_pos=256, max_tokens=256)
 
 
+def test_a_checkpoint_adds_its_text(wired, headers, monkeypatch, tmp_path):
+    from llm_text_utils import small_checkpoint
+
+    checkpoint = small_checkpoint(tmp_path / "checkpoint", "lfm2")
+    with target(monkeypatch, "v79"):
+        p = _export("moe", headers, tmp_path / "package", checkpoint=str(checkpoint))
+        text = p.manifest["user"]["text"]
+        data = (tmp_path / "package" / text["file"]).read_bytes()
+        assert text.pop("sha256") == hashlib.sha256(data).hexdigest()
+        assert text == {"file": "tokenizer.bin", "format": "lfm2", "bos": 1, "start": 2, "end": 3, "stops": [3]}
+        with pytest.raises(ValueError, match="text is not supported for lfm3 models"):
+            _export("lfm3 fp16", headers, tmp_path / "other", checkpoint=str(checkpoint))
+        assert not (tmp_path / "other").exists()
+        assert "text" not in _export("moe", headers, tmp_path / "ids").manifest["user"]
+
+
 # ---- the command line ----------------------------------------------------------------
 EXAMPLES = Path(export.__file__).resolve().parents[2]
 
@@ -243,7 +259,7 @@ def test_command_line(headers, monkeypatch, tmp_path, capsys):
         module.main()
 
     run("--out", str(tmp_path / "a"), "--target", "v79", "--processes", "2", "--max-pos", "1024", "--no-w8a8")
-    shared = {"worker_capacity": None, "overwrite": False, "executable": module.DRIVER, "verbose": False}
+    shared = {"checkpoint": None, "worker_capacity": None, "overwrite": False, "executable": module.DRIVER, "verbose": False}
     placement = {"max_pos": 1024, "max_tokens": 1024, "processes": 2, "w8a8": False, "prefill_workers": None, "prefill_rows": "auto"}
     android, linux = (dict(zip(("HEXAGON_DSP_ARCH", "TILELANG_HEXAGON_HLOS"), v)) for v in (("v79", "android"), ("v73", "linux")))
     assert calls == [("h", "/d", str(tmp_path / "a"), {**shared, **placement}, android)]
@@ -253,13 +269,26 @@ def test_command_line(headers, monkeypatch, tmp_path, capsys):
     assert "LINUX_RPC_LIB_DIR" in capsys.readouterr().err
     monkeypatch.setenv("TILELANG_HEXAGON_LINUX_RPC_LIB_DIR", "/bsp")
     monkeypatch.setenv("TILELANG_HEXAGON_ELF_CRC", "0")
-    run("--out", str(tmp_path / "b"), "--target", "v73", "--tensor-parallel", "--worker-capacity", "4", "--overwrite", "--tool")
+    run(
+        "--out",
+        str(tmp_path / "b"),
+        "--target",
+        "v73",
+        "--tensor-parallel",
+        "--worker-capacity",
+        "4",
+        "--overwrite",
+        "--tool",
+        "--checkpoint",
+        "/c",
+    )
     assert (
         calls[1][4] == linux
         and calls[1][3]["tensor_parallel"]
         and calls[1][3]["worker_capacity"] == 4
         and calls[1][3]["executable"] is True
         and calls[1][3]["overwrite"]
+        and calls[1][3]["checkpoint"] == "/c"
     )
     assert os.environ["TILELANG_HEXAGON_ELF_CRC"] == "0" and os.environ["TILELANG_HEXAGON_LEGACY_COMPUTE_RES"] == "1"
     with pytest.raises(SystemExit):

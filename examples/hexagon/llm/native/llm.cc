@@ -1,14 +1,19 @@
 // The C interface over Decoder. No exception leaves it.
 #include "llm.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <exception>
 #include <new>
+#include <string>
 
 #include "decoder.h"
+#include "text.h"
 
 using llm_native::Decoder;
+using llm_native::Detokenizer;
 using llm_native::Error;
+using llm_native::Text;
 using llm_native::Tokens;
 
 struct llm {
@@ -16,6 +21,17 @@ struct llm {
       : decoder(package_dir, bundle) {}
   Decoder decoder;
   char error[1200] = "";
+};
+
+struct llm_text {
+  explicit llm_text(const char *package_dir) : text(package_dir) {}
+  Text text;
+};
+
+struct llm_text_stream {
+  explicit llm_text_stream(const Text &text) : detokenizer(text.tokenizer()) {}
+  Detokenizer detokenizer;
+  std::string added;
 };
 
 namespace {
@@ -51,6 +67,28 @@ template <typename Call> int exclusive(llm *model, const Call &call) {
   int status = guarded(model->error, sizeof(model->error), call);
   model->decoder.finish();
   return status;
+}
+
+// Stores what `call` returns.
+template <typename Call>
+int64_t store_ids(int32_t *ids, size_t capacity, const Call &call) {
+  int64_t count = -1;
+  guarded(nullptr, 0, [&] {
+    const Tokens found = call();
+    std::copy_n(found.begin(), std::min(found.size(), capacity), ids);
+    count = int64_t(found.size());
+  });
+  return count;
+}
+
+template <typename Call>
+const char *store_text(llm_text_stream *stream, size_t *size,
+                       const Call &call) {
+  if (guarded(nullptr, 0, [&] { stream->added = call(); }))
+    return nullptr;
+  if (size)
+    *size = stream->added.size();
+  return stream->added.c_str();
 }
 
 } // namespace
@@ -94,6 +132,52 @@ int llm_generate(llm *model, const llm_request *request, llm_token_fn on_token,
 }
 
 void llm_cancel(llm *model) { model->decoder.cancel(); }
+
+llm_text *llm_text_open(const char *package_dir, char *error,
+                        size_t error_size) {
+  set_error(error, error_size, "");
+  llm_text *text = nullptr;
+  guarded(error, error_size, [&] { text = new llm_text(package_dir); });
+  return text;
+}
+
+void llm_text_close(llm_text *text) { delete text; }
+
+void llm_text_get_info(const llm_text *text, llm_text_info *info) {
+  const Tokens &stops = text->text.stops();
+  *info = {stops.data(), stops.size(), text->text.max_pos()};
+}
+
+int64_t llm_encode(const llm_text *text, const char *data, size_t size,
+                   int special, int32_t *ids, size_t capacity) {
+  return store_ids(ids, capacity, [&] {
+    return text->text.tokenizer().encode({data, size}, special);
+  });
+}
+
+int64_t llm_encode_chat(const llm_text *text, const llm_message *messages,
+                        size_t count, int think, int32_t *ids,
+                        size_t capacity) {
+  return store_ids(ids, capacity, [&] {
+    return text->text.encode_chat(messages, count, think);
+  });
+}
+
+llm_text_stream *llm_text_stream_open(const llm_text *text) {
+  return new (std::nothrow) llm_text_stream(text->text);
+}
+
+void llm_text_stream_close(llm_text_stream *stream) { delete stream; }
+
+const char *llm_text_stream_add(llm_text_stream *stream, const int32_t *ids,
+                                size_t count, size_t *size) {
+  return store_text(stream, size,
+                    [&] { return stream->detokenizer.add(ids, count); });
+}
+
+const char *llm_text_stream_finish(llm_text_stream *stream, size_t *size) {
+  return store_text(stream, size, [&] { return stream->detokenizer.finish(); });
+}
 
 int llm_measure_prefill(llm *model, const int32_t *context, size_t depth,
                         size_t n, double *seconds) {

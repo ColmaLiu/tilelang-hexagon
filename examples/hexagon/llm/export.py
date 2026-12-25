@@ -3,12 +3,13 @@ Python: its kernels, the setup of its buffers and its calls as templates.
 No device is needed.
 
     python export.py qwen3-8b-gptq.header --device-bundle /data/local/tmp/qwen3-8b-gptq.bundle \\
-        --target v79 --processes 2 --out qwen3-8b-v79
+        --checkpoint Qwen3-8B --target v79 --processes 2 --out qwen3-8b-v79
 
 and on the device, from the package's directory,
 
-    ./llm generate --ids 1,2,3 --max-new 64
+    ./llm generate --prompt "What is the capital of France?"
 
+Without `--checkpoint` the package takes and prints token IDs only.
 The bundle's header is enough. The weights stay in the bundle on the device,
 which the package reads from `--device-bundle`. The placement and prefill
 options are those of ``generate.py``. They, the target and the capacities are
@@ -45,6 +46,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bundle", help="the bundle or its header")
     p.add_argument("--device-bundle", required=True, help="the bundle's path on the device, which can be replaced there")
+    p.add_argument("--checkpoint", help="the directory of tokenizer.json and the chat template, for text on the device")
     p.add_argument("--out", required=True, help="the package's directory")
     p.add_argument("--overwrite", action="store_true", help="replace the package in --out")
     p.add_argument("--target", choices=TARGETS, help="the DSP: v79 for a phone, v73 for the SA8650 board (default: the environment's)")
@@ -64,6 +66,7 @@ def main():
             args.bundle,
             args.device_bundle,
             args.out,
+            checkpoint=args.checkpoint,
             worker_capacity=args.worker_capacity,
             overwrite=args.overwrite,
             executable=True if args.tool else DRIVER,
@@ -71,7 +74,7 @@ def main():
             **placement_options(args),
             **prefill_options(args),
         )
-    except (ValueError, FileExistsError) as error:
+    except (ValueError, FileExistsError, FileNotFoundError) as error:
         p.error(str(error))
     size = sum(entry.stat().st_size for entry in os.scandir(args.out))
     print(f"{args.out}: {size / 1e6:.1f} MB in {time.time() - t0:.0f} s. Copy it to the device, which needs {args.device_bundle}")

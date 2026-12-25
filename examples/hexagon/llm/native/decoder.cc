@@ -1,108 +1,23 @@
 #include "decoder.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <climits>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
 #include <limits>
-#include <memory>
 
 #include "sha256.h"
 
 namespace llm_native {
 namespace {
 
-constexpr int VERSION = 1; // engine/runtime/export.py
-
-[[noreturn]] void invalid(const std::string &message) {
-  throw Error(LLM_INVALID, message);
-}
-
 std::string text(int64_t value) { return std::to_string(value); }
-
-// The first bytes of a file, at most `limit`.
-std::vector<uint8_t> read_file(const std::string &path, size_t limit) {
-  std::unique_ptr<FILE, int (*)(FILE *)> file(std::fopen(path.c_str(), "rb"),
-                                              std::fclose);
-  if (!file)
-    throw Error(LLM_FAILED, path + ": " + std::strerror(errno));
-  std::vector<uint8_t> data;
-  while (data.size() < limit) {
-    size_t at = data.size(), room = std::min<size_t>(limit - at, 1 << 20);
-    data.resize(at + room);
-    size_t got = std::fread(data.data() + at, 1, room, file.get());
-    data.resize(at + got);
-    if (got < room) {
-      if (std::ferror(file.get()))
-        throw Error(LLM_FAILED, path + ": " + std::strerror(errno));
-      break;
-    }
-  }
-  return data;
-}
 
 int64_t batches(int64_t n, int64_t rows) { return (n + rows - 1) / rows; }
 
 // ---- the manifest ----
-class Fields {
-public:
-  Fields(const tl_json *object, const std::string &where)
-      : object_(object), where_(where) {}
-
-  int32_t integer(const char *key, int32_t low, int32_t high) const {
-    const tl_json *value = tl_json_get(object_, key);
-    int64_t got = tl_json_integer(value, INT64_MIN);
-    if (got < low || got > high)
-      bad(key);
-    return int32_t(got);
-  }
-  bool boolean(const char *key) const {
-    int got = tl_json_boolean(tl_json_get(object_, key), -1);
-    if (got < 0)
-      bad(key);
-    return got;
-  }
-  std::string string(const char *key) const {
-    const char *got = tl_json_string(tl_json_get(object_, key), nullptr);
-    if (!got)
-      bad(key);
-    return got;
-  }
-  Fields object(const char *key) const {
-    return Fields(tl_json_get(object_, key), where_ + "." + key);
-  }
-  std::vector<std::string> strings(const char *key) const {
-    const tl_json *array = tl_json_get(object_, key);
-    if (tl_json_typeof(array) != TL_JSON_ARRAY)
-      bad(key);
-    std::vector<std::string> out;
-    for (const tl_json *v = tl_json_first(array); v; v = tl_json_next(v)) {
-      const char *name = tl_json_string(v, nullptr);
-      if (!name)
-        bad(key);
-      out.push_back(name);
-    }
-    return out;
-  }
-
-private:
-  [[noreturn]] void bad(const char *key) const {
-    invalid("the package's manifest has no valid " + where_ + "." + key);
-  }
-  const tl_json *object_;
-  std::string where_;
-};
-
 Config read_config(const tl_json *manifest) {
-  const tl_json *user = tl_json_get(manifest, "user");
-  if (std::strcmp(tl_json_string(tl_json_get(user, "kind"), ""), "llm"))
-    invalid("this package holds no language model");
-  if (tl_json_integer(tl_json_get(user, "version"), -1) != VERSION)
-    invalid("the package was exported for another version of this program. "
-            "Export it again");
-  Fields fields(user, "user");
+  Fields fields(model_config(manifest), "user");
   Config c;
   std::string kernels = fields.string("kernels");
   if (kernels != "stages" && kernels != "fp16" && kernels != "q4")
@@ -155,14 +70,7 @@ std::string check_bundle(const tl_json *manifest, const char *path) {
 // ---- open and close ----
 Decoder::Decoder(const char *package_dir, const char *bundle) {
   char error[1200];
-  std::vector<uint8_t> manifest =
-      read_file(std::string(package_dir) + "/manifest.json", 1 << 30);
-  std::unique_ptr<tl_json_document, void (*)(tl_json_document *)> document(
-      tl_json_parse(reinterpret_cast<const char *>(manifest.data()),
-                    manifest.size(), error, sizeof(error)),
-      tl_json_free);
-  if (!document)
-    invalid(std::string("manifest.json: ") + error);
+  Document document = read_manifest(package_dir);
   const tl_json *root = tl_json_root(document.get());
   config_ = read_config(root);
   std::string name = check_bundle(root, bundle);

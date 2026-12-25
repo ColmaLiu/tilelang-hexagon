@@ -5,20 +5,14 @@
 #include <atomic>
 #include <cstdint>
 #include <initializer_list>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "llm.h"
+#include "manifest.h"
 #include "session_client.h"
 
 namespace llm_native {
-
-struct Error : std::runtime_error {
-  Error(llm_status status, const std::string &message)
-      : std::runtime_error(message), status(status) {}
-  llm_status status;
-};
 
 // The manifest's `user` object, written by engine/runtime/export.py.
 struct Config {

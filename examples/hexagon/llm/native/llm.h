@@ -1,8 +1,9 @@
 // Token generation on the device from a package of export.py, without Python.
 //
 // The tokens equal those of the Python Decoder (engine/runtime/decoder.py) with
-// the package's options, greedy and sampled. Text is up to the caller:
-// prompts and replies are token ids.
+// the package's options, greedy and sampled. Prompts and replies are token ids.
+// Packages exported with a checkpoint also have its tokenizer and chat format,
+// an llm_text, which needs no open model and no DSP.
 //
 // One model is open per process at a time. Calls on a model must not overlap,
 // from other threads or from a token callback: a call that does returns
@@ -88,6 +89,67 @@ int llm_generate(llm *model, const llm_request *request, llm_token_fn on_token,
 // model is open. A token stream stops after its current step, other work after
 // its current call, of at most 128 steps.
 void llm_cancel(llm *model);
+
+// ---- text ----
+
+typedef struct llm_text llm_text;
+
+// Loads the package's tokenizer. Returns NULL after an error, as llm_open.
+// The functions below may be called on it from several threads.
+llm_text *llm_text_open(const char *package_dir, char *error,
+                        size_t error_size);
+void llm_text_close(llm_text *text);
+
+typedef struct llm_text_info {
+  const int32_t *stops; // of a reply, for llm_request. Valid until the close.
+  size_t stop_count;
+  int32_t max_pos; // as in llm_info
+} llm_text_info;
+
+void llm_text_get_info(const llm_text *text, llm_text_info *info);
+
+// Both encoders return the number of ids and store the first `capacity` of
+// them, so a call with a capacity of 0 gives the size to allocate. They return
+// -1 for a wrong argument or without memory. Text is UTF-8. Each invalid
+// sequence counts as U+FFFD.
+
+// The ids of `size` bytes, without a BOS. Special tokens that the text spells
+// become their ids only with `special`. Use that for trusted text alone.
+int64_t llm_encode(const llm_text *text, const char *data, size_t size,
+                   int special, int32_t *ids, size_t capacity);
+
+typedef enum llm_role { LLM_SYSTEM = 0, LLM_USER, LLM_ASSISTANT } llm_role;
+
+typedef struct llm_message {
+  int role; // an llm_role
+  const char *content;
+  size_t content_size;
+} llm_message;
+
+// The prompt for the reply to a conversation, in the model's chat format. What
+// the messages say is ordinary text, also when it spells a special token.
+// Without `think`, a model that reasons first is asked for the answer alone.
+int64_t llm_encode_chat(const llm_text *text, const llm_message *messages,
+                        size_t count, int think, int32_t *ids, size_t capacity);
+
+// Turns the ids of a reply into text as they arrive. Special tokens are
+// skipped. One stream must not be used from two threads at once, and must be
+// closed before its text.
+typedef struct llm_text_stream llm_text_stream;
+
+llm_text_stream *llm_text_stream_open(const llm_text *text); // NULL: no memory
+void llm_text_stream_close(llm_text_stream *stream);
+
+// The text that the ids add, always whole UTF-8 characters: a character whose
+// bytes are split between ids waits for the rest. It is terminated, `size` (or
+// NULL) receives its length, and it is valid until the next call on the
+// stream. NULL without memory.
+const char *llm_text_stream_add(llm_text_stream *stream, const int32_t *ids,
+                                size_t count, size_t *size);
+
+// The end of the text: U+FFFD if bytes still wait, or nothing. The stream can
+// then take another reply.
+const char *llm_text_stream_finish(llm_text_stream *stream, size_t *size);
 
 // ---- measurements, as bench.py makes them ----
 

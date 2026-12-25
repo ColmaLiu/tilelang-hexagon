@@ -1,8 +1,9 @@
 # LFM2, LFM3, Qwen3 and LFM2-MoE on Hexagon
 
 These examples run one sequence at a time on Qualcomm Hexagon. The host
-packs a checkpoint and tokenizes text. TileLang kernels on the DSP run
-prefill, decode and sampling.
+packs a checkpoint and tokenizes text, and TileLang kernels on the DSP run
+prefill, decode and sampling. An [exported package](docs/native.md) does without
+the host.
 
 ## Guides
 
@@ -13,7 +14,7 @@ prefill, decode and sampling.
 | [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
 | [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE: host reference, RTN bundle, staged decode and W8A8 prefill on the phone and the board |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
-| [Running without Python](docs/native.md) | Packages that generate on the device: export, `llm`, C interface |
+| [Running without Python](docs/native.md) | Packages that chat and generate on the device: export, `llm`, C interface |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
 
 ## Quick start
