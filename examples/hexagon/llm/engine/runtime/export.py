@@ -20,7 +20,9 @@ The manifest's `user` object (``config``) tells a driver how to use them.
 """
 
 import hashlib
+from pathlib import Path
 
+from tilelang.hexagon.runtime.client import Executable
 from tilelang.hexagon.runtime.package import SETUP, FileSpec, Param, offline
 
 from ..kernels.common import kv
@@ -33,6 +35,10 @@ BUNDLE = "bundle"
 VERSION = 1
 # Host writes beside the RoPE tables: layer kinds and zeroed conv states.
 SMALL_WRITES = 4 << 20
+
+NATIVE = Path(__file__).resolve().parents[2] / "native"
+# The program that generates from the package on the device.
+DRIVER = Executable("llm", [NATIVE / name for name in ("main.cc", "llm.cc", "decoder.cc", "sha256.cc")], [NATIVE])
 
 
 def bundle_size(header: dict) -> int:
@@ -151,13 +157,13 @@ def export_decoder(
     *,
     worker_capacity: int | None = None,
     overwrite: bool = False,
-    executable=True,
+    executable=DRIVER,
     verbose: bool = False,
     **options,
 ) -> None:
     """Write the package `out` of a Decoder with these `options`, for the
     environment's target. `header_path` is the bundle or its header. The device
-    loads the weights from `device_bundle`."""
+    loads the weights from `device_bundle`. `executable` is as for write_package."""
     if options.get("profile_prefill") or options.get("profile_decode"):
         raise ValueError("a package has no profiling. Use bench.py")
     header = bundle.read_header(header_path)
