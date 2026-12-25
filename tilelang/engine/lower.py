@@ -128,6 +128,12 @@ def lower_to_host_device_ir(
             target = context.target
             target_host = context.target_host
 
+            from tilelang.engine.host_mapped import validate_host_mapped_params
+
+            for func in mod.functions.values():
+                if isinstance(func, tirx.PrimFunc):
+                    validate_host_mapped_params(func, target, context.execution_backend.name)
+
             device_codegen = context.module.device_codegens[target.kind.name]
             direct_call_kind = target.kind.name if device_codegen.direct_call else None
             _is_host_call = get_host_call(direct_call_kind)

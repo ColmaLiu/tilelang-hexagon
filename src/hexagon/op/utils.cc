@@ -77,8 +77,9 @@ bool RowMajor(const Buffer &buffer, const LayoutMap &layout_map) {
   Array<PrimExpr> shape = layout.value()->InputShape();
   arith::Analyzer analyzer;
   for (size_t i = 0; i < shape.size(); ++i) {
-    row_major = row_major * shape[i] + InputPlaceholder(i);
-    analyzer.Bind(InputPlaceholder(i), Range(0, shape[i]));
+    Var var = layout.value()->InputVar(i);
+    row_major = row_major * shape[i] + var;
+    analyzer.Bind(var, Range(0, shape[i]));
   }
   return analyzer.CanProveEqual(layout.value()->GetLinearizedForwardIndex(),
                                 row_major);

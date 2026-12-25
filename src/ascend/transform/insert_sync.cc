@@ -26,6 +26,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -35,6 +36,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <tvm/arith/analyzer.h>
@@ -209,6 +211,17 @@ using SyncInsertionSiteList = std::vector<SyncInsertionSite>;
 using SyncInsertionSiteKey =
     std::tuple<IRStructure *, TaskNode *, bool, CoreMask, int>;
 
+struct DistanceRange {
+  int first;
+  int last;
+};
+
+struct EdgeRange {
+  size_t src, dst;
+  DistanceRange distances;
+  bool strict;
+};
+
 struct DepEdge {
   size_t src;
   size_t dst;
@@ -217,6 +230,8 @@ struct DepEdge {
 
   DepEdge(size_t src, size_t dst, int distance, bool strict)
       : src(src), dst(dst), distance(distance), strict(strict) {}
+
+  EdgeRange AsRange() const { return {src, dst, {distance, distance}, strict}; }
 
   bool operator<(const DepEdge &other) const {
     // Process tighter edges first: smaller distance, later producer, then
@@ -251,6 +266,17 @@ struct SyncPoint {
   int counter_group_id;
   size_t allocation_index;
   std::optional<CounterChannelKey> counter_channel;
+  // Explicit action sites replace the ordinary edge's single set/wait pair
+  // and kernel-wide seed/drain. Physical flags still use the shared allocator.
+  bool has_planned_actions{false};
+  // A closed local lifetime includes every seed, publication and drain.
+  // Ordinary cross-iteration channels keep their kernel-wide lifetime.
+  IRStructure *lifetime_begin{nullptr};
+  IRStructure *lifetime_end{nullptr};
+  bool release_requires_next_seed{false};
+  // Publication waits for an entry token seeded on its consumer lane. This
+  // certifies that earlier channels on that lane were consumed before reuse.
+  bool publication_waits_for_entry{false};
 
   SyncPoint(DepEdge edge, DependencyKind dependency_kind, int num_versions,
             ControlNode *flag_loop)
@@ -631,14 +657,97 @@ private:
 // Dependency analysis model and closure optimization
 // ============================================================================
 
+// Exact distances for one endpoint pair and strictness, stored as disjoint
+// runs.
+class DistanceSet {
+public:
+  bool Covers(DistanceRange query) const {
+    for (auto range : ranges_) {
+      if (query.first <= range.last)
+        return range.first <= query.first && query.last <= range.last;
+    }
+    return false;
+  }
+
+  void Insert(DistanceRange range) {
+    Insert(range, [](DistanceRange) {});
+  }
+
+  // Visit the uncovered parts before merging, so callers can join them with
+  // the old adjacency even when the new edge is a loop.
+  template <typename Visitor>
+  void Insert(DistanceRange range, const Visitor &on_new) {
+    auto begin = ranges_.begin();
+    while (begin != ranges_.end() && int64_t(begin->last) + 1 < range.first)
+      ++begin;
+    if (begin != ranges_.end() && begin->first <= range.first &&
+        begin->last >= range.last)
+      return;
+
+    auto end = begin;
+    int64_t next = range.first;
+    while (end != ranges_.end() && end->first <= int64_t(range.last) + 1) {
+      if (next < end->first)
+        on_new(DistanceRange{static_cast<int>(next), end->first - 1});
+      next = std::max(next, int64_t(end->last) + 1);
+      ++end;
+    }
+    if (next <= range.last)
+      on_new(DistanceRange{static_cast<int>(next), range.last});
+    if (begin == end) {
+      ranges_.insert(begin, range);
+    } else {
+      begin->first = std::min(begin->first, range.first);
+      begin->last = std::max((end - 1)->last, range.last);
+      ranges_.erase(begin + 1, end);
+    }
+  }
+
+  const std::vector<DistanceRange> &Ranges() const { return ranges_; }
+
+private:
+  std::vector<DistanceRange> ranges_;
+};
+
 class DepClosure {
+  using Row = std::array<std::unordered_map<size_t, DistanceSet>, 2>;
+
+  // Different paths can generate the same range before it reaches the closure.
+  class Worklist {
+  public:
+    bool Empty() const { return queue_.empty(); }
+
+    void Push(const EdgeRange &edge) {
+      if (pending_.insert(KeyOf(edge)).second)
+        queue_.push_back(edge);
+    }
+
+    EdgeRange Pop() {
+      EdgeRange edge = queue_.front();
+      queue_.pop_front();
+      pending_.erase(KeyOf(edge));
+      return edge;
+    }
+
+  private:
+    using Key = std::tuple<size_t, size_t, int, int, bool>;
+
+    static Key KeyOf(const EdgeRange &edge) {
+      return {edge.src, edge.dst, edge.distances.first, edge.distances.last,
+              edge.strict};
+    }
+
+    std::deque<EdgeRange> queue_;
+    std::set<Key> pending_;
+  };
+
 public:
   DepClosure() = default;
 
   explicit DepClosure(size_t num_sites)
       : outgoing_(num_sites), incoming_(num_sites) {}
 
-  bool Contains(const DepEdge &edge) const { return present_.count(edge); }
+  bool Contains(const DepEdge &edge) const { return Covers(edge.AsRange()); }
 
   bool HasEdge(size_t src, size_t dst, int distance) const {
     return Contains(DepEdge(src, dst, distance, false)) ||
@@ -649,79 +758,116 @@ public:
     int result = std::numeric_limits<int>::max();
     if (src >= outgoing_.size())
       return result;
-    for (const DepEdge &edge : outgoing_[src]) {
-      if (edge.dst == dst)
-        result = std::min(result, edge.distance);
+    for (bool strict : {false, true}) {
+      auto it = outgoing_[src][strict].find(dst);
+      if (it != outgoing_[src][strict].end())
+        result = std::min(result, it->second.Ranges().front().first);
     }
     return result;
   }
 
-  void Insert(const DepEdge &edge) {
-    if (!present_.insert(edge).second)
-      return;
-    ICHECK_LT(std::max(edge.src, edge.dst), outgoing_.size());
-    edges_.push_back(edge);
-    outgoing_[edge.src].push_back(edge);
-    incoming_[edge.dst].push_back(edge);
-  }
-
   template <typename Projector>
-  void Saturate(const DepEdge &start, int max_distance,
-                const Projector &project) {
-    if (start.distance > max_distance)
+  void Saturate(EdgeRange start, int max_distance, const Projector &project) {
+    start.distances.last = std::min(start.distances.last, max_distance);
+    if (start.distances.first > start.distances.last)
       return;
-    std::vector<DepEdge> work;
-    std::set<DepEdge> pending;
-    auto enqueue_one = [&](const DepEdge &edge) {
-      if (edge.distance <= max_distance && !Contains(edge) &&
-          pending.insert(edge).second) {
-        work.push_back(edge);
+    Worklist work;
+    Enqueue(start, work);
+    while (!work.Empty()) {
+      EdgeRange edge = work.Pop();
+      auto [first, last] = edge.distances;
+      // Only distances zero and one can project to another epoch domain.
+      for (; first <= 1 && first <= last; ++first) {
+        DepEdge candidate(edge.src, edge.dst, first, edge.strict);
+        if (!Contains(candidate))
+          project(candidate, [&](const DepEdge &p) {
+            Insert(p.AsRange(), max_distance, work);
+          });
       }
-    };
-    auto enqueue = [&](const DepEdge &edge) { project(edge, enqueue_one); };
-    enqueue(start);
-    while (!work.empty()) {
-      DepEdge edge = work.back();
-      work.pop_back();
-      if (Contains(edge)) {
-        pending.erase(edge);
-        continue;
-      }
-      for (const DepEdge &other : outgoing_[edge.dst]) {
-        int distance = edge.distance + other.distance;
-        if (distance <= max_distance) {
-          enqueue(DepEdge(edge.src, other.dst, distance,
-                          edge.strict || other.strict));
-        }
-      }
-      for (const DepEdge &other : incoming_[edge.src]) {
-        int distance = other.distance + edge.distance;
-        if (distance <= max_distance) {
-          enqueue(DepEdge(other.src, edge.dst, distance,
-                          other.strict || edge.strict));
-        }
-      }
-      pending.erase(edge);
-      Insert(edge);
+      if (first <= last)
+        Insert({edge.src, edge.dst, {first, last}, edge.strict}, max_distance,
+               work);
     }
   }
 
   DepClosure DistanceZero() const {
     DepClosure result(outgoing_.size());
-    for (const DepEdge &edge : edges_) {
-      if (edge.distance == 0)
-        result.Insert(edge);
-    }
+    ForEachMinimumEdge([&](const DepEdge &edge) {
+      if (edge.distance == 0) {
+        result.outgoing_[edge.src][edge.strict][edge.dst].Insert({0, 0});
+        result.incoming_[edge.dst][edge.strict][edge.src].Insert({0, 0});
+      }
+    });
     return result;
   }
 
-  const std::vector<DepEdge> &Edges() const { return edges_; }
+  template <typename Visitor>
+  void ForEachMinimumEdge(const Visitor &visit) const {
+    for (size_t src = 0; src < outgoing_.size(); ++src) {
+      for (bool strict : {false, true}) {
+        for (const auto &[dst, distances] : outgoing_[src][strict])
+          visit(DepEdge(src, dst, distances.Ranges().front().first, strict));
+      }
+    }
+  }
 
 private:
-  std::vector<DepEdge> edges_;
-  std::set<DepEdge> present_;
-  std::vector<std::vector<DepEdge>> outgoing_;
-  std::vector<std::vector<DepEdge>> incoming_;
+  bool Covers(const EdgeRange &edge) const {
+    const auto &row = outgoing_[edge.src][edge.strict];
+    auto it = row.find(edge.dst);
+    return it != row.end() && it->second.Covers(edge.distances);
+  }
+
+  void Enqueue(const EdgeRange &edge, Worklist &work) const {
+    if (!Covers(edge))
+      work.Push(edge);
+  }
+
+  void Extend(const EdgeRange &edge, bool forward, int max_distance,
+              Worklist &work) const {
+    const Row &neighbors = forward ? outgoing_[edge.dst] : incoming_[edge.src];
+    for (bool strict : {false, true}) {
+      for (const auto &[site, distances] : neighbors[strict]) {
+        for (auto other : distances.Ranges()) {
+          if (edge.distances.first > max_distance - other.first)
+            break;
+          // The sums of two integer intervals fill the entire interval between
+          // their endpoint sums. Clip before adding to stay within the horizon.
+          DistanceRange sum{
+              edge.distances.first + other.first,
+              std::min(edge.distances.last, max_distance - other.last) +
+                  other.last};
+          Enqueue({forward ? edge.src : site, forward ? site : edge.dst, sum,
+                   edge.strict || strict},
+                  work);
+        }
+      }
+    }
+  }
+
+  void Insert(const EdgeRange &edge, int max_distance, Worklist &work) {
+    auto &known = outgoing_[edge.src][edge.strict][edge.dst];
+    if (known.Covers(edge.distances))
+      return;
+    known.Insert(edge.distances, [&](DistanceRange added) {
+      EdgeRange delta{edge.src, edge.dst, added, edge.strict};
+      Extend(delta, true, max_distance, work);
+      Extend(delta, false, max_distance, work);
+    });
+    incoming_[edge.dst][edge.strict][edge.src].Insert(edge.distances);
+
+    // Distinct self edges in the same batch can also compose. For [a,b]
+    // their sums span [a+(a+1),(b-1)+b]; a singleton cannot join itself.
+    auto [a, b] = edge.distances;
+    if (edge.src == edge.dst && a < b && a < max_distance - a) {
+      int last =
+          static_cast<int>(std::min<int64_t>(2 * int64_t(b) - 1, max_distance));
+      Enqueue({edge.src, edge.dst, {2 * a + 1, last}, edge.strict}, work);
+    }
+  }
+
+  std::vector<Row> outgoing_;
+  std::vector<Row> incoming_;
 };
 
 struct SyncAnalysisResult {
@@ -776,10 +922,88 @@ bool HasImplicitSamePipeOrder(const std::string &pipe) {
   return pipe == "S" || pipe == "V" || pipe == "M";
 }
 
+// Analysis records required actions and their sites, without constructing
+// executable statements or symbolic physical flag IDs. The materializer lowers
+// this plan only after the shared allocator has assigned every channel.
+struct FlagAction {
+  size_t sync_point;
+  bool set;
+  // An absent iteration seeds/drains every slot of the channel.
+  Optional<PrimExpr> iteration;
+};
+
+struct SyncAcquisition {
+  Buffer acquired;
+  std::string pipe;
+  std::optional<size_t> ready;
+  std::optional<size_t> free;
+};
+
+enum class AcquisitionActionKind { kInitialize, kAcquire, kRetire };
+
+struct AcquisitionAction {
+  size_t acquisition;
+  AcquisitionActionKind kind;
+  PrimExpr generation;
+};
+
+struct PipeBarrierAction {
+  std::string pipe;
+  PrimExpr condition{Bool(true)};
+};
+
+using SyncAction =
+    std::variant<FlagAction, AcquisitionAction, PipeBarrierAction>;
+
+struct SyncActionInsertion {
+  IRStructure *node;
+  SyncAction action;
+  bool at_beginning;
+  CoreMask core;
+  PrimExpr guard;
+};
+
+struct SyncActionPlan {
+  std::vector<SyncAcquisition> acquisitions;
+  std::vector<SyncActionInsertion> insertions;
+};
+
 // ============================================================================
 // Recursive dependency analysis and reuse planning
 // ============================================================================
 class SyncAnalyzer : public BufferAliasAnalysisContext {
+  struct Lane {
+    CoreMask core;
+    std::string pipe;
+    bool operator==(const Lane &other) const {
+      return core == other.core && pipe == other.pipe;
+    }
+  };
+  struct Consumer {
+    Lane lane;
+    std::vector<TaskNode *> readers;
+    Buffer acquired;
+    std::optional<size_t> ready;
+    std::optional<size_t> free;
+    std::optional<size_t> join;
+  };
+  struct WriteEpoch {
+    const MultiBufferOwnerInfo *owner;
+    std::vector<TaskNode *> advances;
+    IRStructure *begin{nullptr};
+    IRStructure *end{nullptr};
+  };
+  struct Protocol {
+    const MultiBufferInfo *info;
+    std::vector<Var> storages;
+    Lane producer;
+    std::vector<TaskNode *> writers;
+    std::vector<Consumer> consumers;
+    std::vector<WriteEpoch> epochs;
+    IRStructure *begin;
+    IRStructure *end;
+  };
+
 public:
   explicit SyncAnalyzer(const MultiBufferPlan &multi_buffer_plan,
                         const EpochDomainRegistry &domains,
@@ -817,10 +1041,13 @@ public:
       nodes.push_back(child.get());
 
     site_registry_.Collect(nodes);
+    CollectGenerationChannels(root);
     scope_closures_.clear();
     lifetime_orders_.clear();
     SyncAnalysisResult root_result = AnalyzeNodeList(nodes, /*loop=*/nullptr);
     scope_closures_.insert_or_assign(nullptr, std::move(root_result.closure));
+    RecordGenerationChannelReuse(root);
+    BuildGenerationActions();
 
     // The contract's presence still enables sequential allocation downstream.
     // Synchronization and flag reuse above remain necessary in this mode.
@@ -864,6 +1091,8 @@ public:
   }
 
   const BufferAliasMap &BufferAliases() const { return buffer_aliases_; }
+
+  const SyncActionPlan &Actions() const { return action_plan_; }
 
 private:
   std::vector<size_t> ResolveLifetimeEndpoints(const Var &storage,
@@ -1023,6 +1252,7 @@ private:
       max_distance = std::max(max_distance, sync_point.edge.distance);
 
     AddSamePipeEdges(result.closure, task_site_ids, max_distance, loop);
+    AddGenerationCompletionEdges(result.closure, nodes, max_distance, loop);
     OptimizeSyncPoints(local_sync_points, result.closure, max_distance, loop);
     if (loop != nullptr)
       OptimizeFlagVersions(local_sync_points, result.closure, loop);
@@ -1056,9 +1286,9 @@ private:
     result.visible_sync_points.insert(result.visible_sync_points.end(),
                                       local_points.begin(), local_points.end());
     RecordLifetimeOrder(task_site_ids, loop, result.closure);
+    result.closure = result.closure.DistanceZero();
     if (loop != nullptr)
       scope_closures_.insert_or_assign(loop, result.closure);
-    result.closure = result.closure.DistanceZero();
     return result;
   }
 
@@ -1320,8 +1550,18 @@ private:
       const MultiBufferInfo *info =
           dep.storage.has_value() ? multi_buffer_plan_.Find(dep.storage.value())
                                   : nullptr;
+      bool write_clock = info && info->write_counter;
+      if (write_clock) {
+        const auto *owner = loop ? info->FindOwner(loop) : nullptr;
+        // The generation protocol handles owner-carried dependencies. Inside
+        // one generation, ordinary RAW/WAR/WAW and inner-loop dependencies
+        // still use the lexical clock and the existing closure/flag allocator.
+        if (!owner || (loop == owner->loop && distance != 0))
+          continue;
+        info = nullptr;
+      }
       int manual_versions = 0;
-      if (dep.storage.has_value()) {
+      if (dep.storage.has_value() && !write_clock) {
         if (auto versions = manual_.Get(dep.storage.value()))
           manual_versions = versions.value();
       }
@@ -1374,6 +1614,9 @@ private:
       }
 
       for (const auto &[producer, consumer] : dep.task_pairs) {
+        if (write_clock &&
+            GenerationCoversRead(dep.storage.value(), producer, consumer))
+          continue;
         int pair_domain_id =
             dependency_domain_id.has_value()
                 ? dependency_domain_id.value()
@@ -1411,6 +1654,23 @@ private:
             } else {
               sync_points.emplace_back(std::move(edge), dep.kind, num_versions,
                                        flag_loop);
+              if (write_clock && distance == 0 &&
+                  (producer_core != consumer_core ||
+                   producer_pipe != consumer_pipe)) {
+                // A lexical intra-update event can also execute on iterations
+                // that skip the update. The generation ring therefore cannot
+                // bound its reuse. Close it in the same lexical domain; the
+                // ordinary closure eliminates returns already implied by other
+                // dependencies, and allocates/reuses these flags together.
+                size_t release = site_registry_.FindSiteId(
+                    SyncInsertionSiteKey{dep.cons_node, consumer, false,
+                                         consumer_core, pair_domain_id});
+                size_t acquire = site_registry_.FindSiteId(
+                    SyncInsertionSiteKey{dep.prod_node, producer, true,
+                                         producer_core, pair_domain_id});
+                sync_points.emplace_back(DepEdge(release, acquire, 1, true),
+                                         DependencyKind::kData, 1, loop);
+              }
             }
           }
         }
@@ -1427,7 +1687,7 @@ private:
       return;
     }
 
-    for (const DepEdge &edge : child_closure.Edges()) {
+    child_closure.ForEachMinimumEdge([&](const DepEdge &edge) {
       // A lexical domain ends at its loop. Re-express the same physical
       // endpoints in each compatible parent domain. A wider parent guard
       // cannot inherit this proof: an inactive child endpoint could otherwise
@@ -1445,10 +1705,10 @@ private:
                                        projection_scope)) {
           return;
         }
-        SaturateDependencyEdge(out, parent,
+        SaturateDependencyEdge(out, parent.AsRange(),
                                /*max_distance=*/0, projection_scope);
       });
-    }
+    });
   }
 
   void RecordLifetimeOrder(const std::vector<size_t> &task_sites,
@@ -1457,14 +1717,15 @@ private:
       return;
     IterationOrder order(site_registry_.Size());
     const auto &sites = site_registry_.Sites();
-    for (const DepEdge &edge : closure.Edges()) {
+    // IterationOrder retains only the shortest distance of each strictness.
+    closure.ForEachMinimumEdge([&](const DepEdge &edge) {
       // DepClosure models only forward iteration distances. Keep the check
       // below to detect violations of this producer invariant.
       if (sites[edge.src].EpochDomainId() == sites[edge.dst].EpochDomainId())
         ICHECK(order.AddEdge(
             edge.src, edge.dst, edge.distance,
             edge.strict || HasImplicitCompletionOrder(edge.src, edge.dst)));
-    }
+    });
     if (scope != nullptr) {
       // Keep the primitive same-pipe relation even when its distance exceeds
       // the flag optimizer's bounded closure. Shortest paths can then compose
@@ -1514,26 +1775,19 @@ private:
           int min_distance =
               level_stage(lhs) - level_stage(rhs) + (lhs_before_rhs ? 0 : 1);
           min_distance = std::max(min_distance, 0);
-          for (int distance = min_distance; distance <= max_distance;
-               ++distance) {
-            SaturateDependencyEdge(closure,
-                                   DepEdge(lhs_id, rhs_id, distance, false),
-                                   max_distance, projection_scope);
-          }
+          SaturateDependencyEdge(
+              closure, {lhs_id, rhs_id, {min_distance, max_distance}, false},
+              max_distance, projection_scope);
         }
       }
     }
   }
 
-  void SaturateDependencyEdge(DepClosure &closure, const DepEdge &edge,
+  void SaturateDependencyEdge(DepClosure &closure, EdgeRange edge,
                               int max_distance,
                               ControlNode *projection_scope) const {
     closure.Saturate(
         edge, max_distance, [&](const DepEdge &candidate, const auto &visit) {
-          if (candidate.distance != 0 && candidate.distance != 1) {
-            visit(candidate);
-            return;
-          }
           int source_domain = site_registry_.Src(candidate).EpochDomainId();
           site_registry_.ForEachPhysicalSitePair(
               candidate, [&](const DepEdge &projected) {
@@ -1570,7 +1824,7 @@ private:
                    << sync_point.edge.distance << " (paired distance "
                    << 1 - sync_point.edge.distance << ")";
       }
-      SaturateDependencyEdge(closure, sync_point.edge, max_distance,
+      SaturateDependencyEdge(closure, sync_point.edge.AsRange(), max_distance,
                              projection_scope);
       emit.push_back(std::move(sync_point));
     }
@@ -1756,6 +2010,549 @@ private:
     }
   }
 
+  const WriteEpoch *FindWriteEpoch(const Protocol &protocol,
+                                   IRStructure *node) const {
+    for (const WriteEpoch &epoch : protocol.epochs)
+      if (node->IsWithin(epoch.owner->loop))
+        return &epoch;
+    return nullptr;
+  }
+
+  bool DuringWrites(const Protocol &protocol, IRStructure *node) const {
+    const WriteEpoch *epoch = FindWriteEpoch(protocol, node);
+    if (!epoch || !epoch->begin)
+      return false;
+    IRStructure *child = ChildAtScope(node, epoch->owner->loop);
+    return child->GetIndex() >= epoch->begin->GetIndex() &&
+           child->GetIndex() <= epoch->end->GetIndex();
+  }
+
+  bool GenerationCoversRead(const Var &storage, TaskNode *writer,
+                            TaskNode *reader) const {
+    if (!writer->WritesStorage(storage) || reader->WritesStorage(storage) ||
+        !reader->ReadsStorage(storage))
+      return false;
+    for (const Protocol &protocol : protocols_) {
+      if (std::none_of(
+              protocol.storages.begin(), protocol.storages.end(),
+              [&](const Var &member) { return member.same_as(storage); }))
+        continue;
+      const WriteEpoch *epoch = FindWriteEpoch(protocol, reader);
+      if (epoch && epoch->end && writer->IsWithin(epoch->owner->loop) &&
+          ChildAtScope(reader, epoch->owner->loop)->GetIndex() >
+              epoch->end->GetIndex())
+        return true;
+    }
+    return false;
+  }
+
+  void CollectGenerationChannels(
+      const std::vector<std::shared_ptr<IRStructure>> &root) {
+    std::vector<TaskNode *> tasks;
+    CollectAllTaskNodes(root, tasks);
+    std::vector<Protocol> groups;
+    for (const MultiBufferInfo &info : multi_buffer_plan_.Infos()) {
+      if (!info.write_counter)
+        continue;
+      auto found =
+          std::find_if(groups.begin(), groups.end(), [&](const Protocol &p) {
+            return p.info->counter_group_id == info.counter_group_id &&
+                   p.info->num_versions == info.num_versions;
+          });
+      if (found == groups.end()) {
+        groups.push_back({&info, {}, {}, {}, {}, {}, nullptr, nullptr});
+        found = std::prev(groups.end());
+      }
+      found->storages.push_back(info.storage);
+    }
+    for (Protocol &group : groups) {
+      std::vector<std::pair<TaskNode *, Lane>> accesses;
+      std::vector<Lane> producers;
+      for (TaskNode *task : tasks) {
+        bool writes = false, reads = false;
+        for (const Var &storage : group.storages) {
+          writes |= task->WritesStorage(storage);
+          reads |= task->ReadsStorage(storage);
+        }
+        if (!writes && !reads)
+          continue;
+        Lane lane{task->GetCoreMask(),
+                  GetResourcePipeName(task->GetPipeMask())};
+        ICHECK(std::find(site_registry_.Cores().begin(),
+                         site_registry_.Cores().end(),
+                         lane.core) != site_registry_.Cores().end())
+            << "write_counter requires one uniform core lane per Task; "
+               "split an AIC/AIV task or use uniform AIV placement for "
+            << group.info->storage->name_hint;
+        accesses.emplace_back(task, lane);
+        IRStructure *anchor = ChildAtScope(task, nullptr);
+        if (!group.begin || anchor->GetIndex() < group.begin->GetIndex())
+          group.begin = anchor;
+        if (!group.end || anchor->GetIndex() > group.end->GetIndex())
+          group.end = anchor;
+        if (writes) {
+          group.writers.push_back(task);
+          if (std::find(producers.begin(), producers.end(), lane) ==
+              producers.end())
+            producers.push_back(lane);
+        }
+      }
+      ICHECK(!group.writers.empty());
+      for (const auto &owner : group.info->owners) {
+        WriteEpoch epoch{&owner, {}, nullptr, nullptr};
+        for (TaskNode *task : tasks) {
+          if (!task->IsWithin(owner.loop))
+            continue;
+          if (task->WritesStorage(group.info->counter->data)) {
+            epoch.advances.push_back(task);
+            IRStructure *child = ChildAtScope(task, owner.loop);
+            if (!epoch.begin || child->GetIndex() < epoch.begin->GetIndex())
+              epoch.begin = child;
+          }
+          if (std::find(group.writers.begin(), group.writers.end(), task) !=
+              group.writers.end())
+            epoch.end = ChildAtScope(task, owner.loop);
+        }
+        ICHECK_EQ(epoch.begin != nullptr, epoch.end != nullptr);
+        group.epochs.push_back(std::move(epoch));
+      }
+      // One publication per producer lane, at the common end of the update.
+      // Other writer lanes are consumers too: FREE must cover their writes as
+      // well as actual reads. Intra-update ordering remains ordinary analysis.
+      for (const Lane &producer : producers) {
+        Protocol protocol = group;
+        protocol.producer = producer;
+        protocol.writers.clear();
+        for (const auto &[task, lane] : accesses) {
+          bool writes = std::find(group.writers.begin(), group.writers.end(),
+                                  task) != group.writers.end();
+          if (writes && lane == producer)
+            protocol.writers.push_back(task);
+          bool reads = writes && !(lane == producer);
+          for (const Var &storage : group.storages)
+            reads |= task->ReadsStorage(storage);
+          if (!reads)
+            continue;
+          auto consumer =
+              std::find_if(protocol.consumers.begin(), protocol.consumers.end(),
+                           [&](const Consumer &c) { return c.lane == lane; });
+          if (consumer == protocol.consumers.end()) {
+            protocol.consumers.push_back({lane, {}, {}, {}, {}, {}});
+            consumer = std::prev(protocol.consumers.end());
+          }
+          consumer->readers.push_back(task);
+        }
+        protocols_.push_back(std::move(protocol));
+      }
+    }
+    for (Protocol &protocol : protocols_) {
+      for (Consumer &consumer : protocol.consumers) {
+        if (consumer.lane == protocol.producer &&
+            HasImplicitSamePipeOrder(consumer.lane.pipe))
+          continue;
+        consumer.acquired = decl_buffer(
+            {1}, protocol.info->counter->dtype,
+            protocol.info->storage->name_hint + "_acquired_" +
+                std::to_string(protocol.producer.core) + "_" +
+                protocol.producer.pipe + "_" +
+                std::to_string(consumer.lane.core) + "_" + consumer.lane.pipe,
+            "local.var");
+        if (consumer.lane == protocol.producer)
+          continue;
+        ICHECK(consumer.lane.core == protocol.producer.core ||
+               consumer.lane.core == kCoreCube ||
+               protocol.producer.core == kCoreCube)
+            << "write_counter does not support AIV0/AIV1 synchronization for "
+            << protocol.info->storage->name_hint;
+        consumer.ready = AddChannel(protocol, consumer, /*free=*/false);
+        consumer.free = AddChannel(protocol, consumer, /*free=*/true);
+      }
+    }
+  }
+
+  void RecordGenerationChannelReuse(
+      const std::vector<std::shared_ptr<IRStructure>> &root) {
+    std::vector<TaskNode *> tasks;
+    CollectAllTaskNodes(root, tasks);
+    for (Protocol &protocol : protocols_) {
+      for (Consumer &consumer : protocol.consumers) {
+        if (!consumer.free || (protocol.producer.core == consumer.lane.core &&
+                               protocol.producer.pipe == "S"))
+          continue;
+        bool reused_later = false;
+        for (size_t i = 0; i < sync_points_.size(); ++i)
+          if (i != *consumer.free)
+            reused_later |= CanReuseChannelLifetimes(
+                sync_points_[*consumer.free], sync_points_[i]);
+        if (!reused_later)
+          continue;
+        TaskNode *scalar = nullptr;
+        for (TaskNode *task : tasks)
+          if (!task->GetParent() &&
+              task->WritesStorage(protocol.info->counter->data))
+            scalar = task;
+        ICHECK(scalar);
+        TaskNode *writer = protocol.writers.front();
+        size_t src = site_registry_.FindSiteId(SyncInsertionSiteKey{
+            writer, writer, false, protocol.producer.core,
+            domains_.UnconditionalLexicalDomain(
+                static_cast<ControlNode *>(writer->GetParent()))});
+        size_t dst = site_registry_.FindSiteId(
+            SyncInsertionSiteKey{scalar, scalar, true, consumer.lane.core,
+                                 domains_.UnconditionalLexicalDomain(nullptr)});
+        sync_points_.emplace_back(DepEdge(src, dst, 0, true),
+                                  DependencyKind::kData, 1, nullptr);
+        sync_points_.back().has_planned_actions = true;
+        sync_points_.back().lifetime_begin = protocol.begin;
+        sync_points_.back().lifetime_end = protocol.end;
+        sync_points_.back().release_requires_next_seed = true;
+        consumer.join = sync_points_.size() - 1;
+      }
+    }
+    // Feed closed-channel lifetimes into the same all-pairs allocation
+    // contract as ordinary visible sync points. This includes mixed modes.
+    for (size_t i = 0; i < sync_points_.size(); ++i)
+      for (size_t j = i + 1; j < sync_points_.size(); ++j)
+        if (CanReuseChannelLifetimes(sync_points_[i], sync_points_[j]) ||
+            CanReuseChannelLifetimes(sync_points_[j], sync_points_[i]))
+          reusable_pairs_.emplace(i, j);
+  }
+
+  bool CanReuseChannelLifetimes(const SyncPoint &earlier,
+                                const SyncPoint &later) const {
+    if ((!earlier.lifetime_end && !later.publication_waits_for_entry) ||
+        !site_registry_.UsesFlag(earlier) || !site_registry_.UsesFlag(later) ||
+        !site_registry_.HasCompatibleFlagKind(earlier, later))
+      return false;
+    const auto &a = site_registry_.Src(earlier);
+    const auto &b = site_registry_.Src(later);
+    const auto &c = site_registry_.Dst(earlier);
+    const auto &d = site_registry_.Dst(later);
+    // A drain and (for return channels) an S fence order the next publication
+    // only on the same endpoint lanes. Sharing an integer namespace is not
+    // sufficient, especially for opposite cross-core directions.
+    if (a.core != b.core || a.pipe != b.pipe || c.core != d.core ||
+        c.pipe != d.pipe)
+      return false;
+    if (earlier.release_requires_next_seed && !later.lifetime_begin)
+      return false;
+    auto ordinary_interval = [&](const SyncPoint &point)
+        -> std::optional<std::pair<IRStructure *, IRStructure *>> {
+      if (point.edge.distance != 0)
+        return std::nullopt; // Its seed/drain still spans the whole kernel.
+      if (point.counter_channel.has_value()) {
+        int owners = 0;
+        for (const SyncPoint &other : sync_points_)
+          owners += other.counter_channel == point.counter_channel;
+        if (owners != 1)
+          return std::nullopt;
+      }
+      IRStructure *begin =
+          ChildAtScope(site_registry_.Src(point).path_begin, nullptr);
+      IRStructure *end =
+          ChildAtScope(site_registry_.Dst(point).path_begin, nullptr);
+      if (begin->GetIndex() > end->GetIndex())
+        return std::nullopt;
+      return std::make_pair(begin, end);
+    };
+    IRStructure *end = earlier.lifetime_end;
+    IRStructure *begin = later.lifetime_begin;
+    if (!end) {
+      auto interval = ordinary_interval(earlier);
+      if (!interval)
+        return false;
+      end = interval->second;
+    }
+    if (!begin) {
+      auto interval = ordinary_interval(later);
+      if (!interval)
+        return false;
+      begin = interval->first;
+    }
+    return end->GetIndex() < begin->GetIndex();
+  }
+
+  void BuildGenerationActions() {
+    for (const Protocol &protocol : protocols_) {
+      PrimExpr generation = BufferLoad(protocol.info->counter, {0});
+      for (const Consumer &consumer : protocol.consumers) {
+        if (!consumer.acquired.defined())
+          continue;
+        size_t acquisition = action_plan_.acquisitions.size();
+        action_plan_.acquisitions.push_back({consumer.acquired,
+                                             consumer.lane.pipe, consumer.ready,
+                                             consumer.free});
+        QueueSyncAction(protocol.begin,
+                        AcquisitionAction{acquisition,
+                                          AcquisitionActionKind::kInitialize,
+                                          generation},
+                        true, consumer.lane.core);
+        for (size_t i = 0; i < consumer.readers.size(); ++i) {
+          TaskNode *reader = consumer.readers[i];
+          if (HasDominatingAcquire(protocol, consumer, i))
+            continue;
+          PrimExpr guard = reader->GetConditionGuard();
+          if (DuringWrites(protocol, reader))
+            guard =
+                guard && !FindWriteEpoch(protocol, reader)->owner->active_guard;
+          QueueSyncAction(reader,
+                          AcquisitionAction{acquisition,
+                                            AcquisitionActionKind::kAcquire,
+                                            generation},
+                          true, consumer.lane.core, guard);
+        }
+        if (consumer.free) {
+          for (const WriteEpoch &epoch : protocol.epochs) {
+            for (TaskNode *advance : epoch.advances) {
+              PrimExpr guard = advance->GetConditionGuard();
+              // These execute before the scalar advance, including its latch
+              // update. The same guard therefore selects exactly one entry.
+              QueueSyncAction(advance,
+                              FlagAction{*consumer.free, false, generation + 1},
+                              true, protocol.producer.core, guard);
+              QueueSyncAction(advance,
+                              AcquisitionAction{acquisition,
+                                                AcquisitionActionKind::kRetire,
+                                                generation},
+                              true, consumer.lane.core, guard);
+            }
+            if (epoch.end)
+              QueueSyncAction(
+                  epoch.end, FlagAction{*consumer.ready, true, generation},
+                  false, protocol.producer.core,
+                  epoch.owner->active_guard &&
+                      domains_
+                          .Domain(domains_.DomainForStorage(
+                              protocol.info->storage, epoch.owner->loop))
+                          .active_guard);
+          }
+          QueueSyncAction(protocol.begin, FlagAction{*consumer.free, true, {}},
+                          true, consumer.lane.core);
+          QueueSyncAction(protocol.end,
+                          AcquisitionAction{acquisition,
+                                            AcquisitionActionKind::kRetire,
+                                            generation},
+                          false, consumer.lane.core);
+          QueueSyncAction(protocol.end, FlagAction{*consumer.free, false, {}},
+                          false, protocol.producer.core);
+          if (consumer.join) {
+            // A lexical boundary alone does not stop the consumer pipe from
+            // re-seeding a reused FREE flag before the producer drains it.
+            // Waiting on S fences subsequent issue on the consumer core.
+            QueueSyncAction(
+                protocol.end,
+                FlagAction{*consumer.join, true, make_zero(generation.dtype())},
+                false, protocol.producer.core);
+            QueueSyncAction(protocol.end,
+                            FlagAction{*consumer.join, false,
+                                       make_zero(generation.dtype())},
+                            false, consumer.lane.core);
+          }
+        }
+      }
+      bool has_return_channel =
+          std::any_of(protocol.consumers.begin(), protocol.consumers.end(),
+                      [](const Consumer &c) { return c.free.has_value(); });
+      bool has_producer_reads = std::any_of(
+          protocol.consumers.begin(), protocol.consumers.end(),
+          [&](const Consumer &c) { return c.lane == protocol.producer; });
+      if ((!has_return_channel || has_producer_reads) &&
+          !HasImplicitSamePipeOrder(protocol.producer.pipe)) {
+        // Also covers a sequence of writes with no readers.
+        for (const WriteEpoch &epoch : protocol.epochs)
+          for (TaskNode *advance : epoch.advances)
+            QueueSyncAction(advance,
+                            PipeBarrierAction{protocol.producer.pipe,
+                                              generation + 1 >=
+                                                  protocol.info->num_versions},
+                            true, protocol.producer.core,
+                            advance->GetConditionGuard());
+        QueueSyncAction(protocol.end, PipeBarrierAction{protocol.producer.pipe},
+                        false, protocol.producer.core);
+      }
+    }
+  }
+
+  bool HasDominatingAcquire(const Protocol &protocol, const Consumer &consumer,
+                            size_t index) const {
+    TaskNode *reader = consumer.readers[index];
+    auto *parent = static_cast<ControlNode *>(reader->GetParent());
+    if (!parent)
+      return false;
+    for (size_t i = index; i > 0; --i) {
+      TaskNode *previous = consumer.readers[i - 1];
+      if (DuringWrites(protocol, previous))
+        continue;
+      if (previous->GetParent() != parent ||
+          previous->GetIndex() >= reader->GetIndex())
+        continue;
+      for (size_t j = previous->GetIndex() + 1; j < reader->GetIndex(); ++j)
+        for (const Var &storage : protocol.storages)
+          if (parent->children[j]->WritesStorage(storage))
+            return false;
+      if (GuardImplies(reader->GetConditionGuard(),
+                       previous->GetConditionGuard(),
+                       reader->GetContextBeforeConditionGuards()))
+        return true;
+    }
+    return false;
+  }
+
+  size_t AddChannel(const Protocol &protocol, const Consumer &consumer,
+                    bool free) {
+    auto site = [&](TaskNode *task, CoreMask core, bool beginning) {
+      ControlNode *scope = static_cast<ControlNode *>(task->GetParent());
+      return site_registry_.FindSiteId(
+          SyncInsertionSiteKey{task, task, beginning, core,
+                               domains_.UnconditionalLexicalDomain(scope)});
+    };
+    size_t src =
+        site(free ? consumer.readers.front() : protocol.writers.front(),
+             free ? consumer.lane.core : protocol.producer.core, false);
+    size_t dst =
+        site(free ? protocol.writers.front() : consumer.readers.front(),
+             free ? protocol.producer.core : consumer.lane.core, true);
+    const MultiBufferInfo &info = *protocol.info;
+    sync_points_.emplace_back(
+        DepEdge(src, dst, free ? info.num_versions : 0, true),
+        DependencyKind::kData, info.num_versions, BufferLoad(info.counter, {0}),
+        info.owners.front().loop, info.counter_group_id);
+    sync_points_.back().has_planned_actions = true;
+    sync_points_.back().lifetime_begin = protocol.begin;
+    sync_points_.back().lifetime_end = protocol.end;
+    sync_points_.back().publication_waits_for_entry = !free;
+    return sync_points_.size() - 1;
+  }
+
+  static IRStructure *ChildAtScope(IRStructure *node, ControlNode *scope) {
+    while (node && node->GetParent() != scope)
+      node = node->GetParent();
+    return node;
+  }
+
+  void AddGenerationCompletionEdges(DepClosure &closure,
+                                    const std::vector<IRStructure *> &nodes,
+                                    int max_distance,
+                                    ControlNode *scope) const {
+    if (protocols_.empty())
+      return;
+    int domain = domains_.UnconditionalLexicalDomain(scope);
+    auto add = [&](TaskNode *producer, CoreMask producer_core,
+                   TaskNode *consumer, CoreMask consumer_core) {
+      IRStructure *src = ChildAtScope(producer, scope);
+      IRStructure *dst = ChildAtScope(consumer, scope);
+      if (!src || !dst || src->GetIndex() >= dst->GetIndex())
+        return;
+      size_t a = site_registry_.FindSiteId(
+          SyncInsertionSiteKey{src, producer, false, producer_core, domain});
+      size_t b = site_registry_.FindSiteId(
+          SyncInsertionSiteKey{dst, consumer, true, consumer_core, domain});
+      SaturateDependencyEdge(closure, {a, b, {0, 0}, true}, max_distance,
+                             scope);
+    };
+    for (const Protocol &protocol : protocols_) {
+      // Acquiring the current publication completes every earlier write on
+      // its producer pipe, even when several writes precede this read. These
+      // RAW certificates can discharge dependencies of OTHER buffer modes.
+      // A change of slot does not order WAR/WAW; never publish those edges.
+      auto unconditional = [&](TaskNode *task) {
+        ConstrSet context = scope ? scope->GetLoopBodyContext() : ConstrSet();
+        for (IRStructure *node : task->PathFrom()) {
+          if (node == scope || (scope && !node->IsWithin(scope)))
+            continue;
+          if (!context.CanProve(node->GetConditionGuard()))
+            return false;
+          if (node->IsControl()) {
+            auto *control = static_cast<ControlNode *>(node);
+            if (control->BodyHasLoopBreak() ||
+                !context.CanProve(control->control->extent > 0))
+              return false;
+          }
+        }
+        return true;
+      };
+      // A lexical closure edge is unconditional in its domain. A skipped
+      // acquisition cannot order unrelated commands on that consumer pipe.
+      for (TaskNode *writer : protocol.writers)
+        if (unconditional(writer))
+          for (const Consumer &consumer : protocol.consumers)
+            for (TaskNode *reader : consumer.readers)
+              if (unconditional(reader) && !DuringWrites(protocol, reader))
+                add(writer, protocol.producer.core, reader, consumer.lane.core);
+      if (!scope) {
+        std::vector<TaskNode *> earlier;
+        for (IRStructure *node : nodes)
+          if (node->GetIndex() < protocol.begin->GetIndex())
+            CollectAllTaskNodes(node, earlier);
+        for (const Consumer &consumer : protocol.consumers) {
+          if (!consumer.free)
+            continue;
+          for (TaskNode *previous : earlier)
+            if (HasCore(previous->GetCoreMask(), consumer.lane.core) &&
+                GetResourcePipeName(previous->GetPipeMask()) ==
+                    consumer.lane.pipe)
+              for (TaskNode *writer : protocol.writers)
+                if (unconditional(writer))
+                  add(previous, consumer.lane.core, writer,
+                      protocol.producer.core);
+        }
+      }
+      if (scope)
+        continue;
+      bool published = false;
+      for (TaskNode *writer : protocol.writers) {
+        Map<Var, PrimExpr> first;
+        bool guaranteed = true;
+        for (IRStructure *node : writer->PathFrom()) {
+          arith::Analyzer analyzer;
+          guaranteed &= is_one(
+              analyzer.Simplify(Substitute(node->GetConditionGuard(), first)));
+          if (node->IsControl()) {
+            auto *control = static_cast<ControlNode *>(node);
+            guaranteed &= !control->BodyHasLoopBreak() &&
+                          is_one(analyzer.Simplify(
+                              Substitute(control->control->extent > 0, first)));
+            first.Set(control->control->loop_var,
+                      Substitute(control->control->min, first));
+          }
+        }
+        published |= guaranteed;
+      }
+      if (!published)
+        continue;
+      // The local drain completes all accesses before later issue on the
+      // producer lane. Expose that guarantee to the ordinary allocation
+      // lifetime analysis instead of maintaining a mode-specific alias map.
+      std::vector<TaskNode *> later;
+      for (IRStructure *node : nodes)
+        if (node->GetIndex() > protocol.end->GetIndex())
+          CollectAllTaskNodes(node, later);
+      for (TaskNode *next : later) {
+        if (!HasCore(next->GetCoreMask(), protocol.producer.core) ||
+            GetResourcePipeName(next->GetPipeMask()) != protocol.producer.pipe)
+          continue;
+        for (TaskNode *writer : protocol.writers)
+          add(writer, protocol.producer.core, next, protocol.producer.core);
+        for (const Consumer &consumer : protocol.consumers)
+          for (TaskNode *reader : consumer.readers)
+            add(reader, consumer.lane.core, next, protocol.producer.core);
+      }
+    }
+  }
+
+  bool RequiresWholeAllocationLifetime(const Var &storage) const final {
+    const MultiBufferInfo *info = multi_buffer_plan_.Find(storage);
+    return info && info->write_counter;
+  }
+
+  void QueueSyncAction(IRStructure *node, SyncAction action, bool at_beginning,
+                       CoreMask core, PrimExpr guard = PrimExpr()) {
+    action_plan_.insertions.push_back(
+        {node, std::move(action), at_beginning, core, std::move(guard)});
+  }
+
+  std::vector<Protocol> protocols_;
+  SyncActionPlan action_plan_;
   L0StorageGroups storage_groups_;
   const MultiBufferPlan &multi_buffer_plan_;
   const EpochDomainRegistry &domains_;
@@ -1777,15 +2574,6 @@ private:
 // ============================================================================
 // Flag data model, explicit reservation, and physical allocation
 // ============================================================================
-struct FlagInfo {
-  CoreMask core_mask;
-  PrimExpr flag_var;
-  std::string hardevent;
-  int mode;
-};
-
-using FlagInfoList = std::vector<FlagInfo>;
-
 struct CrossCoreFlagReservation {
   // Inclusive ranges of flag IDs used explicitly by the source kernel, for
   // every mode. Dynamic expressions contribute the ConstIntBound inferred
@@ -1873,8 +2661,10 @@ public:
 
   void Plan() {
     allocations_.clear();
-    flag_infos_.clear();
     GroupCounterChannels();
+    bool has_local_lifetimes = std::any_of(
+        sync_points_.begin(), sync_points_.end(),
+        [](const SyncPoint &point) { return point.lifetime_end != nullptr; });
 
     std::map<std::string, int> required_ids;
     std::map<std::string, int> next_intra_core_id;
@@ -1980,7 +2770,8 @@ public:
 
         // CanReuse proves the lifetime of individual sync points. This proof
         // covers the whole counter channel only when it has one owner.
-        if (needs_reuse && !IsMultiOwnerCounterChannel(index)) {
+        if ((needs_reuse || has_local_lifetimes) &&
+            !IsMultiOwnerCounterChannel(index)) {
           for (size_t allocation_index = 0;
                allocation_index < allocations_.size(); ++allocation_index) {
             FlagAllocation &allocation = allocations_[allocation_index];
@@ -1990,7 +2781,10 @@ public:
                                                       representative)) {
               continue;
             }
+            if (allocation.num_versions < sync_point.num_versions)
+              continue;
             if (allocation.cross_iter != cross_iter &&
+                !sync_point.lifetime_end && !representative.lifetime_end &&
                 (!cross_core || !site_registry_.IsCrossCore(representative))) {
               continue;
             }
@@ -2053,11 +2847,6 @@ public:
     }
 
     for (const FlagAllocation &allocation : allocations_) {
-      if (allocation.cross_iter)
-        AppendCrossIterFlagInfo(allocation);
-    }
-
-    for (const FlagAllocation &allocation : allocations_) {
       auto multi_owner = std::find_if(
           allocation.sync_points.begin(), allocation.sync_points.end(),
           [&](size_t member) { return IsMultiOwnerCounterChannel(member); });
@@ -2077,8 +2866,6 @@ public:
   const std::vector<FlagAllocation> &Allocations() const {
     return allocations_;
   }
-
-  FlagInfoList TakeFlagInfos() { return std::move(flag_infos_); }
 
 private:
   void GroupCounterChannels() {
@@ -2129,55 +2916,6 @@ private:
                         site_registry_.Dst(sync_point).pipe);
   }
 
-  void AppendCrossIterFlagInfo(const FlagAllocation &allocation) {
-    const SyncPoint &sync_point = sync_points_[allocation.sync_points.front()];
-    const SyncInsertionSite &src = site_registry_.Src(sync_point);
-    const SyncInsertionSite &dst = site_registry_.Dst(sync_point);
-    std::string hard_event = GetHardEvent(src.pipe, dst.pipe);
-    size_t separator = hard_event.find('_');
-    std::string producer_pipe = "PIPE_" + hard_event.substr(0, separator);
-    std::string consumer_pipe = "PIPE_" + hard_event.substr(separator + 1);
-    int base_id = allocation.base_id;
-
-    if (!site_registry_.IsCrossCore(sync_point)) {
-      for (int version = 0; version < allocation.num_versions; ++version) {
-        flag_infos_.push_back(
-            FlagInfo{src.core, Integer(base_id + version), hard_event, 0});
-      }
-      return;
-    }
-
-    if (src.core != kCoreCube) {
-      for (int version = 0; version < allocation.num_versions; ++version) {
-        flag_infos_.push_back(
-            FlagInfo{src.core, Integer(base_id + version), producer_pipe, 1});
-      }
-      for (int sid = 0; sid < 2; ++sid) {
-        if (!HasCore(src.core | dst.core, VectorCore(sid)))
-          continue;
-        for (int version = 0; version < allocation.num_versions; ++version) {
-          flag_infos_.push_back(FlagInfo{kCoreCube,
-                                         Integer(base_id + sid * 16 + version),
-                                         consumer_pipe, 2});
-        }
-      }
-    } else {
-      for (int sid = 0; sid < 2; ++sid) {
-        if (!HasCore(src.core | dst.core, VectorCore(sid)))
-          continue;
-        for (int version = 0; version < allocation.num_versions; ++version) {
-          flag_infos_.push_back(FlagInfo{kCoreCube,
-                                         Integer(base_id + sid * 16 + version),
-                                         producer_pipe, 1});
-        }
-      }
-      for (int version = 0; version < allocation.num_versions; ++version) {
-        flag_infos_.push_back(
-            FlagInfo{dst.core, Integer(base_id + version), consumer_pipe, 2});
-      }
-    }
-  }
-
   static constexpr int kIntraCoreFlagLimit = 8;
   static constexpr int kCrossCoreFlagLimit = 16;
 
@@ -2186,7 +2924,6 @@ private:
   const std::set<std::pair<size_t, size_t>> &reusable_pairs_;
   const CrossCoreFlagReservation &cross_core_flag_reservation_;
   std::vector<FlagAllocation> allocations_;
-  FlagInfoList flag_infos_;
   std::vector<size_t> counter_channel_representative_;
   std::vector<size_t> counter_channel_size_;
 };
@@ -2393,85 +3130,170 @@ class SyncMaterializer {
 public:
   SyncMaterializer(const SyncSiteRegistry &site_registry,
                    const std::vector<SyncPoint> &sync_points,
-                   const std::vector<FlagAllocation> &allocations)
+                   const std::vector<FlagAllocation> &allocations,
+                   const SyncActionPlan &actions)
       : site_registry_(site_registry), sync_points_(sync_points),
-        allocations_(allocations) {}
+        allocations_(allocations), actions_(actions) {}
 
-  void Run(std::vector<std::shared_ptr<IRStructure>> &root) {
+  void Run(ScheduledTIR *scheduled) {
+    InsertPlannedActions(scheduled);
     InsertSyncPoints();
-    MaterializeInsertions(root, nullptr);
+    MaterializeInsertions(scheduled->tree, nullptr);
+    InsertBoundaryFlags(scheduled->tree);
   }
 
 private:
+  std::vector<Stmt> MakeFlagActions(const SyncPoint &point, bool set,
+                                    const Array<PrimExpr> &iterations,
+                                    int num_versions) const {
+    const auto &src = site_registry_.Src(point);
+    const auto &dst = site_registry_.Dst(point);
+    int base = allocations_[point.allocation_index].base_id;
+    std::string event = GetHardEvent(src.pipe, dst.pipe);
+    std::vector<Stmt> statements;
+    if (src.core == dst.core) {
+      for (const PrimExpr &iteration : iterations) {
+        PrimExpr id = MakeFlagEventId(iteration, num_versions, base);
+        statements.push_back(set ? MakeAscendSetFlag(event, id)
+                                 : MakeAscendWaitFlag(event, id));
+      }
+      return statements;
+    }
+    size_t separator = event.find('_');
+    std::string pipe = "PIPE_" + (set ? event.substr(0, separator)
+                                      : event.substr(separator + 1));
+    CoreMask core = set ? src.core : dst.core;
+    auto append_bank = [&](int offset) {
+      for (const PrimExpr &iteration : iterations) {
+        PrimExpr id = MakeFlagEventId(iteration, num_versions, base + offset);
+        statements.push_back(set ? MakeAscendCrossCoreSetFlag(4, pipe, id)
+                                 : MakeAscendCrossCoreWaitFlag(4, pipe, id));
+      }
+    };
+    if (core != kCoreCube) {
+      append_bank(0);
+    } else {
+      for (int sid = 0; sid < 2; ++sid) {
+        if (HasCore(src.core | dst.core, VectorCore(sid)))
+          append_bank(16 * sid);
+      }
+    }
+    return statements;
+  }
+
+  std::vector<Stmt> MakeFlagActions(const SyncPoint &point, bool set,
+                                    const PrimExpr &iteration) const {
+    return MakeFlagActions(point, set, Array<PrimExpr>{iteration},
+                           point.num_versions);
+  }
+
+  Stmt MakeChannelAction(size_t point_id, bool set,
+                         const PrimExpr &iteration) const {
+    return SeqStmt::Flatten(
+        MakeFlagActions(sync_points_[point_id], set, iteration));
+  }
+
+  Stmt MakeAcquire(const SyncAcquisition &acquisition,
+                   const PrimExpr &generation) const {
+    Stmt wait = acquisition.ready
+                    ? MakeChannelAction(*acquisition.ready, false, generation)
+                    : MakeAscendPipeBarrier("PIPE_" + acquisition.pipe);
+    return WrapWithGuard(
+        SeqStmt::Flatten(wait,
+                         BufferStore(acquisition.acquired, generation, {0})),
+        BufferLoad(acquisition.acquired, {0}) != generation);
+  }
+
+  Stmt MaterializeAction(const FlagAction &action) const {
+    if (action.iteration.defined())
+      return MakeChannelAction(action.sync_point, action.set,
+                               action.iteration.value());
+    const SyncPoint &point = sync_points_[action.sync_point];
+    std::vector<Stmt> statements;
+    for (int i = 0; i < point.num_versions; ++i)
+      statements.push_back(
+          MakeChannelAction(action.sync_point, action.set,
+                            make_const(point.flag_iteration.dtype(), i)));
+    return SeqStmt::Flatten(statements);
+  }
+
+  Stmt MaterializeAction(const AcquisitionAction &action) const {
+    const SyncAcquisition &acquisition =
+        actions_.acquisitions[action.acquisition];
+    const PrimExpr &generation = action.generation;
+    switch (action.kind) {
+    case AcquisitionActionKind::kInitialize:
+      return BufferStore(acquisition.acquired,
+                         make_const(generation.dtype(), -1), {0});
+    case AcquisitionActionKind::kAcquire:
+      return MakeAcquire(acquisition, generation);
+    case AcquisitionActionKind::kRetire:
+      ICHECK(acquisition.free);
+      return WrapWithGuard(
+          SeqStmt::Flatten(
+              MakeAcquire(acquisition, generation),
+              MakeChannelAction(*acquisition.free, true, generation)),
+          generation >= 0);
+    }
+    LOG(FATAL) << "Unknown synchronization acquisition action";
+    return Stmt();
+  }
+
+  Stmt MaterializeAction(const PipeBarrierAction &action) const {
+    return WrapWithGuard(MakeAscendPipeBarrier("PIPE_" + action.pipe),
+                         action.condition);
+  }
+
+  void InsertPlannedActions(ScheduledTIR *scheduled) {
+    if (actions_.insertions.empty())
+      return;
+    class Simplifier : public StmtExprMutator {
+      PrimExpr VisitExpr(const PrimExpr &expr) final {
+        return analyzer_.Simplify(StmtExprMutator::VisitExpr(expr));
+      }
+      arith::Analyzer analyzer_;
+    } simplify;
+    for (const SyncActionInsertion &insertion : actions_.insertions) {
+      Stmt statement = std::visit(
+          [&](const auto &action) { return MaterializeAction(action); },
+          insertion.action);
+      InsertStatement(insertion.node, simplify(std::move(statement)),
+                      insertion.at_beginning, insertion.core, insertion.guard);
+    }
+    SBlock root = scheduled->metadata.kernel_root;
+    Array<Buffer> buffers = root->alloc_buffers;
+    for (const SyncAcquisition &acquisition : actions_.acquisitions)
+      buffers.push_back(acquisition.acquired);
+    root.CopyOnWrite()->alloc_buffers = std::move(buffers);
+    scheduled->metadata.kernel_root = std::move(root);
+  }
+
   void InsertSyncPoints() {
     for (const SyncPoint &sync_point : sync_points_) {
+      if (sync_point.has_planned_actions)
+        continue;
       const SyncInsertionSite &src = site_registry_.Src(sync_point);
       const SyncInsertionSite &dst = site_registry_.Dst(sync_point);
-      std::string hard_event = GetHardEvent(src.pipe, dst.pipe);
-      size_t separator = hard_event.find('_');
-      std::string producer_pipe = "PIPE_" + hard_event.substr(0, separator);
-      std::string consumer_pipe = "PIPE_" + hard_event.substr(separator + 1);
       PrimExpr producer_guard = src.GetGuard();
       PrimExpr consumer_guard = dst.GetGuard();
 
-      if (!site_registry_.IsCrossCore(sync_point) &&
-          producer_pipe == consumer_pipe) {
-        if (producer_pipe == "PIPE_S" || producer_pipe == "PIPE_V" ||
-            producer_pipe == "PIPE_M") {
+      if (!site_registry_.IsCrossCore(sync_point) && src.pipe == dst.pipe) {
+        if (HasImplicitSamePipeOrder(src.pipe)) {
           continue;
         }
-        InsertStatement(dst.path_end, MakeAscendPipeBarrier(producer_pipe),
+        InsertStatement(dst.path_end, MakeAscendPipeBarrier("PIPE_" + src.pipe),
                         true, dst.core, consumer_guard);
         continue;
       }
 
-      const FlagAllocation &allocation =
-          allocations_[sync_point.allocation_index];
-      int base_id = allocation.base_id;
-      PrimExpr event_id = MakeFlagEventId(sync_point.flag_iteration,
-                                          sync_point.num_versions, base_id);
-
-      if (site_registry_.IsCrossCore(sync_point)) {
-        if (src.core != kCoreCube) {
-          InsertStatement(
-              src.path_end,
-              MakeAscendCrossCoreSetFlag(4, producer_pipe, event_id), false,
-              src.core, producer_guard);
-          for (int sid = 0; sid < 2; ++sid) {
-            if (!HasCore(src.core | dst.core, VectorCore(sid)))
-              continue;
-            PrimExpr wait_id =
-                MakeFlagEventId(sync_point.flag_iteration,
-                                sync_point.num_versions, base_id + 16 * sid);
-            InsertStatement(
-                dst.path_end,
-                MakeAscendCrossCoreWaitFlag(4, consumer_pipe, wait_id), true,
-                dst.core, consumer_guard);
-          }
-        } else {
-          for (int sid = 0; sid < 2; ++sid) {
-            if (!HasCore(src.core | dst.core, VectorCore(sid)))
-              continue;
-            PrimExpr set_id =
-                MakeFlagEventId(sync_point.flag_iteration,
-                                sync_point.num_versions, base_id + 16 * sid);
-            InsertStatement(
-                src.path_end,
-                MakeAscendCrossCoreSetFlag(4, producer_pipe, set_id), false,
-                src.core, producer_guard);
-          }
-          InsertStatement(
-              dst.path_end,
-              MakeAscendCrossCoreWaitFlag(4, consumer_pipe, event_id), true,
-              dst.core, consumer_guard);
-        }
-        continue;
-      }
-
-      InsertStatement(src.path_end, MakeAscendSetFlag(hard_event, event_id),
-                      false, src.core, producer_guard);
-      InsertStatement(dst.path_end, MakeAscendWaitFlag(hard_event, event_id),
-                      true, dst.core, consumer_guard);
+      for (const Stmt &statement :
+           MakeFlagActions(sync_point, true, sync_point.flag_iteration))
+        InsertStatement(src.path_end, statement, false, src.core,
+                        producer_guard);
+      for (const Stmt &statement :
+           MakeFlagActions(sync_point, false, sync_point.flag_iteration))
+        InsertStatement(dst.path_end, statement, true, dst.core,
+                        consumer_guard);
     }
   }
 
@@ -2520,9 +3342,39 @@ private:
     nodes = std::move(materialized);
   }
 
+  void InsertBoundaryFlags(std::vector<std::shared_ptr<IRStructure>> &root) {
+    std::vector<std::shared_ptr<IRStructure>> prefix;
+    std::vector<std::shared_ptr<IRStructure>> suffix;
+    for (const FlagAllocation &allocation : allocations_) {
+      const SyncPoint &point = sync_points_[allocation.sync_points.front()];
+      if (!allocation.cross_iter || point.has_planned_actions)
+        continue;
+      // Seed/drain the whole allocation once, even when several sync points
+      // share it. Batched actions preserve the Cube's bank-major slot order.
+      Array<PrimExpr> iterations;
+      for (int version = 0; version < allocation.num_versions; ++version)
+        iterations.push_back(Integer(version));
+      for (const Stmt &statement :
+           MakeFlagActions(point, true, iterations, allocation.num_versions))
+        prefix.push_back(
+            MakeSyncTaskNode(statement, site_registry_.Src(point).core, 0));
+      for (const Stmt &statement :
+           MakeFlagActions(point, false, iterations, allocation.num_versions))
+        suffix.push_back(
+            MakeSyncTaskNode(statement, site_registry_.Dst(point).core, 0));
+    }
+    root.insert(root.begin(), prefix.begin(), prefix.end());
+    root.insert(root.end(), suffix.begin(), suffix.end());
+    for (size_t i = 0; i < root.size(); ++i) {
+      root[i]->SetIndex(i);
+      root[i]->SetParent(nullptr);
+    }
+  }
+
   const SyncSiteRegistry &site_registry_;
   const std::vector<SyncPoint> &sync_points_;
   const std::vector<FlagAllocation> &allocations_;
+  const SyncActionPlan &actions_;
 };
 
 // ============================================================================
@@ -2576,35 +3428,9 @@ SBlock InsertKernelSync(const Stmt &kernel_body, ScheduledTIR scheduled_tir) {
                                cross_core_flag_reservation);
   flag_allocator.Plan();
   SyncMaterializer(analyzer.SiteRegistry(), analyzer.SyncPoints(),
-                   flag_allocator.Allocations())
-      .Run(root);
-  FlagInfoList flag_infos = flag_allocator.TakeFlagInfos();
+                   flag_allocator.Allocations(), analyzer.Actions())
+      .Run(&scheduled_tir);
 
-  std::vector<std::shared_ptr<IRStructure>> prefix;
-  std::vector<std::shared_ptr<IRStructure>> suffix;
-  for (const FlagInfo &info : flag_infos) {
-    if (info.mode == 0) {
-      prefix.push_back(MakeSyncTaskNode(
-          MakeAscendSetFlag(info.hardevent, info.flag_var), info.core_mask, 0));
-      suffix.push_back(
-          MakeSyncTaskNode(MakeAscendWaitFlag(info.hardevent, info.flag_var),
-                           info.core_mask, 0));
-    } else if (info.mode == 1) {
-      prefix.push_back(MakeSyncTaskNode(
-          MakeAscendCrossCoreSetFlag(4, info.hardevent, info.flag_var),
-          info.core_mask, 0));
-    } else if (info.mode == 2) {
-      suffix.push_back(MakeSyncTaskNode(
-          MakeAscendCrossCoreWaitFlag(4, info.hardevent, info.flag_var),
-          info.core_mask, 0));
-    }
-  }
-  root.insert(root.begin(), prefix.begin(), prefix.end());
-  root.insert(root.end(), suffix.begin(), suffix.end());
-  for (size_t i = 0; i < root.size(); ++i) {
-    root[i]->SetIndex(i);
-    root[i]->SetParent(nullptr);
-  }
   return EncodeScheduledTIR(std::move(scheduled_tir));
 }
 

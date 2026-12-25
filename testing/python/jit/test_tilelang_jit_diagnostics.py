@@ -198,6 +198,7 @@ def test_cuda_compile_callback_uses_fatbin_for_multiple_target_code(monkeypatch,
         return bytearray(b"fake-cuda-binary")
 
     monkeypatch.setattr(cuda_backend.nvcc, "compile_cuda", fake_compile_cuda)
+    monkeypatch.setattr(cuda_backend.nvcc, "get_nvcc_version", lambda: (13, 0, 88))
 
     target = determine_target({"kind": "cuda", "arch": "sm_100f", "code": ["sm_100a", "sm_103a"]}, return_object=True)
     source = "__global__ void kernel() {}"
@@ -220,6 +221,7 @@ def test_jit_compile_reports_timeout_for_hanging_nvcc(monkeypatch, tmp_path, cap
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("TILELANG_JIT_DIAGNOSTICS", "1")
     monkeypatch.setenv("TILELANG_COMPILE_TIMEOUT_SECONDS", "0.25")
+    monkeypatch.setattr(nvcc, "get_nvcc_version", lambda: (13, 0, 88))
     monkeypatch.setattr(nvcc.subprocess, "Popen", lambda *args, **kwargs: _HangingProcess())
 
     caplog.set_level(logging.INFO, logger="tilelang.jit.diagnostics")
@@ -272,12 +274,14 @@ def test_compile_timeout_env_parser_accepts_empty_zero_and_positive(monkeypatch)
 def test_kernel_cache_miss_compile_logs_context(monkeypatch, tmp_path, caplog, capture_tilelang_logs):
     import tilelang.cache.kernel_cache as kernel_cache_mod
     from tilelang.cache.kernel_cache import KernelCache
+    from tilelang.contrib import nvcc
     from tilelang.env import env
 
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("TILELANG_JIT_DIAGNOSTICS", "1")
+    monkeypatch.setattr(nvcc, "get_nvcc_version", lambda: (13, 0, 88))
 
     class _FakeKernel:
         params = []
@@ -316,16 +320,12 @@ def test_explicit_cuda_arch_source_generation_probe():
     from tilelang.engine.lower import lower as tilelang_lower
 
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
-    tilelang.disable_cache()
-    try:
-        with target:
-            artifact = tilelang_lower(
-                _make_cuda_compile_probe(),
-                target=target,
-                enable_device_compile=False,
-            )
-    finally:
-        tilelang.enable_cache()
+    with tilelang.testing.without_kernel_cache(), target:
+        artifact = tilelang_lower(
+            _make_cuda_compile_probe(),
+            target=target,
+            enable_device_compile=False,
+        )
 
     assert "__global__" in artifact.kernel_source
     assert "add_one" in artifact.kernel_source

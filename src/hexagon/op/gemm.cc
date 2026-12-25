@@ -311,7 +311,9 @@ struct Gemm {
 
   // A layout a shared buffer already has stays: C may have any layout, and
   // GemmHMX checks that A and B have the HMX operand layouts.
-  static bool ReuseExistingSharedLayout(String gemm_inst) {
+  static bool ReuseExistingSharedLayout(String gemm_inst, const tvm::tl::Gemm &,
+                                        const Buffer &, const Layout &,
+                                        const Target &) {
     (void)gemm_inst;
     return true;
   }
