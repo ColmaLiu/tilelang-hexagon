@@ -221,7 +221,8 @@ private:
     auto analyzer = std::make_unique<arith::Analyzer>();
     Constraints constraints;
     LoopAnalyzer(for_node, analyzer.get(), &constraints);
-    int vectorize_size = GetVectorizeSize(for_node, analyzer.get());
+    int vectorize_size = GetVectorizeSize(for_node, analyzer.get(), {},
+                                          /*defer_cast_constraints=*/false);
     if (vectorize_size <= 1 &&
         IsNonTrivialVectorizedLoop(for_node, analyzer.get())) {
       LOG(WARNING) << "T.vectorized loop over `" << for_node->loop_var

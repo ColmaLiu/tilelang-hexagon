@@ -22,11 +22,8 @@ from test_tilelang_hexagon_gemm_int import DEVICE, _lower
 def test_crouton_registers(bits, legacy):
     layout = CroutonLayout((2, 128, 96), False, bits=bits)
     graph = json.loads(tvm.ir.save_json(layout))
-    if legacy:
-        fields = graph["nodes"][graph["root_index"]]["data"]
-        fields.pop("placeholder_vars")
-        if bits == 16:
-            fields.pop("bits", None)
+    if legacy and bits == 16:
+        graph["nodes"][graph["root_index"]]["data"].pop("bits", None)
     loaded = tvm.ir.load_json(json.dumps(graph))
     group = 32 // bits
     height = 16 * group
@@ -69,14 +66,11 @@ def test_paired_panel_bytes_and_positions():
             assert sum(x * stride for x, stride in zip(physical, [64 * cols, 2048, 1024, 128, 4, 1], strict=True)) == offsets[index]
 
 
-@pytest.mark.parametrize("old_index", [False, True])
-def test_legacy_panel_json_defaults_to_unpaired(old_index):
+def test_legacy_panel_json_defaults_to_unpaired():
     layout = make_hvx_panel_layout((128, 96), "int8")
     graph = json.loads(tvm.ir.save_json(layout))
     fields = graph["nodes"][graph["root_index"]]["data"]
     fields.pop("paired", None)
-    if old_index:
-        fields.pop("placeholder_vars")
     loaded = tvm.ir.load_json(json.dumps(graph))
     assert not loaded.paired
     assert [int(x) for x in loaded.map_forward_index([65, 35])] == [2, 8, 1, 3]

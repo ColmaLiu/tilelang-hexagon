@@ -51,10 +51,13 @@ public:
   int RowAxis() const;
   int ColAxis() const;
 
-  void RestoreLegacyIndex();
   static void RegisterReflection();
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.hexagon.CroutonLayout",
                                     CroutonLayoutNode, LayoutNode);
+
+private:
+  CroutonLayoutNode(ffi::Array<PrimExpr> shape, ffi::Array<tirx::Var> vars,
+                    bool column_tiles, bool transposed, int bits);
 };
 
 class CroutonLayout : public Layout {

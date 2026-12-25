@@ -49,10 +49,13 @@ public:
   int64_t Rows() const;
   int64_t Cols() const;
 
-  void RestoreLegacyIndex();
   static void RegisterReflection();
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.hexagon.PanelLayout", PanelLayoutNode,
                                     LayoutNode);
+
+private:
+  PanelLayoutNode(ffi::Array<PrimExpr> shape, ffi::Array<tirx::Var> vars,
+                  int64_t lane, bool paired);
 };
 
 class PanelLayout : public Layout {
