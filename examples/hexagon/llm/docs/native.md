@@ -95,6 +95,27 @@ data the package contains. Two things differ from `generate.py`:
 - Input that is not valid UTF-8 is accepted. Each invalid sequence counts as
   U+FFFD, as with Python's `errors="replace"`.
 
+## Measurements
+
+Packages of Q4 bundles against the Python Decoder with the same kernels, which a
+workstation drives over adb (phone, SM8750) or ssh (SA8650 board). Prompt of
+512 tokens, 256 greedy tokens, medians.
+
+| | LFM2-1.2B, phone | LFM2-8B-A1B, phone | Qwen3-8B, phone, two processes | LFM2-8B-A1B, board, both cDSPs |
+|---|---:|---:|---:|---:|
+| Decode, package / Python (t/s) | 82.4 / 81.6 | 59.5 / 59.4 | 13.4 / 13.4 | 49.7-52.3 / 52.1 |
+| First token, package / Python (ms) | 51 / 70 | 192 / 225 | 488 / 505 | 225-232 / 308 |
+| Cancel to return, package / Python (ms) | 11.5 / 63 | 16.2 / 72 | 73 / 186 | 19 / 37 |
+| Open, bundle in the page cache / not (s) | 0.3 / 0.6 | 1.4 / 2.4 | 2.1 / 3.1 | 6.6 / 9.8 |
+| Memory of the process, without the weights (MB) | 11 | 11 | 14 | 10 |
+
+The DSP does the same work on both paths, so decode runs at the same speed. On the
+board the speed differs between process starts. The package saves the round trips
+to the host. A cancel, measured during replies to a prompt of 32 tokens, takes the
+rest of the current step. The weights are in shared memory of the size of the
+bundle, which the memory row leaves out. Encoding 4096 tokens with Qwen3's
+tokenizer takes 2.2 ms on the phone.
+
 ## From C or C++
 
 [`native/llm.h`](../native/llm.h) is the interface behind the program: open,
