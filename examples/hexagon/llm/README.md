@@ -1,4 +1,4 @@
-# LFM2, LFM3, Qwen3 and LFM2-MoE on Hexagon
+# LFM2, LFM3, Qwen3, LFM2-MoE and Qwen3-MoE on Hexagon
 
 These examples run one sequence at a time on Qualcomm Hexagon. The host
 packs a checkpoint and tokenizes text, and TileLang kernels on the DSP run
@@ -13,6 +13,7 @@ the host.
 | [LFM3-1.7B](docs/lfm3.md) | fp16 bundle, cooperative checkpoints and long contexts up to 256K |
 | [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
 | [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE: host reference, RTN bundle, staged decode and W8A8 prefill on the phone and the board |
+| [Qwen3-MoE](docs/qwen3_moe.md) | Host reference, RTN bundle packed shard by shard, and resident decode stages. Qwen3-30B-A3B does not fit yet |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
 | [Running without Python](docs/native.md) | Packages that chat and generate on the device: export, `llm`, C interface |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
@@ -26,7 +27,7 @@ copy the full bundle to the path under `/data/local/tmp/` on the phone,
 then run the second command. The host can use the full bundle or just its
 [header](docs/qwen3.md#prepare-the-bundle-and-header).
 
-`generate.py` streams one token at a time on all four model families.
+`generate.py` streams one token at a time on all model families.
 It stops on EOS or the chat template's end of turn. Use `--chunk 16` for
 the previous host chunks and the plain LFM2 Q4 kernel. For a timed
 comparison, run `bench.py` with and without `--stream-decode`.
@@ -76,7 +77,7 @@ See the [placements and board commands](docs/lfm2_moe.md#placements).
 | [`engine/weights/`](engine/weights/) | Bundle I/O, GPTQ, RTN, fp16 conversion, panel layouts and host evaluation |
 | [`engine/kernels/common/`](engine/kernels/common/) | Weight streams, attention, KV, normalization, RoPE, sampling and profiling |
 | [`engine/kernels/lfm/`](engine/kernels/lfm/) | Q4 and fp16 decode, staged LFM2-MoE Q4 decode and W8A8 prefill, Q4, W8A8 and fp16 prefill |
-| [`engine/kernels/qwen3/`](engine/kernels/qwen3/) | Staged and tensor-parallel Q4 decode and W8A8 prefill |
+| [`engine/kernels/qwen3/`](engine/kernels/qwen3/) | Staged and tensor-parallel Q4 decode and W8A8 prefill, staged Qwen3-MoE Q4 decode |
 | [`engine/runtime/`](engine/runtime/) | `Decoder`, CLI options, placement checks, buffer planning, pipeline execution and export |
 | [`native/`](native/) | The device program `llm` and its C interface, for exported packages |
 

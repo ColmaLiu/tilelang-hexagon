@@ -217,7 +217,7 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
 def _check_moe_layout(c: Config, q):
     """Each expert's w2 has K-slices of whole scale groups, and both expert
     matrices have whole row blocks."""
-    m, family = c.moe, "Qwen3-MoE" if c.is_qwen3 else "LFM2-MoE"
+    m, family = c.moe, c.family
     if q is not None:
         raise ValueError(f"{family} bundles use round to nearest (quantize.py --rtn)")
     width = GROUP * m.ff // expert_width(c)

@@ -85,9 +85,8 @@ class Config:
 
     def require_device_model(self, *, fp16: bool):
         if self.is_moe:
-            family = "Qwen3-MoE" if self.is_qwen3 else "LFM2-MoE"
             if fp16:
-                raise ValueError(f"{family} device kernels require a Q4 bundle. Use quantize.py --rtn instead of fp16 conversion")
+                raise ValueError(f"{self.family} device kernels require a Q4 bundle. Use quantize.py --rtn instead of fp16 conversion")
             if self.is_qwen3 and self.tied:
                 raise ValueError("tied Qwen3-MoE is host-only. Device kernels require an untied head")
             return
@@ -116,6 +115,11 @@ class Config:
     def is_qwen3(self) -> bool:
         """Whether the layers have Qwen3's attention, with a dense FFN or experts."""
         return self.model_type in ("qwen3", "qwen3_moe")
+
+    @property
+    def family(self) -> str:
+        """The model family's name, for messages."""
+        return {"qwen3": "Qwen3", "qwen3_moe": "Qwen3-MoE", "lfm2_moe": "LFM2-MoE", "lfm3": "LFM3"}.get(self.model_type, "LFM2")
 
     @property
     def is_moe(self) -> bool:
