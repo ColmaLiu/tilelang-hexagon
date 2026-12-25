@@ -714,6 +714,41 @@ def test_pipeline_thread_creation_failure_starts_no_stage_and_recovers(agent, cr
 
 
 @pytest.mark.parametrize("agent", [2], indirect=True)
+def test_strided_load_gathers_pieces(agent, tmp_path):
+    """Pieces a stride apart in the file, contiguous in memory, for all processes that map the buffer."""
+    k = agent.kernels[0]
+    data = bytes((7 * i + i // 256) % 251 for i in range(5000))
+    path = tmp_path / "data"
+    path.write_bytes(data)
+    buf = agent.buffer(1024)
+    for p in range(2):  # each process has cached old bytes
+        k(buf.at(128 + 128 * p, 128), 5, process=p)
+    buf.write(b"\xee" * 1024)
+    pieces = [data[100 + 700 * i : 100 + 700 * i + 192] for i in range(4)]
+    assert buf.at(128, 768).load(str(path), 100, piece=192, stride=700) == 768
+    assert buf.read() == b"\xee" * 128 + b"".join(pieces) + b"\xee" * 128
+    for p in range(2):  # the kernels see the new ones
+        line = buf.at(128 + 128 * p, 128)
+        first = _ints(line)[0]
+        k(line, 1, process=p)
+        assert _ints(line)[1] == first + 1
+    # The file ends inside the third piece, then before it.
+    buf.write(b"\xee" * 1024)
+    assert buf.at(0, 800).load(str(path), 3000, piece=200, stride=950) == 2 * 200 + 100
+    assert buf.read(800) == data[3000:3200] + data[3950:4150] + data[4900:] + b"\xee" * 300
+    assert buf.at(0, 800).load(str(path), 4000, piece=200, stride=950) == 200 + 50
+    assert buf.load(str(path), 9000, piece=128, stride=4096) == 0
+    # As one read.
+    assert buf.load(str(path), 64, piece=128, stride=128) == 1024 and buf.read() == data[64:1088]
+    with pytest.raises(RuntimeError, match="could not read"):
+        buf.load(str(tmp_path / "missing"), piece=128, stride=4096)
+    # A piece of no bytes does not come from this client. The agent refuses it and goes on.
+    with pytest.raises(RuntimeError, match="could not read"):
+        agent._load_strided(buf.id, 0, 1024, str(path), 0, 0, 128)
+    assert buf.load(str(path)) == 1024
+
+
+@pytest.mark.parametrize("agent", [2], indirect=True)
 def test_streamed_pipeline_groups_by_process_and_budgets_whole_allocations(agent, tmp_path):
     k = agent.kernels[0]
     agent.streamed_budget = 384

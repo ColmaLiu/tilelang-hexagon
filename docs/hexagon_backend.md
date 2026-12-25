@@ -487,7 +487,9 @@ retrieve from the cache.
   mapped once in each named process (`fastrpc_mmap` with `FASTRPC_MAP_FD`).
   Kernels reach it by fd (`HAP_mmap_get`, resolved once). The host can write
   a buffer or have the agent load a byte range from a device file (512 MB
-  in 0.12 s on the phone). Large buffers can fragment the address space.
+  in 0.12 s on the phone). With `piece` and `stride`, one request gathers
+  equal pieces that lie a fixed distance apart in the file. Large buffers
+  can fragment the address space.
   On v79 seven 512 MiB buffers map. LFM3-1.7B maps 3.5 GB of weights by
   allocating the largest tensors first. Before a host write, each mapping
   process flushes and invalidates the affected lines. Before a host read,

@@ -104,6 +104,7 @@ _EDGE_SCHEDULE, _SECOND_DSP = 4, 8  # grouped RPC flags
 _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
 _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
 _OP_CANCEL = 19  # one-way, also accepted after a dynamic call
+_OP_LOAD_STRIDED = 25
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
 _DYNAMIC = 32  # grouped RPC flag, adds a schedule page and a framed reply
@@ -1322,22 +1323,35 @@ static int serve(int cli, unsigned char op, int* running) {{
     if (op == {_OP_FREE_STREAM} && reply(cli, failed, 0, 0)) return 1;
     return failed;
   }}
-  if (op == {_OP_WRITE} || op == {_OP_READ} || op == {_OP_LOAD}) {{
+  if (op == {_OP_WRITE} || op == {_OP_READ} || op == {_OP_LOAD} || op == {_OP_LOAD_STRIDED}) {{
     int32_t id; uint64_t offset, size;
     if (read_full(cli, &id, 4) || read_full(cli, &offset, 8) || read_full(cli, &size, 8)) return 1;
     int ok = id >= 0 && id < MAX_BUFFERS && g_buffers[id].ptr && offset <= g_buffers[id].size && size <= g_buffers[id].size - offset;
-    if (op == {_OP_LOAD}) {{
+    if (op == {_OP_LOAD} || op == {_OP_LOAD_STRIDED}) {{
       // The file's bytes from `start` on into the `size` bytes at `offset`,
       // as many as it has: the start, the path's length and the path follow.
-      uint64_t start; uint32_t n;
+      // Strided, the bytes of a piece and the file's bytes from one piece to
+      // the next come after the start. The pieces are contiguous in memory.
+      uint64_t start, piece = size, stride = 0; uint32_t n;
       char path[1024];
-      if (read_full(cli, &start, 8) || read_full(cli, &n, 4) || n >= sizeof(path) || read_full(cli, path, n)) return 1;
+      if (read_full(cli, &start, 8)) return 1;
+      if (op == {_OP_LOAD_STRIDED} && (read_full(cli, &piece, 8) || read_full(cli, &stride, 8))) return 1;
+      if (read_full(cli, &n, 4) || n >= sizeof(path) || read_full(cli, path, n)) return 1;
+      if (op == {_OP_LOAD_STRIDED} && !piece) ok = 0;
       path[n] = 0;
       int64_t got = -1;
       FILE* f = ok ? fopen(path, "rb") : 0;
       if (f) {{
         if (fseeko(f, (off_t)start, SEEK_SET) == 0 && sync_buffer(id, offset, size, 0) == AEE_SUCCESS) {{
-          got = (int64_t)fread(g_buffers[id].ptr + offset, 1, size, f);
+          uint64_t done = 0;
+          for (;;) {{
+            uint64_t want = size - done < piece ? size - done : piece;
+            uint64_t read = fread(g_buffers[id].ptr + offset + done, 1, want, f);
+            done += read;
+            start += stride;
+            if (read < want || done == size || fseeko(f, (off_t)start, SEEK_SET)) break;
+          }}
+          got = (int64_t)done;
         }}
         fclose(f);
       }}
@@ -1650,12 +1664,29 @@ class DeviceBuffer:
             raise ValueError("read range is outside its resident buffer view")
         return self.session._read(self.id, self.offset + offset, n)
 
-    def load(self, device_path: str, start: int = 0) -> int:
+    def load(self, device_path: str, start: int = 0, *, piece: int | None = None, stride: int | None = None) -> int:
         """Read the file at ``device_path`` on the device, from byte ``start``
         on, into the buffer: as many bytes as the buffer holds, or as the file
-        has past ``start``. Returns how many it read."""
+        has past ``start``. Returns how many it read.
+
+        With ``piece`` and ``stride``, piece ``i`` of ``piece`` bytes comes
+        from byte ``start + i * stride`` of the file. The buffer holds a whole
+        number of pieces, one after another. All of them take one request. The
+        read stops at the first piece that the file cuts short."""
         self._check_host_change("alone writes it")
-        return self.session._load(self.id, self.offset, self.nbytes, device_path, start)
+        if piece is None and stride is None:
+            return self.session._load(self.id, self.offset, self.nbytes, device_path, start)
+        if type(piece) is not int or type(stride) is not int or not 0 < piece <= stride < 1 << 62 or self.nbytes % piece:
+            raise ValueError(
+                f"a strided load needs a piece that divides the buffer's {self.nbytes} bytes and a stride of at least a piece, "
+                f"got piece={piece!r} and stride={stride!r}"
+            )
+        count = self.nbytes // piece
+        if type(start) is not int or start < 0 or start + count * stride >= 1 << 63:
+            raise ValueError(f"a strided load cannot read {count} pieces from byte {start!r} on")
+        if count <= 1 or piece == stride:
+            return self.session._load(self.id, self.offset, self.nbytes, device_path, start)
+        return self.session._load_strided(self.id, self.offset, self.nbytes, device_path, start, piece, stride)
 
     def free(self) -> None:
         self._check_host_change("frees it (Pool.free)")
@@ -2799,8 +2830,14 @@ class Session:
         return struct.pack("<BiQQQ", _OP_LOAD, bid, offset, nbytes, start)
 
     def _load(self, bid: int, offset: int, nbytes: int, path: str, start: int) -> int:
+        return self._send_load(self._load_request(bid, offset, nbytes, start), path)
+
+    def _load_strided(self, bid: int, offset: int, nbytes: int, path: str, start: int, piece: int, stride: int) -> int:
+        return self._send_load(struct.pack("<BiQQQQQ", _OP_LOAD_STRIDED, bid, offset, nbytes, start, piece, stride), path)
+
+    def _send_load(self, request: bytes, path: str) -> int:
         raw = path.encode()
-        wire = self._load_request(bid, offset, nbytes, start) + struct.pack("<I", len(raw)) + raw
+        wire = request + struct.pack("<I", len(raw)) + raw
         with self._exchange():
             self._sock.sendall(wire)
             (got,) = struct.unpack("<q", self._recv(8))
