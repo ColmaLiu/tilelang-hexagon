@@ -1,13 +1,14 @@
 """The decode's MoE FFN in NumPy, in the device's arithmetic.
 
 This models ``kernels/common/moe.py`` for its simulator tests, and the host
-decode reference (``evaluate``) routes with it. It follows the device
+decode reference (``evaluate``) routes LFM2-MoE and Qwen3-MoE with it. It follows the device
 wherever a rounding decides a discrete outcome, and in the order of its sums:
 
 - the router's fp32 logits, summed in the device's order (``router_logits``);
 - the routes: fp32 sigmoid scores plus the fp32 bias, the top k with ties to
   the lower expert, and the weights s / (sum + 1e-6), summed in top-k order
-  and divided exactly (``route``);
+  and divided exactly (``route``). A softmax router (``route_softmax``) picks
+  the top k logits, and its weights are s / sum for s = exp(logit - best);
 - the int16 inputs of the expert projections, as the decode kernels round
   them (``evaluate.quantize_int16``), the hidden vector with each expert's
   own scale;
@@ -84,16 +85,34 @@ def route(s: np.ndarray, bias: np.ndarray, top_k: int, norm_topk: bool = True, s
     return sel, weights(s, sel, norm_topk, scaling), score
 
 
-def weights(s: np.ndarray, sel: np.ndarray, norm_topk: bool = True, scaling: float = 1.0) -> np.ndarray:
-    """The weights of the experts sel [..., k] by their sigmoid scores s
-    [..., E], fp32, as ``route`` weighs its selection: for the routes of
-    another arithmetic, such as the device's at a near tie."""
+def softmax_scores(logits: np.ndarray) -> np.ndarray:
+    """fp32 exp(logit - best) of the logits [..., E]: the softmax up to a
+    factor, which the weights cancel. The exponential is rounded once from
+    fp64."""
+    logits = np.asarray(logits, np.float32)
+    return np.exp((logits - logits.max(-1, keepdims=True)).astype(np.float64)).astype(np.float32)
+
+
+def route_softmax(s: np.ndarray, logits: np.ndarray, top_k: int) -> tuple:
+    """The experts [..., top_k] of a softmax router, best first, and their
+    weights, from the fp32 logits [..., E] and their scores s
+    (``softmax_scores``, or the device's own). The top k are the logits', the
+    lower expert first among equal ones, and the weights s over the selected
+    scores' fp32 sum in top-k order, so that they sum to one."""
+    sel = np.argsort(-np.asarray(logits, np.float32), axis=-1, kind="stable")[..., :top_k]
+    return sel, weights(s, sel, eps=np.float32(0))
+
+
+def weights(s: np.ndarray, sel: np.ndarray, norm_topk: bool = True, scaling: float = 1.0, eps: np.float32 = EPS) -> np.ndarray:
+    """The weights of the experts sel [..., k] by their scores s [..., E],
+    fp32, as ``route`` weighs its selection (``route_softmax``: with eps 0):
+    for the routes of another arithmetic, such as the device's at a near tie."""
     wts = np.take_along_axis(np.asarray(s, np.float32), sel, -1)
     if norm_topk:
         total = wts[..., 0]
         for k in range(1, np.shape(sel)[-1]):
             total = total + wts[..., k]
-        wts = wts / (total + EPS)[..., None]
+        wts = wts / (total + eps)[..., None]
     return wts * np.float32(scaling)
 
 

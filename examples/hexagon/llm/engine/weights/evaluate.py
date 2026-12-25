@@ -152,6 +152,8 @@ class _DecodeModel(Model):
         routes can differ where two scores lie that close."""
         m, p = self.c.moe, f"model.layers.{layer}.feed_forward."
         logits = moe.router_logits(x.numpy(), self.w[p + "gate.weight"].numpy())
+        if m.scoring == "softmax":
+            return tuple(map(torch.from_numpy, moe.route_softmax(moe.softmax_scores(logits), logits, m.top_k)))
         experts, weights, _ = moe.route(moe.sigmoid(logits), self.w[p + "expert_bias"].numpy(), m.top_k, m.norm_topk, m.scaling)
         return torch.from_numpy(experts), torch.from_numpy(weights)
 
@@ -226,7 +228,8 @@ def _layer_weights(c, i, projection, tensor):
         # MoE layers follow the dense ones. Expert e of MoE layer m is entry m * experts + e.
         m, f = i - c.moe.dense_layers, p + "feed_forward."
         w[f + "gate.weight"] = tensor("moe.router")[m]
-        w[f + "expert_bias"] = tensor("moe.bias")[m]
+        if c.moe.scoring == "sigmoid":  # A softmax router has no bias.
+            w[f + "expert_bias"] = tensor("moe.bias")[m]
         w = _Experts(w, f + "experts.", m * c.moe.experts, projection, c.moe.ff)
     else:
         w13 = projection("ffn.w13", i)
@@ -300,6 +303,8 @@ class BundleModel(_DecodeModel):
         c = Config.from_dict(header["config"])
         if c.is_moe and prefill_int8 is not None and not token_batch:
             raise ValueError("LFM2-MoE bundles have the decode arithmetic and the W8A8 prefill's (token_batch), no fp16 prefill")
+        if c.model_type == "qwen3_moe" and prefill_int8 is not None or token_batch and c.model_type == "qwen3_moe":
+            raise ValueError("Qwen3-MoE has no prefill kernel yet: its bundles have the decode arithmetic only")
         self.header = header
         self.half_math = backend_half_tables(arch) if token_batch else None
         if token_batch:
