@@ -40,12 +40,16 @@ class Decoder:
     stays resident. Embedding and head stay resident. With `overlap=True`,
     two resident Qwen3 stages on domains 3 and 4 pipeline successive W8A8
     batches and decode in strict turns. With `tensor_parallel=True` the two
-    cDSPs run every Qwen3 layer together on domains 3 and 4.
+    cDSPs run every Qwen3 or LFM2-MoE layer together. One process on each
+    cDSP holds half of all layers. If they do not fit, or with
+    `processes=4`, two such pairs each hold a contiguous layer range and run
+    in strict turns.
 
     LFM2-MoE prefills with its W8A8 kernel (prefill_moe_w8a8.py), on as
-    many workers as the DSP runs (six on v79, four on v73), in 512-row
-    batches, or in 1024-row batches for prompts of 1024 rows or more where
-    the target's VTCM holds them ("auto"). Prompts of one or two tokens, and
+    many workers as the DSP runs (six on v79, four on v73; four per cDSP
+    with tensor parallelism), in 512-row batches, or in 1024-row batches for
+    prompts of 1024 rows or more where the target's VTCM holds them
+    ("auto"). Prompts of one or two tokens, and
     all of them with `prefill_rows=None` or `w8a8=False`, run through forced
     decode.
 
@@ -58,7 +62,7 @@ class Decoder:
     requires it. Its `prefill_workers` default to the DSP's worker capacity
     (prefill_worker_count). Qwen3 defaults to 512 rows and six v79 or
     four v73 workers. Its 1024-row schedule uses four workers on either.
-    Tensor-parallel Qwen3 uses four workers per cDSP. For any Qwen3
+    Tensor parallelism uses four workers per cDSP. For any Qwen3
     placement, set w8a8=False or prefill_rows=None for decode only.
     Set profile_prefill to record phase cycles."""
 
@@ -186,17 +190,25 @@ class Decoder:
         positions of [0, n) its cache holds (kv.kv_positions)."""
 
         self._check_idle()
-        if self.tensor_parallel:
+        if self.tensor_parallel and not self.moe:
             # Both layouts put the KV head outside all layer and tile axes.
-            k, v = (b"".join(st.kv[j].read() for st in self.stages) for j in range(2))
-            return kv.kv_positions(self.c, self.max_pos, k, v, n)
+            out = []
+            for pair in stages.gangs(self.stages):
+                k, v = (b"".join(st.kv[j].read() for st in pair) for j in range(2))
+                out += kv.kv_positions(self.c, self.max_pos, k, v, n, pair[0].layers)
+            return out
         out = []
-        for st in self.stages:
+        for members in stages.gangs(self.stages) if self.tensor_parallel else [[st] for st in self.stages]:
+            st = members[0]
             if any(self.c.is_attention(i) for i in st.layers):
                 if self.moe:
                     # LFM2's fp32 caches [layer, KV head, position, head dim].
-                    shape = (-1, self.c.kv_heads, self.max_pos, self.c.head_dim)
-                    k, v = (torch.frombuffer(bytearray(buf.read()), dtype=torch.float32).view(shape) for buf in st.kv)
+                    # Each rank of a pair holds half the KV heads.
+                    shape = (-1, self.c.kv_heads // len(members), self.max_pos, self.c.head_dim)
+                    k, v = (
+                        torch.cat([torch.frombuffer(bytearray(m.kv[j].read()), dtype=torch.float32).view(shape) for m in members], dim=1)
+                        for j in range(2)
+                    )
                     out += [(k[a, :, :n], v[a, :, :n], torch.arange(n)) for a in range(len(k))]
                     continue
                 k, v = (buf.read() for buf in st.kv)
@@ -213,7 +225,11 @@ class Decoder:
         for st in self._conv_stages():
             count = stages.stack_range(self.c, "conv", st.layers)[1]
             state = torch.frombuffer(bytearray(st.conv_state.read()), dtype=torch.float32)
-            parts.append(state.view(-1, self.c.conv_taps - 1, self.c.dim)[:count])
+            # Each rank of a pair keeps its half of the channels.
+            channels = self.c.dim // (2 if self.tensor_parallel else 1)
+            parts.append(state.view(-1, self.c.conv_taps - 1, channels)[:count])
+        if self.tensor_parallel:
+            parts = [torch.cat(pair, dim=-1) for pair in stages.gangs(parts)]
         return torch.cat(parts)
 
     def _conv_stages(self):
@@ -367,7 +383,8 @@ class Decoder:
             self.seconds = self.session.last_run_seconds()
 
     def decode_profile(self, n):
-        """Last n-step tensor-parallel run in pcycles [rank, token, worker, phase, field]."""
+        """Last n-step tensor-parallel run in pcycles [rank, token, worker, phase, field].
+        Pairs run in turn, so their cycles add up on each rank."""
 
         self._check_idle()
         if not self.profile_decode:
@@ -376,10 +393,12 @@ class Decoder:
             raise ValueError("invalid decode profile length")
         shape = prof.shape(n, gang_workers(self.c))
         size = 8 * math.prod(shape)
-        return torch.stack([torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times])
+        ticks = [torch.frombuffer(bytearray(buf.read(size)), dtype=torch.int64).view(shape) for buf in self.decode_times]
+        return sum(torch.stack(pair) for pair in stages.gangs(ticks))
 
     def prefill_profile(self, n, *, details=False):
         """Phase intervals and optionally their subcounters, by batch, layer and worker.
+        With tensor parallelism, rank 1's workers follow rank 0's.
         LFM2-MoE's phases are profile_prefill.MOE_PHASES, its counters MOE_COUNTERS."""
 
         words = self._prefill_words(n)
@@ -396,7 +415,9 @@ class Decoder:
 
     def prefill_expert_profile(self, n):
         """LFM2-MoE: each expert's rows and its cycles from its gather to its
-        last barrier, by batch, layer (0 for dense layers), worker and expert."""
+        last barrier, by batch, layer (0 for dense layers), worker and expert.
+        Tensor parallel: the cycles of its two parts, without the exchange of
+        all the hidden rows between them."""
         if not self.moe:
             raise ValueError("only LFM2-MoE's prefill profiles its experts")
         words = self._prefill_words(n)
@@ -418,17 +439,12 @@ class Decoder:
             ticks = torch.frombuffer(bytearray(buf.read(8 * math.prod(shape))), dtype=torch.int64)
             return ticks.view(shape)
 
-        if self.moe:
-            tail = (self.prefill_workers, moe_profile_words(self.c.moe.experts))
-            return torch.cat([read(buf, (len(st.layers), *tail)) for buf, st in zip(self.phase_times, self.stages, strict=True)], dim=1)
-        if self.qwen3:
-            words = torch.cat(
-                [
-                    read(buf, (len(st.layers), self.prefill_workers, PROFILE_WORDS))
-                    for buf, st in zip(self.phase_times, self.stages, strict=True)
-                ],
-                dim=2 if self.tensor_parallel else 1,
-            )
+        if self.qwen3 or self.moe:
+            size = moe_profile_words(self.c.moe.experts) if self.moe else PROFILE_WORDS
+            parts = [read(buf, (len(st.layers), self.prefill_workers, size)) for buf, st in zip(self.phase_times, self.stages, strict=True)]
+            if self.tensor_parallel:
+                parts = [torch.cat(pair, dim=2) for pair in stages.gangs(parts)]
+            words = torch.cat(parts, dim=1)
         else:
             words = read(self.phase_times, self.profile_shape[1:])
         return words
@@ -461,8 +477,8 @@ class Decoder:
         args = [[*st.decode, pos0, n_forced] for st in self.stages]
         calls = stages.members(self.session, self.stages, 0, args, 0)
         control = self.stages[0].control
-        if control is not None:  # one gang, then one member on rank zero
-            calls = [calls]
+        if control is not None:  # the gangs, then one member on the last one's rank zero
+            calls = stages.gangs(calls)
         process = self.stops.processes[0]
         stage = len(calls)
         calls.append((self.session.kernels[-1], process, [self.tokens, self.stops, self.session.STEP, n_forced, n_new]))

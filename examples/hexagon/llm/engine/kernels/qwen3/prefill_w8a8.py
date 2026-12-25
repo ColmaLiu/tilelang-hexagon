@@ -18,7 +18,7 @@ from ...model.config import FULL
 from ...weights.panels import TILE
 from ...weights.q4_layout import PROJECTIONS, SLICE
 from ..common.attention import KEYS, LOG2E, flash_softmax, flash_stamp, normalize_flash_head
-from ..common.gang import gang_barrier
+from ..common.gang import gang_barrier, ready
 from ..common.kv import POS_BLOCK, kv_layouts, kv_plan
 from ..common.profile_prefill import (
     COUNTERS,
@@ -269,15 +269,6 @@ def gate_chunk(bf, row, col):
         out[i, j] = (g * T.sigmoid(g)) * u
     finish(bf, 2, GATE_MAP)
     store_hidden(bf, out, row, bf.f_col + col, R)
-
-
-def ready(bf, active=True):
-    # On cancellation skip the dependent DMAs and compute. All workers
-    # must still reach the same cooperative checkpoints, including idle ones.
-    if not bf.tp:
-        return active
-    ok = T.call_extern("int32", "tl_gang_ok") != 0
-    return ok if active is True else T.And(active, ok)
 
 
 @T.macro
@@ -681,13 +672,15 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     prefill = prefill.with_attr("hexagon.batch_panel_loads", 1)
     # Session compiles the stages in one translation unit. Give their
     # outlined helpers distinct names even when the stage lengths match.
+    last = layers.stop == c.layers
+    role = "first" if first else "last" if last else "middle"
     if tp:
-        return prefill.with_attr("global_symbol", "prefill_qwen3_tp")
+        name = "prefill_qwen3_tp" if first and last else f"prefill_qwen3_tp_{role}_{L}"
+        return prefill.with_attr("global_symbol", name)
     # Keep the existing staged ABI without the gang control page and rank.
     params = list(prefill.params)
     page = params[-5]
     del params[-5:-3]
     buf_map = {k: v for k, v in prefill.buffer_map.items() if not k.same_as(page)}
     prefill = type(prefill)(params, prefill.body, prefill.ret_type, buf_map, prefill.attrs)
-    role = "first" if first else "last" if layers.stop == c.layers else "middle"
     return prefill.with_attr("global_symbol", f"prefill_qwen3_{role}_{L}")

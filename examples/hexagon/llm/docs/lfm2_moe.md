@@ -149,6 +149,7 @@ routes only choose which of them a worker reads.
 |---|---|---|---|
 | Layer split, one cDSP | `--processes auto` (the default) or `--processes 2` | layers 0–12 and 13–23, a process each | 2.30 and 2.23 GiB |
 | Layer split, both SA8650 cDSPs | `--domains 3,4` | the same, one on each cDSP | 2.30 and 2.23 GiB |
+| Tensor parallel, both SA8650 cDSPs | `--tensor-parallel` | all 24 layers, half of each on either cDSP | 2.24 and 2.21 GiB |
 | Streamed weights, one process | `--streamed` | three stages of eight layers | 3.32 GiB at most, 2.91 GiB of it streamed |
 
 - **Layer split.** `--processes auto` takes the fewest processes that fit,
@@ -166,7 +167,10 @@ routes only choose which of them a worker reads.
   resident; `--streamed-kv` is Qwen3's. On the board, prefer `--domains
   3,4`: [releasing streamed mappings](placements.md#mapping-budgets) is slow
   there.
-- `--tensor-parallel` and `--overlap` do not run LFM2-MoE yet.
+- **Tensor parallel.** `--tensor-parallel` runs every layer on both cDSPs
+  at once, in the [decode](#tensor-parallel-decode) and the
+  [prefill](#tensor-parallel-prefill).
+- `--overlap` does not run LFM2-MoE yet.
 
 The planner checks each placement's mappings, the [per-target
 budgets](placements.md#mapping-budgets) and the 2 GiB limit of a buffer
@@ -174,10 +178,11 @@ before it opens a Session. A stage's experts' w1 and w3 map as a buffer of
 their own, 1.37 GB for 11 MoE layers, and the rest of its weights as
 another. The [prefill](#prefill-kernel) adds 64 and 54 MiB to the two
 processes at 1024 rows: the batch's residual and each process's scratch,
-which its stages share. `--max-pos` sets the context and the token
-capacity, 4096 by default and a multiple of 128 (of 64 with `--prefill-rows
-none`). The fp32 KV cache takes 24 KiB a position for the 6 attention
-layers, half of it in each process of the layer split.
+which its stages share. With tensor parallelism it adds 58 MiB to each
+process, two thirds of it the ranks' exchanges. `--max-pos` sets the context
+and the token capacity, 4096 by default and a multiple of 128 (of 64 with
+`--prefill-rows none`). The fp32 KV cache takes 24 KiB a position for the 6
+attention layers, half of it in each process of the layer split.
 These planner limits use the RTN bundle, with token slots equal to the
 context. Each row gives the last context that fits and the next one the
 planner rejects, with the prefill and with prompts through forced decode
@@ -189,15 +194,20 @@ planner rejects, with the prefill and with prompts through forced decode
 | Phone, streamed weights (24 stages at the limit) | 137216 | 137344 | 139904 | 139968 |
 | Board, layer split on `--domains 3,4` or `3,3` | 106752 | 106880 | 112192 | 112256 |
 | Board, streamed weights (24 stages at the limit) | 121344 | 121472 | 124096 | 124160 |
+| Board, tensor parallel, one process pair | 106880 | 107008 | 111808 | 111872 |
 
-So the phone's layer split covers the model's 128K context. Streamed
+So the phone's layer split covers the model's 128K context, and so do two
+tensor-parallel process pairs on the board. Streamed
 weights take more stages as the resident KV grows: three at 4096 positions,
 four at 32K on the phone, and 24, a layer each, at the limit.
 
 Each stage is a kernel of its own, since a stage unrolls its layers;
 stages of the same layer kinds in the same order share one. The first run
 of a placement lowers and builds its kernels: for the 8B, about a minute to
-lower and two to four minutes to build each. Later runs reuse them.
+lower and two to four minutes to build each. Later runs reuse them. One
+tensor-parallel pair's decode kernel holds all 24 layers: about two and a
+half minutes to lower and six to build. Its prefill kernel, whose layers run
+in a loop, takes half a minute and one minute.
 
 ## Phone commands (Android, v79)
 
@@ -236,6 +246,10 @@ Set `H` and `MODEL` as above and `D` to the bundle's path on the board.
     # Layer split across both cDSPs, in strict turns
     python bench.py "$H" "$D" --domains 3,4 --pp 0 --tg 128
     python bench.py "$H" "$D" --domains 3,4 --pp 512,1024 --tg 0
+
+    # Tensor parallel: every layer on both cDSPs
+    python bench.py "$H" "$D" --tensor-parallel --pp 0 --tg 128
+    python bench.py "$H" "$D" --tensor-parallel --pp 512,1024 --tg 0
 
     python generate.py "$H" "$D" "$MODEL" --domains 3,4 --show-ids --max-new 32 \
         --prompt "Explain why the sky looks blue during the day in two short paragraphs."
@@ -300,6 +314,58 @@ In hexagon-sim, on a small model with every kind of layer
 (`tiny_lfm2_moe_decode`), in one, two or three stages, the kernels take the
 reference's routes and greedy tokens, with logits within 2.1e-4 of
 `BundleModel`'s.
+
+## Tensor-parallel decode
+
+`--tensor-parallel` splits every layer over the board's two cDSPs, on one
+process pair, or on two that also split the layers, by
+[Qwen3's rules](placements.md#both-cdsps-on-the-board). It gives the layer
+split's tokens, logits, scores, KV and conv state bit for bit. Each rank of
+a pair has:
+
+- half the output rows of every row range of each projection: a rank's
+  `conv.in_proj` has half of each of its three ranges, `ffn.w13` and
+  `moe.w13` half of w1 and half of w3;
+- half the KV heads with their query groups, and its own channels of the
+  conv state;
+- half the vocabulary of the embedding and the head.
+
+Both ranks read one copy of the router, the biases, the norms and the conv
+taps. Each worker of either rank owns an eighth of the rows, and the two
+workers of the same number run the same expert, half its rows each.
+
+The ranks exchange vectors by DMA and meet at four gang barriers a layer:
+
+| exchange | buffer | then |
+|---|---|---|
+| the operator's output | `mix` | `out_proj` |
+| the residual after `out_proj` | `x` | both ranks route the same bits |
+| the FFN's hidden units, the 4 experts' one after another | `ff` | the int16 scale from the whole vector, and w2 |
+| the residual after the FFN | `x` | the next layer |
+
+A buffer is written again only after another exchange, by when the peer has
+read it. The first pair adds one barrier for the token's embedding, the
+last pair one for the logits. The last exchange of the first pair leaves
+the residual in `x`, which the second pair reads.
+
+A rank's halves are not contiguous in the bundle: the 8B has 11,264 row
+ranges in its experts alone. The Decoder loads whole experts into a buffer on
+process 0, a batch at a time, and one request copies the batch's halves to
+both ranks. The bundle's format does not change.
+
+Prompts run through the [tensor-parallel prefill](#tensor-parallel-prefill).
+`--streamed`, `--overlap` and `--profile-decode` cannot be combined with
+`--tensor-parallel`.
+
+LFM2-8B-A1B at 4096 positions, tg128 in tokens/s, two sessions each. How
+fast a cDSP reads the SA8650's DDR depends on the physical address: about
+45 GB/s in some regions and 36 GB/s in others. So the same code runs at
+different speeds depending on the pages its weights get.
+
+| Placement | Mostly fast memory | Mostly slow memory |
+|---|---:|---:|
+| Layer split, `--domains 3,4` | 50.3, 51.5 | 43.9, 43.6 |
+| Tensor parallel, one pair | 59.4, 57.7 | 44.9, 44.0 |
 
 ## Prefill kernel
 
@@ -392,3 +458,67 @@ weights and the combined rows bit for bit. On the
 device, the tiny model's state after the prefill is checked against forced
 decode and, a layer at a time, against the host's emulation
 (`test_tilelang_hexagon_llm_lfm2_moe_prefill.py`).
+
+### Tensor-parallel prefill
+
+With `--tensor-parallel` the same kernel builder makes a kernel for the two
+ranks of a pair, on the weights and state of the
+[tensor-parallel decode](#tensor-parallel-decode). It leaves the layer
+split's KV, conv state and residual bit for bit, so the tokens and logits
+that follow are the same too. Each rank computes half the output columns of
+every projection and expert, over all the rows of the batch. A MoE layer has
+five gang barriers:
+
+| exchange | buffer | then |
+|---|---|---|
+| the operator's output | `hid` | its quantization from whole rows, and `out_proj` |
+| the residual after `out_proj` | `batch_x` | the routing pass |
+| the FFN input's codes, and the rows' scales, experts, weights and counts | `codes`, `routes` | both ranks build the same routing table |
+| the hidden rows of all the experts | `hidden` | their quantization from whole rows, and w2 |
+| the residual after the experts | `batch_x` | the next layer |
+
+- **Routing pass.** The ranks split the rows: the eight workers take groups
+  of 8 rows in turn, so a rank routes every other 32 rows.
+- **Experts.** The layer split runs an expert from its gather to its down
+  before the next. Here one loop runs the gather and gate/up of every
+  expert, each into its rows of `hidden`, and after a single exchange
+  another loop runs every hidden quantize and down. An exchange for each
+  expert would add 31 barriers a layer.
+- **Dense layers** have four barriers. Their hidden rows go through `hid`,
+  and both ranks quantize the FFN's input.
+- The first pair adds a barrier after the batch's embedding, of which each
+  rank computes the rows of its half of the vocabulary.
+- When a barrier fails, because the peer stopped, the workers skip the rest
+  of the batch's work but still meet at every barrier.
+
+It runs on four workers per cDSP. `--prefill-rows`, `--no-w8a8` and
+`--profile-prefill` work as in the layer split. The profile lists rank 0's
+workers, then rank 1's. A phase's wait at its barrier includes the wait for
+the peer, and an expert's cycles are those of its two parts, without the
+exchange between them.
+
+At 4096 positions, on four v73 workers:
+
+| layers of the pair | rows | VTCM in all | DMA queue | lowering | compile |
+|---|---:|---:|---:|---:|---:|
+| 0–23 | 512 | 4.88 MiB | 32 | 23 s | 61 s |
+| 0–23 | 1024 | 6.06 MiB | 32 | 32 s | 62 s |
+| 0–12, of two pairs | 1024 | 6.06 MiB | 32 | 29 s | 62 s |
+| 13–23, of two pairs | 1024 | 6.00 MiB | 32 | 22 s | 34 s |
+
+LFM2-8B-A1B prefill in tokens/s, two sessions each, in the
+[fast and slow memory](#tensor-parallel-decode) of the board:
+
+| Placement | Memory | pp512 | pp1024 |
+|---|---|---:|---:|
+| Layer split, `--domains 3,4` | mostly fast | 1775, 1771 | 2411, 2411 |
+| Layer split, `--domains 3,4` | mostly slow | 1759, 1744 | 2399, 2368 |
+| Tensor parallel, one pair | mostly fast | 2492, 2524 | 3448, 3528 |
+| Tensor parallel, one pair | mostly slow | 2416, 2390 | 3367, 3344 |
+
+In hexagon-sim, with a stand-in for the HMX GEMMs, the tiny model's whole
+batches on one and two pairs leave the layer split's KV, conv state,
+residual and tokens bit for bit, and each gang barrier separates accesses
+that nothing else orders (`test_tilelang_hexagon_llm_lfm2_moe_gang_sim.py`).
+On the board, both match the layer split bit for bit, with the tiny model
+(`test_tilelang_hexagon_llm_lfm2_moe_prefill.py`) and with LFM2-8B-A1B.

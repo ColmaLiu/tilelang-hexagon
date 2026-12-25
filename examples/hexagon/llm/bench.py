@@ -22,9 +22,9 @@ A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16
 bundle runs over as many DSP processes as its context needs (`--processes
 auto`), its layers split among them (stages.plan_stages). LFM2-MoE prefills
-with its W8A8 kernel on the layer split (`--processes`, `--domains`) or
-`--streamed`, in 512-row batches, or 1024-row batches for ppN of 1024 or
-more; `--prefill-rows none` runs the prompt through forced decode.
+with its W8A8 kernel on every placement, in 512-row batches, or 1024-row
+batches for ppN of 1024 or more; `--prefill-rows none` runs the prompt
+through forced decode.
 """
 
 import argparse
@@ -194,10 +194,11 @@ def main():
 
 def _run(decoder, args, seconds):
     pp, tg = args.pp, args.tg
-    stages = " ".join(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", []))
+    # Both ranks of a tensor-parallel pair run the same layers.
+    stages = " ".join(dict.fromkeys(f"[{st.layers.start}, {st.layers.stop})" for st in getattr(decoder, "stages", [])))
     if (decoder.qwen3 or decoder.moe) and stages:
         if args.tensor_parallel:
-            stages = f"[0, {decoder.c.layers}) tensor parallel"
+            stages += " tensor parallel"
         stages += f" on domains {decoder.session.domains}"
         if args.overlap:
             stages += ", overlapped prefill (two slots), strict decode"

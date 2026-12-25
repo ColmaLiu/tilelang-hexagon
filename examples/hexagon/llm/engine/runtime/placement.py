@@ -13,6 +13,9 @@ V73_BANK_LIMIT = 3584 << 20
 # A 3734 MiB peak on v79 failed to map the next stage's V at 33024
 # positions. Allow space for runtime allocations and gaps between mappings.
 V79_STREAMED_KV_LIMIT = 3072 << 20
+# Tensor-parallel process pairs, each with one process on either cDSP. Two
+# pairs are validated on the board. A probe with four hung both cDSPs.
+MAX_PAIRS = 2
 
 
 def target_arch(target=None) -> str:
@@ -24,6 +27,7 @@ def target_arch(target=None) -> str:
 
 @dataclass(frozen=True)
 class Placement:
+    # With "auto" processes, tensor parallel repeats its domains per pair.
     processes: int | str
     domains: tuple[int, ...] | None
     streamed: bool
@@ -87,14 +91,15 @@ def _stage_processes(c, processes, domains, *, streamed, streamed_kv, overlap, t
         raise ValueError("--overlap requires strict stage order within each batch and conflicts with --tensor-parallel")
     if overlap and rows is None:
         raise ValueError("--overlap requires W8A8 prefill and conflicts with --no-w8a8 or --prefill-rows none")
-    if overlap or tensor_parallel:
+    if overlap:
         if streamed or processes not in ("auto", 2) or domains not in (None, (3, 4)):
-            mode = "--overlap" if overlap else "--tensor-parallel"
             raise ValueError(
-                f"{mode} requires two resident processes on --domains 3,4. "
+                "--overlap requires two resident processes on --domains 3,4. "
                 f"Use --processes auto or 2 without {stream_flag}, got --processes {processes}, --domains {domains}, {stream_flag}={streamed}"
             )
         domains = (3, 4)
+    if tensor_parallel:
+        return _pair_processes(c, processes, domains, streamed, stream_flag)
     if domains is not None:
         if processes not in ("auto", len(domains)):
             raise ValueError(f"--domains must list one domain per process, got {domains} with --processes {processes}")
@@ -104,21 +109,37 @@ def _stage_processes(c, processes, domains, *, streamed, streamed_kv, overlap, t
     if streamed and processes not in ("auto", 1):
         raise ValueError(f"{stream_flag} uses one process, got --processes {processes} and --domains {domains}")
     most = min(c.layers, Session.MAX_PROCESSES * (len(set(domains)) if domains else 1))
-    if not tensor_parallel and processes != "auto" and processes > most:
+    if processes != "auto" and processes > most:
         raise ValueError(f"{family} --processes must be auto or 1 to {most}, got {processes}")
     return processes, domains
 
 
-def _moe_options(*, streamed_kv, overlap, tensor_parallel, prefill_rows, w8a8):
+def _pair_processes(c, processes, domains, streamed, stream_flag):
+    """Each pair runs its layers as one gang. "auto" leaves the number of
+    pairs to the planner. Explicit domains fix it."""
+    choices = {2 * n: (3, 4) * n for n in range(1, min(c.layers, MAX_PAIRS) + 1)}
+    count = processes if domains is None else len(domains)
+    chosen = (3, 4) if count == "auto" else choices.get(count)
+    if streamed or processes not in ("auto", count) or chosen is None or domains not in (None, chosen):
+        listed = " or ".join(",".join(map(str, d)) for d in choices.values())
+        raise ValueError(
+            f"--tensor-parallel requires resident process pairs on --domains {listed}. "
+            f"Use --processes auto or {' or '.join(map(str, choices))} without {stream_flag}, "
+            f"got --processes {processes}, --domains {domains}, {stream_flag}={streamed}"
+        )
+    return count, chosen
+
+
+def _moe_options(*, streamed_kv, overlap, prefill_rows, w8a8, profile_decode):
     """Reject what LFM2-MoE's stages cannot run yet. Return its prefill rows:
     W8A8 by default; --no-w8a8 or --prefill-rows none run prompts through
     forced decode."""
-    if tensor_parallel:
-        raise ValueError("LFM2-MoE does not support --tensor-parallel yet. Use --domains 3,4 to split its layers across both cDSPs")
     if overlap:
         raise ValueError("LFM2-MoE does not overlap prefill batches yet. Use --domains 3,4 without --overlap")
     if streamed_kv:
         raise ValueError("LFM2-MoE keeps its KV resident. Use --streamed to stream its weights")
+    if profile_decode:
+        raise ValueError("--profile-decode reports only Qwen3's phases, not LFM2-MoE's")
     if w8a8 is False:
         if prefill_rows not in ("auto", None):
             raise ValueError(f"--no-w8a8 uses forced decode on LFM2-MoE and conflicts with --prefill-rows {prefill_rows}")
@@ -179,14 +200,14 @@ def normalize_placement(
         prefill_rows = _moe_options(
             streamed_kv=streamed_kv,
             overlap=overlap,
-            tensor_parallel=tensor_parallel,
             prefill_rows=prefill_rows,
             w8a8=w8a8,
+            profile_decode=profile_decode,
         )
     elif not qwen3:
         if streamed or domains is not None or tensor_parallel or overlap:
             raise ValueError(
-                "--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4. LFM2-MoE takes --streamed and --domains"
+                "--streamed, --streamed-kv, --domains, --overlap and --tensor-parallel require untied Qwen3 Q4. LFM2-MoE takes --streamed, --domains and --tensor-parallel"
             )
         if not fp16 and processes not in ("auto", 1):
             raise ValueError(f"LFM2 Q4 supports --processes auto or 1, got {processes}")
@@ -234,12 +255,12 @@ def normalize_placement(
         arch = "v73" if offline and target is None and domains and 4 in domains else target_arch(target)
     if c.is_moe and rows and workers is None:
         # The DSP's worker capacity, which the stages' cooperative grids take.
-        workers = 6 if arch == "v79" else 4
+        workers = 6 if arch == "v79" and not tensor_parallel else 4
+    if qwen3 and rows and workers is None:
+        workers = 6 if arch == "v79" and rows <= 512 and not tensor_parallel else 4
+    if tensor_parallel and rows and workers != 4:
+        raise ValueError(f"--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers {workers}")
     if qwen3 and rows:
-        if workers is None:
-            workers = 6 if arch == "v79" and rows <= 512 and not tensor_parallel else 4
-        if tensor_parallel and workers != 4:
-            raise ValueError(f"--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers {workers}")
         schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
     if not offline and arch in ("v73", "v79") and workers is not None:
         capacity = 4 if arch == "v73" else 6
@@ -257,7 +278,7 @@ def normalize_placement(
                 f"--domains {selected} requires cDSP 4 on SA8650 Linux. "
                 f"Use domain 3 without --overlap or --tensor-parallel on {arch} {hlos()}"
             )
-        Session._placement(1 if processes == "auto" else processes, None, domains)
+        Session._placement(len(domains) if domains else 1 if processes == "auto" else processes, None, domains)
     return Placement(
         processes=processes,
         domains=domains,
