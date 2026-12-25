@@ -104,14 +104,15 @@ EXPORTED = [name for name in PLACEMENTS if name != "lfm2 q4 plain"]
 
 def _export(name, headers, out, **options):
     model, _, placement = PLACEMENTS[name]
-    placement = {k: v for k, v in placement.items() if k != "stream_q4"}
-    export.export_decoder(headers(model), DEVICE_BUNDLE, out, executable=False, **placement, **options)
+    options = {k: v for k, v in {**placement, **options}.items() if k != "stream_q4"}
+    export.export_decoder(headers(model), DEVICE_BUNDLE, out, executable=False, **options)
     return load_package(out)
 
 
-def _open_live(name, headers):
+def _open_live(name, headers, options=None):
     """A Decoder that has allocated its lazy buffers in the package's order."""
-    model, _, options = PLACEMENTS[name]
+    model, _, placement = PLACEMENTS[name]
+    options = options or placement
     d = Decoder(headers(model), DEVICE_BUNDLE, **options)
     setup = list(d.session._sock.log)
     d.session._sock.vocab = d.c.vocab
@@ -242,7 +243,7 @@ def test_command_line(headers, monkeypatch, tmp_path, capsys):
         module.main()
 
     run("--out", str(tmp_path / "a"), "--target", "v79", "--processes", "2", "--max-pos", "1024", "--no-w8a8")
-    shared = {"worker_capacity": None, "overwrite": False, "verbose": False}
+    shared = {"worker_capacity": None, "overwrite": False, "executable": module.DRIVER, "verbose": False}
     placement = {"max_pos": 1024, "max_tokens": 1024, "processes": 2, "w8a8": False, "prefill_workers": None, "prefill_rows": "auto"}
     android, linux = (dict(zip(("HEXAGON_DSP_ARCH", "TILELANG_HEXAGON_HLOS"), v)) for v in (("v79", "android"), ("v73", "linux")))
     assert calls == [("h", "/d", str(tmp_path / "a"), {**shared, **placement}, android)]
@@ -252,8 +253,14 @@ def test_command_line(headers, monkeypatch, tmp_path, capsys):
     assert "LINUX_RPC_LIB_DIR" in capsys.readouterr().err
     monkeypatch.setenv("TILELANG_HEXAGON_LINUX_RPC_LIB_DIR", "/bsp")
     monkeypatch.setenv("TILELANG_HEXAGON_ELF_CRC", "0")
-    run("--out", str(tmp_path / "b"), "--target", "v73", "--tensor-parallel", "--worker-capacity", "4", "--overwrite")
-    assert calls[1][4] == linux and calls[1][3]["tensor_parallel"] and calls[1][3]["worker_capacity"] == 4 and calls[1][3]["overwrite"]
+    run("--out", str(tmp_path / "b"), "--target", "v73", "--tensor-parallel", "--worker-capacity", "4", "--overwrite", "--tool")
+    assert (
+        calls[1][4] == linux
+        and calls[1][3]["tensor_parallel"]
+        and calls[1][3]["worker_capacity"] == 4
+        and calls[1][3]["executable"] is True
+        and calls[1][3]["overwrite"]
+    )
     assert os.environ["TILELANG_HEXAGON_ELF_CRC"] == "0" and os.environ["TILELANG_HEXAGON_LEGACY_COMPUTE_RES"] == "1"
     with pytest.raises(SystemExit):
         run("--out", "c", "--profile-prefill")

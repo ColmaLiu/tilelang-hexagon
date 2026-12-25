@@ -5,6 +5,10 @@ No device is needed.
     python export.py qwen3-8b-gptq.header --device-bundle /data/local/tmp/qwen3-8b-gptq.bundle \\
         --target v79 --processes 2 --out qwen3-8b-v79
 
+and on the device, from the package's directory,
+
+    ./llm generate --ids 1,2,3 --max-new 64
+
 The bundle's header is enough. The weights stay in the bundle on the device,
 which the package reads from `--device-bundle`. The placement and prefill
 options are those of ``generate.py``. They, the target and the capacities are
@@ -16,7 +20,7 @@ import os
 import time
 
 from engine.runtime.cli import add_placement_arguments, add_prefill_arguments, placement_options, prefill_options
-from engine.runtime.export import export_decoder
+from engine.runtime.export import DRIVER, export_decoder
 
 # The OS of each architecture's supported device, and what the SA8650's
 # firmware needs (docs/hexagon_env_setup.md), unless the environment decides.
@@ -45,6 +49,7 @@ def main():
     p.add_argument("--overwrite", action="store_true", help="replace the package in --out")
     p.add_argument("--target", choices=TARGETS, help="the DSP: v79 for a phone, v73 for the SA8650 board (default: the environment's)")
     p.add_argument("--worker-capacity", type=int, help="the DSP's worker threads (default: 6 on v79, 4 on v73)")
+    p.add_argument("--tool", action="store_true", help="store tl_package, which runs single programs, in place of llm")
     p.add_argument("--verbose", action="store_true", help="show the builds")
     add_placement_arguments(p)
     add_prefill_arguments(p)
@@ -61,6 +66,7 @@ def main():
             args.out,
             worker_capacity=args.worker_capacity,
             overwrite=args.overwrite,
+            executable=True if args.tool else DRIVER,
             verbose=args.verbose,
             **placement_options(args),
             **prefill_options(args),

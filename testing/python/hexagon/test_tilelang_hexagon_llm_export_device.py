@@ -1,7 +1,7 @@
 """An exported model and the live Decoder on a device, call by call.
 
 Needs TL_HEXAGON_DEVICE_TEST=1 and
-    TL_HEXAGON_LLM_PACKAGE  a package of examples/hexagon/llm/export.py
+    TL_HEXAGON_LLM_PACKAGE  a package of examples/hexagon/llm/export.py --tool
     TL_HEXAGON_LLM_HEADER   the header it was exported from
     TL_HEXAGON_LLM_OPTIONS  its placement and prefill options, if any
     TL_HEXAGON_LLM_BUNDLE   the bundle on the device, if not at the path given at the export

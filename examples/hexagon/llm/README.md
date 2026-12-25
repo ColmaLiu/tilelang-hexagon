@@ -13,6 +13,7 @@ prefill, decode and sampling.
 | [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
 | [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE: host reference, RTN bundle, staged decode and W8A8 prefill on the phone and the board |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
+| [Running without Python](docs/native.md) | Packages that generate on the device: export, `llm`, C interface |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
 
 ## Quick start
@@ -75,9 +76,10 @@ See the [placements and board commands](docs/lfm2_moe.md#placements).
 | [`engine/kernels/common/`](engine/kernels/common/) | Weight streams, attention, KV, normalization, RoPE, sampling and profiling |
 | [`engine/kernels/lfm/`](engine/kernels/lfm/) | Q4 and fp16 decode, staged LFM2-MoE Q4 decode and W8A8 prefill, Q4, W8A8 and fp16 prefill |
 | [`engine/kernels/qwen3/`](engine/kernels/qwen3/) | Staged and tensor-parallel Q4 decode and W8A8 prefill |
-| [`engine/runtime/`](engine/runtime/) | `Decoder`, CLI options, placement checks, buffer planning and pipeline execution |
+| [`engine/runtime/`](engine/runtime/) | `Decoder`, CLI options, placement checks, buffer planning, pipeline execution and export |
+| [`native/`](native/) | The device program `llm` and its C interface, for exported packages |
 
-Run the six command-line scripts from this directory.
+Run the seven command-line scripts from this directory.
 [`quantize.py`](quantize.py) packs Q4 and evaluates bundles on the host.
 [`convert.py`](convert.py) packs fp16 LFM weights. To run a model,
 [`generate.py`](generate.py) streams replies, [`bench.py`](bench.py) times
