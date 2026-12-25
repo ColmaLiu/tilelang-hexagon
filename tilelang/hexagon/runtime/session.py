@@ -1438,14 +1438,26 @@ def write_project(workdir: str, kernels: Sequence[tuple[str, str, list]], *, iso
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Param:
+    """A named scalar of a request template (:mod:`.package`), filled in when the
+    request is sent. Only an offline Session's programs accept it."""
+
+    name: str
+
+
 class _Step:
     """Session.STEP: a pipeline stage's step index, an argument; plus `first`
     (``Session.STEP + first``)."""
 
-    def __init__(self, first: int = 0):
+    def __init__(self, first: int | Param = 0):
         self.first = first
 
-    def __add__(self, first: int) -> _Step:
+    def __add__(self, first: int | Param) -> _Step:
+        if isinstance(first, Param) or isinstance(self.first, Param):
+            if self.first != 0:
+                raise ValueError("Session.STEP + Param(name) takes no other offset")
+            return _Step(first)
         return _Step(self.first + int(first))
 
     def __repr__(self) -> str:
@@ -1694,6 +1706,27 @@ class _PipelineStage:
     word_ids: tuple[int, ...] = ()
 
 
+class _PipelineRequest(NamedTuple):
+    """One encoded pipeline call, and what reading its reply takes."""
+
+    wire: bytes
+    steps: int
+    groups: dict[int, list[_PipelineStage]]
+    grouped: bool
+    dynamic: bool
+    bounded: bool  # the agent bounds the call, so a timeout is not the socket's
+    temporary: DeviceBuffer | None  # the control buffer allocated for this call
+
+
+class _RunRequest(NamedTuple):
+    """One encoded kernel call, and where its inline outputs come back."""
+
+    wire: bytes
+    out_bytes: int
+    outputs: list[tuple[int, int]]  # (parameter, offset in the reply)
+    writebacks: dict[int, int]
+
+
 def _adjacent_allocations(stages, i, steps):
     following = stages[(i + 1) % len(stages)].streamed if steps > 1 or i + 1 < len(stages) else {}
     return (stages[i].streamed | following).values()
@@ -1729,6 +1762,11 @@ def _stage_schedule(process: int, local: list[_PipelineStage], steps: int, budge
     return struct.pack(f"<ii{len(schedule)}i", process, len(schedule), *schedule)
 
 
+# Set while package.offline() is active: Session's constructors then open its
+# session class, and device_worker_capacity answers from its settings.
+_offline = None
+
+
 class Session:
     """Kernels sharing one agent and its resident buffers.
 
@@ -1757,6 +1795,9 @@ class Session:
     prefetch = True
     _multiple_domains = False
     _schedule_id: int | None = None
+
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(_offline.session_class(cls) if _offline is not None else cls)
 
     # This limit applies independently to each FastRPC domain.
     MAX_PROCESSES = _PROCESSES_PER_DOMAIN
@@ -1882,8 +1923,6 @@ class Session:
         iova_budget: int = _DEFAULT_IOVA_BUDGET,
     ) -> None:
         from .build import build_cmake_fastrpc
-        from .config import device_serial, hlos, remote_dir
-        from .device import AdbConnection
         from .env import HexagonSDK
 
         self._closed = True
@@ -1915,9 +1954,17 @@ class Session:
             isolate_imports=isolate_imports,
         )
         sdk = (sdk or (HexagonSDK(dsp_arch=dsp_arch) if dsp_arch else HexagonSDK())).validate()
-        self._recycle_iova = iova.needs_recycling(dsp_arch or sdk.dsp_arch)
+        self._iface, self._dsp_arch = iface, dsp_arch or sdk.dsp_arch
+        self._recycle_iova = iova.needs_recycling(self._dsp_arch)
         self._artifacts = build_cmake_fastrpc(project, iface, sdk=sdk, dsp_arch=dsp_arch, verbose=verbose)
         self.kernels = [SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(lowered)]
+        self._connect(serial, ready_timeout)
+
+    def _connect(self, serial: str | None, ready_timeout: float) -> None:
+        """Deploy the built session and start its agent."""
+        from .config import device_serial, hlos, remote_dir
+        from .device import AdbConnection
+
         if hlos() == "linux":
             from .linux_runtime import LinuxConnection
 
@@ -2352,6 +2399,33 @@ class Session:
         multi-domain turns retain their 30-second limit. Expiration or a
         mapping failure aborts the pipeline and retires the Session.
         """
+        request = self._pipeline_request(stages, steps, prefetch, control, dynamic, on_event, debug_words)
+        steps, dynamic, temporary = request.steps, request.dynamic, request.temporary
+        try:
+            # One write: adb relays each as a packet (see the agent's reply()).
+            with self._exchange():
+                self._sock.sendall(request.wire)
+                if not dynamic:
+                    self._status("a pipeline", grouped=request.grouped)
+                    return PipelineResult(steps, False)
+                result, callback_error = self._pipeline_frames(request.groups, steps, on_event)
+        except (OSError, RuntimeError) as exc:
+            if self._closed and not isinstance(exc, _KernelError):
+                if isinstance(exc, TimeoutError) and not request.bounded:
+                    raise TimeoutError(f"Hexagon pipeline timed out, DSP state unknown: {exc}") from exc
+                raise RuntimeError(f"Hexagon pipeline stopped, DSP state unknown: {exc}") from exc
+            raise
+        finally:
+            if temporary is not None and not self._closed:
+                temporary.free()
+        # The exchange completed. A user exception must not poison the Session.
+        if callback_error is not None:
+            raise callback_error
+        return result
+
+    def _pipeline_request(self, stages, steps, prefetch, control, dynamic, on_event, debug_words) -> _PipelineRequest:
+        """Check and encode a :meth:`pipeline` call. Allocates the schedule page
+        and a control buffer when the call needs them."""
         stages = list(stages)
         if not stages:
             raise ValueError("a pipeline needs at least one stage")
@@ -2424,27 +2498,7 @@ class Session:
             extra += struct.pack(f"<i{len(depths)}i", control.id, *depths)
         if extra:
             wire.insert(1, extra)
-        try:
-            # One write: adb relays each as a packet (see the agent's reply()).
-            with self._exchange():
-                self._sock.sendall(b"".join(wire))
-                if not dynamic:
-                    self._status("a pipeline", grouped=grouped)
-                    return PipelineResult(steps, False)
-                result, callback_error = self._pipeline_frames(groups, steps, on_event)
-        except (OSError, RuntimeError) as exc:
-            if self._closed and not isinstance(exc, _KernelError):
-                if isinstance(exc, TimeoutError) and not (edges or recycle):
-                    raise TimeoutError(f"Hexagon pipeline timed out, DSP state unknown: {exc}") from exc
-                raise RuntimeError(f"Hexagon pipeline stopped, DSP state unknown: {exc}") from exc
-            raise
-        finally:
-            if temporary is not None and not self._closed:
-                temporary.free()
-        # The exchange completed. A user exception must not poison the Session.
-        if callback_error is not None:
-            raise callback_error
-        return result
+        return _PipelineRequest(b"".join(wire), steps, groups, grouped, dynamic, edges or recycle, temporary)
 
     def _pipeline_frames(self, groups, steps, on_event):
         sent_cancel = False
@@ -2533,8 +2587,7 @@ class Session:
         else:
             request = bytes([_OP_ALLOC]) + struct.pack("<QI", nbytes, mask)
         with self._exchange():
-            self._sock.sendall(request)
-            (bid,) = struct.unpack("<i", self._recv(4))
+            bid = self._allocate(request)
             if bid == _ROLLBACK_ERROR:
                 raise RuntimeError("Hexagon session: allocation rollback unconfirmed, buffer quarantined, closing the session")
             if bid < 0:
@@ -2551,13 +2604,22 @@ class Session:
             self._allocations[bid] = allocation
             return DeviceBuffer(self, bid, nbytes, processes=allocation.processes, _allocation=allocation)
 
+    def _allocate(self, request: bytes) -> int:
+        """The id the agent gives a new buffer, or a negative status."""
+        self._sock.sendall(request)
+        return struct.unpack("<i", self._recv(4))[0]
+
     def _check_release(self) -> None:
         if self._recv(1)[0]:
             raise RuntimeError("Hexagon session: streamed release unconfirmed, buffer quarantined, closing the session")
 
+    @staticmethod
+    def _free_request(bid: int, streamed: bool) -> bytes:
+        return struct.pack("<Bi", _OP_FREE_STREAM if streamed else _OP_FREE, bid)
+
     def _free(self, bid: int, allocation: _BufferAllocation) -> None:
         with self._exchange():
-            self._sock.sendall(struct.pack("<Bi", _OP_FREE_STREAM if allocation.streamed else _OP_FREE, bid))
+            self._sock.sendall(self._free_request(bid, allocation.streamed))
             if allocation.streamed:
                 self._check_release()
             allocation.alive = False
@@ -2582,9 +2644,14 @@ class Session:
             self._status("a buffer read")
             return self._recv(n)
 
+    @staticmethod
+    def _load_request(bid: int, offset: int, nbytes: int, start: int) -> bytes:
+        """A load request up to its path: the path's length (uint32) and bytes follow."""
+        return struct.pack("<BiQQQ", _OP_LOAD, bid, offset, nbytes, start)
+
     def _load(self, bid: int, offset: int, nbytes: int, path: str, start: int) -> int:
         raw = path.encode()
-        wire = bytes([_OP_LOAD]) + struct.pack("<iQQQI", bid, offset, nbytes, start, len(raw)) + raw
+        wire = self._load_request(bid, offset, nbytes, start) + struct.pack("<I", len(raw)) + raw
         with self._exchange():
             self._sock.sendall(wire)
             (got,) = struct.unpack("<q", self._recv(8))
@@ -2624,7 +2691,8 @@ class Session:
             self._sock.sendall(wire)
             return sequence.receive(self, operations)
 
-    def _run(self, kernel: SessionKernel, given: list, process: int):
+    def _run_request(self, kernel: SessionKernel, given: list, process: int) -> _RunRequest:
+        """Check and encode one kernel call."""
         args, inputs, outputs = [], bytearray(), []
         # Inline read/write parameters occupy a common prefix in both wire
         # blocks. Their initial values and updates travel in the same RUN.
@@ -2662,8 +2730,12 @@ class Session:
         rank = {i: k for k, i in enumerate(kernel.out_idx)}
         outputs.sort(key=lambda output: rank.get(output[0], len(rank) + output[0]))
         head = struct.pack("<iiii", kernel.index, len(args) // 3, out_bytes, process)
-        # One write: adb relays each as a packet (see the agent's reply()).
         wire = b"".join([bytes([_OP_RUN]), head, struct.pack(f"<{len(args)}i", *args), struct.pack("<I", len(inputs)), inputs])
+        return _RunRequest(wire, out_bytes, outputs, writebacks)
+
+    def _run(self, kernel: SessionKernel, given: list, process: int):
+        wire, out_bytes, outputs, writebacks = self._run_request(kernel, given, process)
+        # One write: adb relays each as a packet (see the agent's reply()).
         with self._exchange():
             self._sock.sendall(wire)
             self._status(f"kernel {kernel.name}")
@@ -2699,6 +2771,8 @@ def device_worker_capacity(target="hexagon", *, serial: str | None = None, domai
     from .config import check_domain, device_serial, domain_id, hlos
 
     target = determine_target(target, return_object=True)
+    if _offline is not None:
+        return _offline.capacity(hexagon_arch(target))
     key = (hlos(), hexagon_arch(target), serial or device_serial(), domain_id() if domain is None else check_domain(domain))
     if key not in _WORKER_CAPACITIES:
         with Session([], target=target, serial=serial, domain=domain) as probe:
