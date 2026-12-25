@@ -8,12 +8,12 @@ from .qwen3 import decode_q4 as qwen3_decode, prefill_w8a8 as qwen3_prefill
 def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
     """The Q4 decode kernel for config c and the bundle's tensor shapes.
 
-    Untied Qwen3 and LFM2-MoE run one token per stage call
+    Untied Qwen3, Qwen3-MoE and LFM2-MoE run one token per stage call
     (qwen3/decode_q4.py, lfm/decode_moe_q4.py). LFM2 runs its whole
     generation in one kernel.
     """
     c.require_device_model(fp16=False)
-    family = qwen3_decode if c.model_type == "qwen3" else lfm_moe_decode if c.is_moe else lfm_decode
+    family = qwen3_decode if c.is_qwen3 else lfm_moe_decode if c.is_moe else lfm_decode
     return family.make_decode(c, shapes, max_pos, max_tokens, layers, cooperative=cooperative)
 
 
@@ -23,6 +23,8 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     DSP capacity. Qwen3 runs a layer range with four or six workers, and
     LFM2-MoE with any count (lfm/prefill_moe_w8a8.py)."""
     c.require_device_model(fp16=False)
+    if c.model_type == "qwen3_moe":
+        raise ValueError("Qwen3-MoE has no prefill kernel yet. Forced decode serves its prompts")
     if c.is_moe:
         return lfm_moe_prefill.make_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, adaptive=adaptive, profile=profile)
     if c.model_type == "qwen3":

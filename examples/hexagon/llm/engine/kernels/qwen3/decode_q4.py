@@ -1,4 +1,5 @@
-"""Qwen3 Q4 decode. One invocation runs one token through a contiguous stage.
+"""Qwen3 and Qwen3-MoE Q4 decode. One invocation runs one token through a
+contiguous stage.
 
 The caller supplies layer-local slices of the bundle stacks, including the
 scales. Only the first stage embeds and only the last reads the untied head.
@@ -9,10 +10,20 @@ In a two-cDSP gang both members run every layer of their stage. Each
 computes disjoint output rows over all K slices, then gathers the complete
 vector by DMA. KV and the paired query heads stay local throughout. The last
 exchange of a stage leaves the complete residual in x for the next gang.
+
+Qwen3-MoE has the experts (common/moe.py) in place of every layer's dense
+FFN. Every worker routes the token, and worker w runs the experts of
+selection slots w and w + NW, one after the other in one stream. A layer
+meets three times: after attention, out_proj and the experts. Then each
+worker adds the weighted outputs to the whole residual, in its own copy
+(xf), and the next out_proj writes its rows of x from that copy. The query
+heads can be wider together than the model, as in the 30B, whose out_proj
+has two K slices.
 """
 
 from dataclasses import replace
 from math import prod
+from typing import NamedTuple
 
 from tilelang.hexagon import language as T
 
@@ -22,6 +33,7 @@ from ...weights.q4_layout import BLOCK, GROUP, HEAD_BLOCK, PROJECTIONS, SLICE, h
 from ..common import profile_decode as prof
 from ..common.attention import attend
 from ..common.gang import gang_barrier
+from ..common.moe import Experts, combine
 from ..common.kv import POS_BLOCK, kv_layouts
 from ..common.norm import rms_norm
 from ..common.q4 import DEPTH, NW, residual_block
@@ -34,6 +46,32 @@ BUNDLE_ARGS = (*STACKS, "embed", "embed.scale", "head", "head.scale", "final_nor
 LAYER_ARGS = (*STACKS, "kv_k", "kv_v")
 BUFFER_ARGS = (*BUNDLE_ARGS, "cos", "sin", "kv_k", "kv_v", "x", "mix", "ff", "cand", "tokens", "logits", "scores", "sampling", "xs")
 GANG_ARGS = (*BUFFER_ARGS[:-1], "control")
+MOE_PROJECTIONS = ("attn.qkv", "out_proj", "moe.w13", "moe.w2")
+
+
+class Args(NamedTuple):
+    """The names of a kernel's buffer arguments, in order."""
+
+    stacks: tuple
+    bundle: tuple
+    layer: tuple  # those that a stage holds a slice of
+    buffers: tuple
+
+
+def kernel_args(c: Config) -> Args:
+    """A Qwen3-MoE stage takes the expert stacks in the dense FFN's place, the
+    routers, and the experts' weighted outputs (part) for the hidden units."""
+    if not c.is_moe:
+        return Args(STACKS, BUNDLE_ARGS, LAYER_ARGS, BUFFER_ARGS)
+    stacks = projection_args(MOE_PROJECTIONS) + ("op_norm", "ffn_norm", "q_norm", "k_norm", "moe.router")
+    names = (*stacks, *BUNDLE_ARGS[len(STACKS) :])
+    rest = tuple("part" if name == "ff" else name for name in BUFFER_ARGS[len(BUNDLE_ARGS) :])
+    return Args(stacks, names, (*stacks, "kv_k", "kv_v"), names + rest)
+
+
+def entries_per_layer(c: Config, name: str) -> int:
+    """The entries of stack `name` that a layer has."""
+    return c.moe.experts if name.startswith(("moe.w13", "moe.w2")) else 1
 
 
 def gang_workers(c: Config) -> int:
@@ -41,22 +79,32 @@ def gang_workers(c: Config) -> int:
     return NW if c.kv_heads % (2 * NW) == 0 and c.ff % (2 * NW * BLOCK) == 0 else NW // 2
 
 
-def lower_stage(func, target="hexagon"):
+def expert_layers(shape, c: Config) -> int:
+    """The layers whose experts' w1 and w3, codes and scales, stay below the
+    2 GiB of a buffer, for a stack of `shape` [entries, 1, rows, cols]."""
+    codes = prod(shape[1:]) // 2
+    return (2**31 - 1) // ((codes + prod(scale_shape((1, *shape[1:]))) * 2) * c.moe.experts)
+
+
+def lower_stage(func, target="hexagon", c: Config | None = None):
     """Lower a role once for Session.of_lowered.
 
     Panel and Crouton layouts need static bounds. Only the outer axis
     varies, so changing its extent leaves every stride intact. Register
     the one-layer minimum with Session. The stage binder checks the full
     spans for each invocation, including unequal stages sharing a role.
+    A Qwen3-MoE kernel needs its config `c`.
     """
     from tilelang.hexagon.runtime.session import lower_kernels
 
     ((name, src, params, out),) = lower_kernels([(func, [])], target)
     limit = params[0].shape[0]
-    for i, key in enumerate(BUFFER_ARGS):
-        if key in LAYER_ARGS:
+    args = kernel_args(c) if c is not None else Args(STACKS, BUNDLE_ARGS, LAYER_ARGS, BUFFER_ARGS)
+    for i, key in enumerate(args.buffers):
+        if key in args.layer:
             n, *rest = params[i].shape
-            params[i] = replace(params[i], shape=[n // limit, *rest])
+            per = entries_per_layer(c, key) if c is not None else 1
+            params[i] = replace(params[i], shape=[per if per > 1 else n // limit, *rest])
     return name, src, params, out
 
 
@@ -66,18 +114,26 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
     Absent endpoints use small, unread arguments. No layer has a conv stack.
     """
     D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
+    Q, m = c.heads * HD, c.moe
     c.require_device_model(fp16=False)
     if c.rope.get(FULL, (None, None))[1] != 1.0:
         raise ValueError("Qwen3 requires default whole-head RoPE")
     if layers.step != 1 or not 0 <= layers.start < layers.stop <= c.layers:
         raise ValueError(f"invalid Qwen3 stage {layers}")
+    if m is not None:
+        if tensor_parallel:
+            raise ValueError("Qwen3-MoE has no tensor-parallel decode")
+        # The experts' checks below stand in for the dense FFN's.
+        F = NW * BLOCK
+        if m.top_k != 2 * NW or m.experts % NW or m.ff % BLOCK or m.dense_layers or Q % SLICE:
+            raise ValueError(f"the Qwen3-MoE decode's {NW} workers need two selected experts each, whole blocks and whole K slices")
     if (
-        c.model_type != "qwen3"
+        not c.is_qwen3
         or set(c.layer_types) != {FULL}
         or c.sandwich_norm
         or c.head_gate
         or HD != 128
-        or c.heads * HD != D
+        or (Q != D and m is None)
         or c.kv_heads <= 0
         or c.kv_heads % NW
         or c.heads % c.kv_heads
@@ -91,14 +147,19 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
         if tuple(shapes.get(name, ())) != expected:
             raise ValueError(f"{name} shape {shapes.get(name)} should be {expected}")
 
-    for name, rows, cols in zip(PROJECTIONS, (D + 2 * c.kv_heads * HD, D, 2 * F, D), (D, D, D, F), strict=True):
+    names, bundle_args, _, _ = kernel_args(c)
+    H = F if m is None else m.ff
+    projections = PROJECTIONS if m is None else MOE_PROJECTIONS
+    for name, rows, cols in zip(projections, (Q + 2 * c.kv_heads * HD, D, 2 * H, D), (D, Q, D, H), strict=True):
         shape = shapes.get(name, ())
         if len(shape) != 4 or not 0 < shape[3] <= SLICE or shape[3] % GROUP or cols % shape[3]:
             raise ValueError(f"{name} needs whole group-64 slices of at most 2048 columns")
-        check(name, projection_shape(c.layers, rows, cols, shape[3]))
+        check(name, projection_shape(c.layers * entries_per_layer(c, name), rows, cols, shape[3]))
         check(name + ".scale", scale_shape(shape))
     for name in ("op_norm", "ffn_norm", "q_norm", "k_norm"):
         check(name, (c.layers, HD if name in ("q_norm", "k_norm") else D))
+    if m is not None:
+        check("moe.router", (c.layers, m.experts, D))
     head = head_shape(c)
     padded = head[2]
     check("head", head)
@@ -106,7 +167,7 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
     check("embed", (V, D))
     check("embed.scale", (V,))
     check("final_norm", (D,))
-    local = {name: tuple(shapes[name]) for name in BUNDLE_ARGS}
+    local = {name: tuple(shapes[name]) for name in bundle_args}
     if tensor_parallel:
         for name in (*PROJECTIONS, "head"):
             for key in (name, name + ".scale"):
@@ -114,8 +175,8 @@ def stage_shapes(c: Config, shapes: dict, layers: range, *, tensor_parallel=Fals
                 local[key] = (count, slices, rows // 2, *rest)
         # Match the padded head split. The last embedding rows are unread.
         local["embed"], local["embed.scale"] = (padded // 2, D), (padded // 2,)
-    for name in STACKS:
-        local[name] = (len(layers), *local[name][1:])
+    for name in names:
+        local[name] = (len(layers) * entries_per_layer(c, name), *local[name][1:])
     if layers.start:
         local["embed"], local["embed.scale"] = (1, 128), (32,)
     if layers.stop != c.layers:
@@ -403,6 +464,8 @@ def make_decode(
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
     profile = prof.enabled(profile, tp)
+    if c.is_moe and (profile or streamed_kv):
+        raise ValueError("the Qwen3-MoE decode has no profile and no streamed KV")
     sh = stage_shapes(c, shapes, layers, tensor_parallel=tp)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
@@ -411,9 +474,11 @@ def make_decode(
     nw = gang_workers(c) if tp else NW
     members = 2 if tp else 1
     workers = members * nw
-    local_d, local_f, kv_heads = D // members, F // members, c.kv_heads // members
+    local_f, kv_heads = F // members, c.kv_heads // members
     padded = shapes["head"][2]
     DW, FW, VW = D // workers, F // workers, padded // workers
+    Q = c.heads * HD
+    QW, local_q = Q // workers, Q // members
     KH, group = kv_heads // nw, c.heads // c.kv_heads
     KW = KH * HD
     eps = c.eps
@@ -421,11 +486,21 @@ def make_decode(
     span = rope.spans[FULL]
     # Static layout bounds, independent of the stage cut. Each KV buffer
     # fits one fd and every logical element index fits a signed int32.
-    limit = (2**31 - 1) // max(kv_heads * max_pos * HD * 2, *(prod(sh[k][1:]) for k in STACKS))
+    stacks = kernel_args(c).stacks
+    moe = c.moe
+    limit = (2**31 - 1) // max(kv_heads * max_pos * HD * 2, *(prod(sh[k][1:]) for k in stacks if not k.startswith("moe.w")))
+    if moe is not None:
+        most = expert_layers(sh["moe.w13"], c)
+        if len(layers) > most:
+            raise ValueError(f"the experts of a Qwen3-MoE stage's {len(layers)} layers exceed one buffer, which holds {most} layers")
+        limit = min(limit, most)
     if len(layers) > limit:
         raise ValueError(f"Qwen3 stage exceeds {limit} addressable layers")
-    for name in STACKS:
-        sh[name] = (limit, *sh[name][1:])
+    for name in stacks:
+        sh[name] = (limit * entries_per_layer(c, name), *sh[name][1:])
+    # The experts take the dense FFN's place among the arguments.
+    w13_key, w2_key = ("ffn.w13", "ffn.w2") if moe is None else ("moe.w13", "moe.w2")
+    top_k = moe.top_k if moe is not None else 1
     vl = (padded if tp else V) if last else 32
 
     @T.prim_func
@@ -434,14 +509,15 @@ def make_decode(
         qkv_s: T.Tensor(sh["attn.qkv.scale"], "float16"),
         out_w: T.Tensor(sh["out_proj"], "int4"),
         out_s: T.Tensor(sh["out_proj.scale"], "float16"),
-        w13_w: T.Tensor(sh["ffn.w13"], "int4"),
-        w13_s: T.Tensor(sh["ffn.w13.scale"], "float16"),
-        w2_w: T.Tensor(sh["ffn.w2"], "int4"),
-        w2_s: T.Tensor(sh["ffn.w2.scale"], "float16"),
+        w13_w: T.Tensor(sh[w13_key], "int4"),
+        w13_s: T.Tensor(sh[w13_key + ".scale"], "float16"),
+        w2_w: T.Tensor(sh[w2_key], "int4"),
+        w2_s: T.Tensor(sh[w2_key + ".scale"], "float16"),
         op_norm: T.Tensor(sh["op_norm"], "float32"),
         ffn_norm: T.Tensor(sh["ffn_norm"], "float32"),
         q_norm: T.Tensor(sh["q_norm"], "float32"),
         k_norm: T.Tensor(sh["k_norm"], "float32"),
+        router: T.Tensor(sh.get("moe.router", (1, 32)), "float32"),
         embed: T.Tensor(sh["embed"], "int8"),
         embed_s: T.Tensor(sh["embed.scale"], "float32"),
         head_w: T.Tensor(sh["head"], "int8"),
@@ -452,8 +528,9 @@ def make_decode(
         kv_k: T.Tensor((limit * kv_heads, max_pos, HD), "float16"),
         kv_v: T.Tensor((limit * kv_heads * (HD // TILE), max_pos, TILE), "float16"),
         x: T.Tensor((1, D), "float32"),
-        mix: T.Tensor((1, D), "float32"),
+        mix: T.Tensor((1, Q), "float32"),
         ff: T.Tensor((1, F), "float32"),
+        part: T.Tensor((top_k, D), "float32"),
         cand: T.Tensor((workers, 4), "float32"),
         tokens: T.Tensor((max_tokens,), "int32"),
         logits: T.Tensor((1, vl), "float32"),
@@ -476,26 +553,32 @@ def make_decode(
             gang = (xs, w, bx, clock) if tp else None
             qkv_p = Projection(qkv_w, qkv_s)
             out_p = Projection(out_w, out_s)
-            w13 = Projection(w13_w, w13_s)
-            w2 = Projection(w2_w, w2_s)
+            if moe is None:
+                w13 = Projection(w13_w, w13_s)
+                w2 = Projection(w2_w, w2_s)
             head = Projection.head(head_w, head_s) if last else None
 
             xf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
             hf = T.alloc_shared((1, D), "float32") if tp else T.alloc_fragment((1, D), "float32")
             sq = T.alloc_fragment((1, D), "float32")
             xq = T.alloc_fragment((1, D), "int16")
-            ffx = T.alloc_shared((1, F), "float32") if tp else T.alloc_fragment((1, F), "float32")
-            ffq = T.alloc_fragment((1, F), "int16")
+            if Q != D:  # The attention output has a width of its own.
+                mf = T.alloc_fragment((1, Q), "float32")
+                mq = T.alloc_fragment((1, Q), "int16")
+            if moe is None:
+                ffx = T.alloc_shared((1, F), "float32") if tp else T.alloc_fragment((1, F), "float32")
+                ffq = T.alloc_fragment((1, F), "int16")
             s1 = T.alloc_fragment((1,), "float32")
             sa = T.alloc_fragment((1,), "float32")
             amax = T.alloc_fragment((1,), "float32")
             acc = T.alloc_fragment((1, BLOCK), "float32")
-            gate = T.alloc_fragment((1, BLOCK), "float32")
+            if moe is None:
+                gate = T.alloc_fragment((1, BLOCK), "float32")
             tv = T.alloc_shared((32,), "int32") if first else None
             erow = T.alloc_shared((1, D), "int8") if first else None
             xv = T.alloc_shared((1, D), "float32") if not (tp or (first and last)) else None
-            qkv = T.alloc_shared((1, DW + 2 * KW), "float32")
-            att = T.alloc_fragment((1, DW), "float16")
+            qkv = T.alloc_shared((1, QW + 2 * KW), "float32")
+            att = T.alloc_fragment((1, QW), "float16")
             tmp = T.alloc_shared((1, HD), "float32")
             sq_hd = T.alloc_fragment((1, HD), "float32")
             qg = T.alloc_fragment((group, HD), "float16")
@@ -513,18 +596,24 @@ def make_decode(
 
             # All slices of a row block travel together. W13 alternates
             # complete gate and up blocks from the two halves of the stack.
-            S = w13.slices
             phases = [
-                Phase.rows(qkv_p, 0, w * DW, DW // BLOCK),
-                Phase.rows(qkv_p, 0, local_d + w * KW, KW // BLOCK),
-                Phase.rows(qkv_p, 0, local_d + kv_heads * HD + w * KW, KW // BLOCK),
+                Phase.rows(qkv_p, 0, w * QW, QW // BLOCK),
+                Phase.rows(qkv_p, 0, local_q + w * KW, KW // BLOCK),
+                Phase.rows(qkv_p, 0, local_q + kv_heads * HD + w * KW, KW // BLOCK),
                 Phase.rows(out_p, 0, w * DW, DW // BLOCK),
-                gate_phase(w13, 0, w, local_f, nw),
-                Phase.rows(w2, 0, w * DW, DW // BLOCK),
             ]
+            if moe is None:
+                S = w13.slices
+                phases += [gate_phase(w13, 0, w, local_f, nw), Phase.rows(w2, 0, w * DW, DW // BLOCK)]
             n_layers = T.max(1, T.min(count, limit))
             st = LayerStream(phases, n_layers, Phase.rows(head, 0, w * VW, VW // HEAD_BLOCK) if last else None)
-            T.annotate_layout({**st.layouts(), **kv_layouts(kv_k, kv_v), **kv_layouts(kb, vb)})
+            layouts = st.layouts()
+            if moe is not None:
+                experts = Experts(w13_w, w13_s, w2_w, w2_s, router, None, top_k)
+                # Best first: every worker's first expert is among the top NW.
+                pair = experts.stream(0, w, w + NW)
+                layouts = {**layouts, **experts.layouts()}
+            T.annotate_layout({**layouts, **kv_layouts(kv_k, kv_v), **kv_layouts(kb, vb)})
             if tp:
                 T.annotate_dma_only(x, mix, ff, tokens, cand, logits)
             else:
@@ -574,7 +663,7 @@ def make_decode(
                 T.dma_copy(xs, xv)
                 T.dma_wait()
                 T.copy(xv, xf)
-            if not tp:
+            if not tp and moe is None:
                 for j in T.Parallel(DW):
                     x[0, w * DW + j] = xf[0, w * DW + j]
 
@@ -584,13 +673,18 @@ def make_decode(
             for i in T.serial(n_layers):
                 prof.start(clock, 1)
                 st.begin(i)
-                if not tp and i > 0:
+                if not tp and moe is None and i > 0:
                     T.copy(x, xf)
                 rms_norm(xf, lambda j, i=i: op_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                for part, off in ((0, 0), (1, DW), (2, DW + KW)):
+                if moe is not None:
+                    # Attention's waits complete this older group. The
+                    # meetings before the routing publish all the rows.
+                    experts.begin(i)
+                    experts.load_router(i, w, NW)
+                for ph, off in ((0, 0), (1, QW), (2, QW + KW)):
                     st.run(
-                        part,
+                        ph,
                         lambda b, rw, rs, k, off=off: store_block(b, rw, rs, k, xq, sa, acc, qkv_p.cols, qkv_p.slices, qkv, off, clock),
                         clock,
                     )
@@ -603,14 +697,14 @@ def make_decode(
                     q0 = h * group * HD
                     for q in list(range(group)):
                         norm_rope(qkv, q0 + q * HD, lambda d, i=i: q_norm[i, d], *coeffs)
-                    norm_rope(qkv, DW + h * HD, lambda d, i=i: k_norm[i, d], *coeffs)
+                    norm_rope(qkv, QW + h * HD, lambda d, i=i: k_norm[i, d], *coeffs)
                     key = kvh * n_layers + i
                     panels = [(kvh * (HD // TILE) + j) * n_layers + i for j in range(HD // TILE)]
                     for d in T.Parallel(HD):
-                        kv_k[key, pos, d] = T.Cast("float16", qkv[0, DW + h * HD + d])
+                        kv_k[key, pos, d] = T.Cast("float16", qkv[0, QW + h * HD + d])
                     for j in list(range(HD // TILE)):
                         for d in T.Parallel(TILE):
-                            kv_v[panels[j], pos, d] = T.Cast("float16", qkv[0, DW + KW + h * HD + j * TILE + d])
+                            kv_v[panels[j], pos, d] = T.Cast("float16", qkv[0, QW + KW + h * HD + j * TILE + d])
                     attend(
                         qkv, q0, kv_k, kv_v, lambda b: b, max_pos // POS_BLOCK,
                         [key, *panels], pos, 0, att, q0, lambda q: T.float32(1), group, HD, qg, kb, vb, sc, pr, pr16,
@@ -618,46 +712,67 @@ def make_decode(
                     )  # fmt: skip
                 # In a gang the full VTCM vectors also hold each worker's
                 # output stripe. No cached read or store touches the exchange.
-                for j in T.Parallel(DW):
+                for j in T.Parallel(QW):
                     if tp:
-                        hf[0, bx * DW + j] = T.Cast("float32", att[0, j])
+                        hf[0, bx * QW + j] = T.Cast("float32", att[0, j])
                     else:
-                        mix[0, w * DW + j] = T.Cast("float32", att[0, j])
-                exchange(hf, mix, DW, gang)
+                        mix[0, w * QW + j] = T.Cast("float32", att[0, j])
+                exchange(hf if Q == D else mf, mix, QW, gang)
                 prof.phase(clock, "out")
-                quantize(hf, xq, sa, amax, D)
+                quantize(hf if Q == D else mf, xq if Q == D else mq, sa, amax, Q)
                 st.run(
                     3,
                     lambda b, rw, rs, k: residual_block(
-                        b, rw, rs, k, xq, sa, acc, out_p.cols, out_p.slices, xf if tp else x, bx * DW, clock
-                    ),
+                        b,
+                        rw,
+                        rs,
+                        k,
+                        xq if Q == D else mq,
+                        sa,
+                        acc,
+                        out_p.cols,
+                        out_p.slices,
+                        xf if tp else x,
+                        bx * DW,
+                        clock,
+                        None if moe is None else xf,
+                    ),  # fmt: skip
                     clock,
                 )
                 exchange(xf, x, DW, gang)
                 prof.phase(clock, "gate/up")
                 rms_norm(xf, lambda j, i=i: ffn_norm[i, j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
-                st.run(
-                    4,
-                    lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ffx if tp else ff, bx * FW, clock),
-                    clock,
-                )
-                exchange(ffx, ff, FW, gang)
-                prof.phase(clock, "down")
-                quantize(ffx, ffq, sa, amax, F)
-                st.run(
-                    5,
-                    lambda b, rw, rs, k: residual_block(b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, xf if tp else x, bx * DW, clock),
-                    clock,
-                )
-                exchange(xf, x, DW, gang, reload=False)
+                if moe is not None:
+                    experts.route(i, hf)
+                    experts.run(pair, w, xq, sa, part)
+                    experts.run(pair, w + NW, xq, sa, part, at=1)
+                    T.sync_grid()
+                    combine(xf, part, xf, 0, D, top_k)
+                else:
+                    st.run(
+                        4,
+                        lambda b, rw, rs, k: glu_block(b, rw, rs, k, xq, sa, acc, w13.cols, S, gate, ffx if tp else ff, bx * FW, clock),
+                        clock,
+                    )
+                    exchange(ffx, ff, FW, gang)
+                    prof.phase(clock, "down")
+                    quantize(ffx, ffq, sa, amax, F)
+                    st.run(
+                        5,
+                        lambda b, rw, rs, k: residual_block(
+                            b, rw, rs, k, ffq, sa, acc, w2.cols, w2.slices, xf if tp else x, bx * DW, clock
+                        ),
+                        clock,
+                    )
+                    exchange(xf, x, DW, gang, reload=False)
                 prof.stop(clock, prof.TOTAL, 1)
 
             if last:
                 if profile:
                     clock.select("head")
                     prof.start(clock, 1)
-                if not tp:
+                if not tp and moe is None:
                     T.copy(x, xf)
                 rms_norm(xf, lambda j: final_norm[j], hf, sq, s1, D, eps)
                 quantize(hf, xq, sa, amax, D)
@@ -686,7 +801,7 @@ def make_decode(
                         finish_head(cand, tokens, logits, scores, t, n_forced, V, max_tokens)
             elif not tp:
                 if w == 0:
-                    T.copy(x, xv)
+                    T.copy(x if moe is None else xf, xv)
                     T.dma_copy(xv, xs)
                     T.dma_wait()
             if profile:
@@ -709,11 +824,13 @@ def make_decode(
                         )
                     )
 
-    if profile:
-        return decode
-    # Keep the original signatures and cache keys for unprofiled kernels.
-    params = list(decode.params)
-    times = params.pop(len(GANG_ARGS))
-    buffers = {k: v for k, v in decode.buffer_map.items() if not k.same_as(times)}
+    # Keep only the family's arguments, and the original signatures and cache
+    # keys for unprofiled kernels.
+    unused = {"router", "part"} if moe is None else {"ff"}
+    if not profile:
+        unused.add("times")
+    dropped = [k for k, v in decode.buffer_map.items() if v.name in unused]
+    params = [p for p in decode.params if not any(p.same_as(k) for k in dropped)]
+    buffers = {k: v for k, v in decode.buffer_map.items() if v.name not in unused}
     decode = type(decode)(params, decode.body, decode.ret_type, buffers, decode.attrs)
     return decode if tp else decode.specialize({decode.params[-5]: 0})

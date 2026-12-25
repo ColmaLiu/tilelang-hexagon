@@ -1,4 +1,4 @@
-"""The mixture-of-experts FFN of the Q4 decode (LFM2-MoE): routing and the expert phase.
+"""The mixture-of-experts FFN of the Q4 decode (LFM2-MoE, Qwen3-MoE): routing and the expert phase.
 
 Every worker routes the token itself. All of them compute the same routes
 from the same data, so they exchange nothing:
@@ -15,12 +15,20 @@ from the same data, so they exchange nothing:
 - the top k by repeated maxima, the lowest expert first among equal scores;
 - the weights, each selected sigmoid over their sum plus 1e-6.
 
+A softmax router (Qwen3-MoE, built without a bias) takes the top k of the
+logits, and exp(logit - best) in place of the sigmoid. That is the softmax
+up to a factor, which the weights, over the selected ones' sum alone,
+cancel.
+
 Each selection slot's expert then streams in a ``Stream`` of its own, on the
 worker that owns the slot (``Experts.run``): its w1 and w3 blocks, SwiGLU,
 the hidden vector quantized to int16 with the expert's own scale, and its w2
 blocks over the K-slices, whose rows it stores times the routing weight.
 After a grid sync the residual adds the k weighted outputs, summed in top-k
 order (``combine``), the order the prefill sums them in too.
+
+A worker that owns two slots streams both experts in one ``Stream``, so that
+the first one's last blocks submit the second's first ones.
 
 The experts' streams have rings of their own, so the dense stream keeps its
 next blocks in flight in its rings while the experts run: those groups are
@@ -50,6 +58,7 @@ from .stream import Phase, Projection, Stream, gemv_block, quantize
 # The accurate HVX sigmoid, called by name: tl.enable_fast_math turns
 # T.sigmoid into the fast one.
 _SIGMOID = tvm.ir.Op.get("tl.hexagon_sigmoid")
+_EXP = tvm.ir.Op.get("tl.hexagon_exp")
 _MASKED = -3.0e38  # a selected expert's score, below every other
 _NOT_BEST = 3.0e38  # above every expert index
 
@@ -88,6 +97,26 @@ def route(logit, bias, s, score, idx, best, besti, sel, wts, E: int, top_k: int)
         s[0, j] = T.call_intrin("float32", _SIGMOID, logit(j))
     for j in T.Parallel(E):
         score[0, j] = s[0, j] + bias(j)
+    select(s, score, idx, best, besti, sel, wts, E, top_k, 1e-6)
+
+
+@T.macro
+def route_softmax(logit, s, score, idx, best, besti, sel, wts, E: int, top_k: int):
+    """``route`` for a softmax router without a bias: s = exp(logit - best),
+    the top k of the logits, then s[sel] / (sum of s[sel]).
+    weights.moe.route_softmax gives sel and wts bit for bit from the device's
+    own logits and s."""
+    for j in T.Parallel(E):
+        score[0, j] = logit(j)
+    T.reduce_max(score, best, dim=1)
+    for j in T.Parallel(E):
+        s[0, j] = T.call_intrin("float32", _EXP, score[0, j] - best[0])
+    select(s, score, idx, best, besti, sel, wts, E, top_k, None)
+
+
+@T.macro
+def select(s, score, idx, best, besti, sel, wts, E: int, top_k: int, eps: float | None):
+    """The top k of score into sel, and s[sel] over their sum, plus eps unless None, into wts."""
     for k in T.unroll(top_k):
         T.reduce_max(score, best, dim=1)
         # The lowest expert at the maximum.
@@ -100,7 +129,7 @@ def route(logit, bias, s, score, idx, best, besti, sel, wts, E: int, top_k: int)
         wts[k] = s[0, sel[k]]
         for i, j in T.Parallel(1, E):
             score[i, j] = T.if_then_else(j == sel[k], T.float32(_MASKED), score[i, j])
-    total = _sum([wts[k] for k in range(top_k)]) + T.float32(1e-6)
+    total = _sum([wts[k] for k in range(top_k)]) + T.float32(eps) if eps is not None else _sum([wts[k] for k in range(top_k)])
     for k in T.unroll(top_k):
         # Fast math turns an fp32 division into an approximate one, not this
         # form. Rounded to fp32, the fp64 quotient of two floats is their
@@ -158,7 +187,13 @@ class Experts:
     w13 [L·E, 1, 2F, D] and w2 [L·E, S, D, F / S] stack the Q4 experts of the
     L layers, expert e of layer l at l·E + e: w1's rows then w3's, and w2 in S
     K-slices, each with its fp16 scales. router [L, E, D] and bias [L, E] are
-    fp32. Each worker routes; the routes are in ``sel`` and ``wts`` (local).
+    fp32. A bias of None is a softmax router's. Each worker routes; the routes
+    are in ``sel`` and ``wts`` (local).
+
+    ``index`` alone turns a layer and a selection slot into the entry of the
+    stacks. The router's first axis bounds the layers. The stacks can hold
+    fewer entries than all of those layers' experts, when a kernel's layer
+    count is only known at run time.
 
     With `members` 2, the stacks hold one cDSP's half of w1's, w3's and w2's
     rows, those of `rank`. F and D are still the whole sizes.
@@ -169,9 +204,10 @@ class Experts:
         stacked, s13, rows13, cols13 = (int(n) for n in w13.shape)
         stacked2, S, rows2, cols2 = (int(n) for n in w2.shape)
         F = rows13 // 2 * members
-        if tuple(int(n) for n in bias.shape) != (L, E) or stacked != L * E or stacked2 != L * E:
+        if (bias is not None and tuple(int(n) for n in bias.shape) != (L, E)) or stacked != stacked2 or not E <= stacked <= L * E:
             raise ValueError(
-                f"router {router.shape}, bias {bias.shape}, w13 {w13.shape} and w2 {w2.shape} must stack the same {L}x{E} experts"
+                f"router {router.shape}, bias {None if bias is None else bias.shape}, w13 {w13.shape} and w2 {w2.shape} "
+                f"must stack the same experts, at most {L}x{E}"
             )
         if s13 != 1 or cols13 != D or rows2 * members != D or S * cols2 != F:
             raise ValueError(f"w13 must be [L*E, 1, 2F, {D}] and w2 [L*E, S, {D}, F/S]; got {w13.shape} and {w2.shape}")
@@ -180,6 +216,7 @@ class Experts:
         self.p13, self.p2 = Projection(w13, w13_s), Projection(w2, w2_s)
         self.router, self.bias = router, bias
         self.E, self.D, self.F, self.top_k = E, D, F, top_k
+        self.L, self.entries = L, stacked
         self.members, self.rank = members, rank
         # The layer's router, in VTCM all the workers share.
         self.rv = T.alloc_global((E, D), "float32", scope="global.vtcm")
@@ -203,26 +240,36 @@ class Experts:
         # The experts' rings, which every expert Stream of this worker shares.
         self.rings = {}
         self.streams = []
+        self.slots = []
 
     def index(self, layer: int, slot):
         """The stacked index of the expert in selection slot `slot` of the
         stack's layer `layer`, clamped so that DMA lowering can bound it."""
-        return layer * self.E + T.max(0, T.min(self.sel[slot], self.E - 1))
+        e = layer * self.E + T.max(0, T.min(self.sel[slot], self.E - 1))
+        return e if self.entries == self.L * self.E else T.min(e, self.entries - 1)
 
-    def stream(self, layer: int, slot) -> Stream:
-        """The Stream of the expert in slot `slot` (an int, or the worker's
-        index) of the stack's layer `layer`: its w1/w3 blocks, then its w2
-        blocks. Build every one before T.annotate_layout, and run it after
-        ``route``."""
-        e = self.index(layer, slot)
+    def stream(self, layer: int, *slots) -> Stream:
+        """The Stream of the experts in `slots` (ints, or the worker's
+        index), one after another, of the stack's layer `layer`: each one's
+        w1/w3 blocks, then its w2 blocks. Build every one before
+        T.annotate_layout, and run it after ``route``."""
         F, D = self.F // self.members, self.D // self.members
-        st = Stream(
-            [Phase(self.p13, e, 2 * F // BLOCK, lambda b: b % 2 * F + b // 2 * BLOCK), Phase.rows(self.p2, e, 0, D // BLOCK)],
-            DEPTH,
-            rings=self.rings,
-        )
+        phases = []
+        for slot in slots:
+            e = self.index(layer, slot)
+            phases.append(Phase(self.p13, e, 2 * F // BLOCK, lambda b: b % 2 * F + b // 2 * BLOCK))
+            phases.append(Phase.rows(self.p2, e, 0, D // BLOCK))
+        st = Stream(phases, DEPTH, rings=self.rings)
         self.streams.append(st)
+        self.slots.append(slots)
         return st
+
+    def begin(self, layer):
+        """Point every stream at layer `layer`, the index of a loop over the
+        layers, for the loop's body."""
+        for st, slots in zip(self.streams, self.slots, strict=True):
+            for i, phase in enumerate(st.phases):
+                phase.layer = self.index(layer, slots[i // 2])
 
     def layouts(self) -> dict:
         """The layouts of the expert stacks and rings, for T.annotate_layout."""
@@ -245,6 +292,10 @@ class Experts:
         `layer`'s router (``load_router``): sel and wts."""
         router_logits(self.rv, hf, self.logit)
         logit, bias = self.logit, self.bias
+        if bias is None:
+            state = (self.s, self.score, self.idx, self.best, self.besti, self.sel, self.wts)
+            route_softmax(lambda j: logit[0, j], *state, self.E, self.top_k)
+            return
         route(
             lambda j: logit[0, j],
             lambda j: bias[layer, j],
@@ -259,8 +310,8 @@ class Experts:
             self.top_k,
         )
 
-    def run(self, st: Stream, slot, xq, sa, part, clock=None, gang=None):
-        """The expert of `st` (``stream``) on the int16 FFN input (xq, sa):
+    def run(self, st: Stream, slot, xq, sa, part, clock=None, gang=None, at=0):
+        """The expert of `st` (``stream``), its `at`-th, in slot `slot`, on the int16 FFN input (xq, sa):
         w1 and w3, SwiGLU, the hidden vector to int16 with its own scale,
         then w2, its rows times wts[slot] into part[slot, :].
 
@@ -268,22 +319,24 @@ class Experts:
         half of the hidden vector in hidden [1, >= top_k * F], at the slot's
         place, and loads the whole one, whose maximum sets the scale."""
         p2 = self.p2
-        st.prologue()
+        i = 2 * at
+        if at == 0:
+            st.prologue()
         if gang is None:
-            st.run(0, lambda b, rw, rs, k: swiglu_block(b, rw, rs, k, xq, sa, self.acc, self.D, self.gate, self.h), clock)
+            st.run(i, lambda b, rw, rs, k: swiglu_block(b, rw, rs, k, xq, sa, self.acc, self.D, self.gate, self.h), clock)
         else:
             hidden, control, w = gang
             F, half = self.F, self.F // self.members
             st.run(
-                0,
+                i,
                 lambda b, rw, rs, k: swiglu_block(b, rw, rs, k, xq, sa, self.acc, self.D, self.gate, self.h, self.rank * half),
                 clock,
                 lambda: _publish_hidden(self.h, hidden, slot * F, self.rank * half, half),
             )
-            gather(hidden, slot * F, F, self.h, control, w, st.newer(0))
+            gather(hidden, slot * F, F, self.h, control, w, st.newer(i))
         quantize(self.h, self.hq, self.sh, self.amax, self.F)
         st.run(
-            1,
+            i + 1,
             lambda b, rw, rs, k: weighted_rows(b, rw, rs, k, self.hq, self.sh, self.acc, p2.cols, p2.slices, part, slot, self.wts[slot]),
             clock,
         )

@@ -10,11 +10,12 @@ DEPTH = 3  # blocks in flight per worker
 
 
 @T.macro
-def residual_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, x, row0, clock=None):
+def residual_block(b, rw, rs, k, xq, sa, acc, cols: int, slices: int, x, row0, clock=None, src=None):
     """Block b: rows row0 + (b // slices) * BLOCK, slice b % slices of the input;
-    after the last slice, the rows' sums are added to the residual x."""
+    after the last slice, the rows' sums are added to the residual x. With
+    `src`, a copy of the residual, they are added to src's rows into x."""
     gemv_block(xq, sa, rw, rs, k, acc, (b % slices) * cols, cols, GROUP, b % slices == 0, clock)
     if b % slices == slices - 1:
         r0 = row0 + b // slices * BLOCK
         for j in T.Parallel(BLOCK):
-            x[0, r0 + j] = x[0, r0 + j] + acc[0, j]
+            x[0, r0 + j] = (x if src is None else src)[0, r0 + j] + acc[0, j]
