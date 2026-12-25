@@ -18,7 +18,9 @@ meets three times: after attention, out_proj and the experts. Then each
 worker adds the weighted outputs to the whole residual, in its own copy
 (xf), and the next out_proj writes its rows of x from that copy. The query
 heads can be wider together than the model, as in the 30B, whose out_proj
-has two K slices.
+has two K slices. With ``slots``, the experts are in a record pool
+(common/moe.py). Stages of different layers share a kernel, so the record of
+the stage's first expert is an argument.
 """
 
 from dataclasses import replace
@@ -58,15 +60,18 @@ class Args(NamedTuple):
     buffers: tuple
 
 
-def kernel_args(c: Config) -> Args:
+def kernel_args(c: Config, pool: bool = False) -> Args:
     """A Qwen3-MoE stage takes the expert stacks in the dense FFN's place, the
-    routers, and the experts' weighted outputs (part) for the hidden units."""
+    routers, and the experts' weighted outputs (part) for the hidden units.
+    With a `pool` of experts, the stacks are its slots, not a stage's slice,
+    and its control buffer is the last argument."""
     if not c.is_moe:
         return Args(STACKS, BUNDLE_ARGS, LAYER_ARGS, BUFFER_ARGS)
     stacks = projection_args(MOE_PROJECTIONS) + ("op_norm", "ffn_norm", "q_norm", "k_norm", "moe.router")
     names = (*stacks, *BUNDLE_ARGS[len(STACKS) :])
     rest = tuple("part" if name == "ff" else name for name in BUFFER_ARGS[len(BUNDLE_ARGS) :])
-    return Args(stacks, names, (*stacks, "kv_k", "kv_v"), names + rest)
+    layer = tuple(name for name in stacks if not (pool and entries_per_layer(c, name) > 1))
+    return Args(stacks, names, (*layer, "kv_k", "kv_v"), names + rest + (("pool",) if pool else ()))
 
 
 def entries_per_layer(c: Config, name: str) -> int:
@@ -86,25 +91,28 @@ def expert_layers(shape, c: Config) -> int:
     return (2**31 - 1) // ((codes + prod(scale_shape((1, *shape[1:]))) * 2) * c.moe.experts)
 
 
-def lower_stage(func, target="hexagon", c: Config | None = None):
+def lower_stage(func, target="hexagon", c: Config | None = None, pool: bool = False):
     """Lower a role once for Session.of_lowered.
 
     Panel and Crouton layouts need static bounds. Only the outer axis
     varies, so changing its extent leaves every stride intact. Register
     the one-layer minimum with Session. The stage binder checks the full
     spans for each invocation, including unequal stages sharing a role.
-    A Qwen3-MoE kernel needs its config `c`.
+    A Qwen3-MoE kernel needs its config `c`. With a `pool`, the number
+    of slots varies too, and one is registered.
     """
     from tilelang.hexagon.runtime.session import lower_kernels
 
     ((name, src, params, out),) = lower_kernels([(func, [])], target)
     limit = params[0].shape[0]
-    args = kernel_args(c) if c is not None else Args(STACKS, BUNDLE_ARGS, LAYER_ARGS, BUFFER_ARGS)
+    args = kernel_args(c, pool) if c is not None else Args(STACKS, BUNDLE_ARGS, LAYER_ARGS, BUFFER_ARGS)
     for i, key in enumerate(args.buffers):
         if key in args.layer:
             n, *rest = params[i].shape
             per = entries_per_layer(c, key) if c is not None else 1
             params[i] = replace(params[i], shape=[per if per > 1 else n // limit, *rest])
+        elif pool and entries_per_layer(c, key) > 1:
+            params[i] = replace(params[i], shape=[1, *params[i].shape[1:]])
     return name, src, params, out
 
 
@@ -455,17 +463,22 @@ def make_decode(
     tensor_parallel: bool = False,
     profile: bool = False,
     streamed_kv: bool = False,
+    slots: int | None = None,
 ):
     """One Qwen3 step. shapes describes the unsplit bundle from quantize.py.
 
     The caller checks the prompt IDs and position bounds, supplies a token
     slot for each step and starts each stage at the same absolute position.
+    With `slots`, a Qwen3-MoE's experts are in a record pool of at most that
+    many slots, so that one kernel serves pools of all sizes.
     """
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
     profile = prof.enabled(profile, tp)
     if c.is_moe and (profile or streamed_kv):
         raise ValueError("the Qwen3-MoE decode has no profile and no streamed KV")
+    if slots is not None and (not c.is_moe or slots < c.moe.top_k):
+        raise ValueError(f"a pool of experts needs a Qwen3-MoE and a slot for each selected expert, got {slots}")
     sh = stage_shapes(c, shapes, layers, tensor_parallel=tp)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError("Qwen3 needs a positive token capacity and 256-aligned context up to 40960")
@@ -489,7 +502,7 @@ def make_decode(
     stacks = kernel_args(c).stacks
     moe = c.moe
     limit = (2**31 - 1) // max(kv_heads * max_pos * HD * 2, *(prod(sh[k][1:]) for k in stacks if not k.startswith("moe.w")))
-    if moe is not None:
+    if moe is not None and slots is None:
         most = expert_layers(sh["moe.w13"], c)
         if len(layers) > most:
             raise ValueError(f"the experts of a Qwen3-MoE stage's {len(layers)} layers exceed one buffer, which holds {most} layers")
@@ -497,7 +510,8 @@ def make_decode(
     if len(layers) > limit:
         raise ValueError(f"Qwen3 stage exceeds {limit} addressable layers")
     for name in stacks:
-        sh[name] = (limit * entries_per_layer(c, name), *sh[name][1:])
+        per = entries_per_layer(c, name)
+        sh[name] = (limit * per if per == 1 or slots is None else slots, *sh[name][1:])
     # The experts take the dense FFN's place among the arguments.
     w13_key, w2_key = ("ffn.w13", "ffn.w2") if moe is None else ("moe.w13", "moe.w2")
     top_k = moe.top_k if moe is not None else 1
@@ -539,8 +553,11 @@ def make_decode(
         # Gangs hand the residual on in x. Bind their control page here.
         xs: T.Tensor((1024,) if tp else (1, D), "int32" if tp else "float32"),
         times: T.Tensor(prof.shape(max_tokens, nw), "int64"),
+        # Its control page. The kernel only passes its address on.
+        pool: T.Tensor((32,), "int32"),
         rank: T.int32,
         count: T.int32,
+        first_record: T.int32,
         pos0: T.int32,
         n_forced: T.int32,
         t: T.int32,
@@ -609,7 +626,8 @@ def make_decode(
             st = LayerStream(phases, n_layers, Phase.rows(head, 0, w * VW, VW // HEAD_BLOCK) if last else None)
             layouts = st.layouts()
             if moe is not None:
-                experts = Experts(w13_w, w13_s, w2_w, w2_s, router, None, top_k)
+                records = (pool, first_record) if slots is not None else None
+                experts = Experts(w13_w, w13_s, w2_w, w2_s, router, None, top_k, pool=records)
                 # Best first: every worker's first expert is among the top NW.
                 pair = experts.stream(0, w, w + NW)
                 layouts = {**layouts, **experts.layouts()}
@@ -745,6 +763,8 @@ def make_decode(
                 quantize(hf, xq, sa, amax, D)
                 if moe is not None:
                     experts.route(i, hf)
+                    if slots is not None:
+                        experts.request(i, w)
                     experts.run(pair, w, xq, sa, part)
                     experts.run(pair, w + NW, xq, sa, part, at=1)
                     T.sync_grid()
@@ -829,8 +849,10 @@ def make_decode(
     unused = {"router", "part"} if moe is None else {"ff"}
     if not profile:
         unused.add("times")
+    if slots is None:
+        unused |= {"pool", "first_record"}
     dropped = [k for k, v in decode.buffer_map.items() if v.name in unused]
-    params = [p for p in decode.params if not any(p.same_as(k) for k in dropped)]
+    params = [p for p in decode.params if p.name not in unused and not any(p.same_as(k) for k in dropped)]
     buffers = {k: v for k, v in decode.buffer_map.items() if v.name not in unused}
     decode = type(decode)(params, decode.body, decode.ret_type, buffers, decode.attrs)
-    return decode if tp else decode.specialize({decode.params[-5]: 0})
+    return decode if tp else decode.specialize({decode.params[-5 if slots is None else -6]: 0})

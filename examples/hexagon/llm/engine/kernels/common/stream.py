@@ -123,6 +123,8 @@ class Phase:
     blocks: int
     row: Callable
     slice: Callable = lambda b: 0
+    # Called just before block 0 is submitted: it waits for the weights.
+    ready: Callable | None = None
 
     @classmethod
     def rows(cls, proj: Projection, layer: int, row0, blocks: int) -> Phase:
@@ -219,6 +221,8 @@ class Stream:
 
     def _submit(self, i: int, b: int, round_=None):
         ph = self.phases[i]
+        if b == 0 and ph.ready is not None:
+            ph.ready()
         ph.proj.submit(self.rings[self._key(ph)], ph.layer, ph.slice(b), ph.row(b), (self._base(i, round_) + b) % self.depth)
 
     def _pending(self, item: int, in_flight: int) -> int:
