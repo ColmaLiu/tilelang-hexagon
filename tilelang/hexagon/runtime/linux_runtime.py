@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from .tensor import pack_buffer, unpack_buffer
 
 from .env import current_environment
-from .device import DEVICE_LOCK, AdbConnection, HexagonConnectionError, _DEFAULT_ADSP_DIRS
+from .device import DEVICE_LOCK, AdbConnection, DSP_LIBRARY_DIRS, DSP_LIBRARY_VARIABLES, HexagonConnectionError
 from .config import device_serial, domain_id, remote_dir, ssh_host, ssh_transfer_timeout
 
 
@@ -233,15 +233,7 @@ class LinuxConnection(AdbConnection):
 
     def _host_command(self, exe_remote_path, args, adsp_library_path=None):
         exe_dir = os.path.dirname(exe_remote_path)
-        adsp_dirs = [
-            self.workdir,
-            exe_dir,
-            "/vendor/dsp/cdsp",
-            "/vendor/dsp/cdsp1",
-            "/usr/share/fastrpc",
-            "/usr/lib/rfsa/adsp",
-            *_DEFAULT_ADSP_DIRS,
-        ]
+        adsp_dirs = [self.workdir, exe_dir, *DSP_LIBRARY_DIRS["linux"]]
         configured = self._transport_env.get("TILELANG_HEXAGON_DSP_LIBRARY_PATH")
         if configured is not None:
             adsp_dirs = [self.workdir, exe_dir, *filter(None, configured.split(";"))]
@@ -250,9 +242,8 @@ class LinuxConnection(AdbConnection):
         return (
             f"cd {shlex.quote(exe_dir)} && chmod 755 {shlex.quote(exe_remote_path)} && "
             f"exec env LD_LIBRARY_PATH={shlex.quote(exe_dir)} "
-            f"ADSP_LIBRARY_PATH={shlex.quote(adsp)} CDSP_LIBRARY_PATH={shlex.quote(adsp)} "
-            f"CDSP1_LIBRARY_PATH={shlex.quote(adsp)} "
-            f"{shlex.quote(exe_remote_path)} {argstr}"
+            + "".join(f"{name}={shlex.quote(adsp)} " for name in DSP_LIBRARY_VARIABLES["linux"])
+            + f"{shlex.quote(exe_remote_path)} {argstr}"
         )
 
 

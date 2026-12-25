@@ -179,8 +179,8 @@ int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
   by_fd(fd)->mapped[i] = 0;
   return 0;
 }
+static int opened, closed; // of this session, an embedded agent can have more
 int seq_test_open(const char *uri, remote_handle64 *h) {
-  static int opened;
   if (getenv("TL_TEST_FAIL_OPEN") &&
       opened == atoi(getenv("TL_TEST_FAIL_OPEN")))
     return AEE_EBADPARM;
@@ -204,6 +204,8 @@ int seq_test_close(remote_handle64 h) {
     if (getenv("TL_TEST_IOVA_NO_MAP") || getenv("TL_TEST_IOVA_RETIRE"))
       assert(b->held && memory[i].mapped[h] && !memory[i].recycle[h]);
   }
+  if (++closed == opened)
+    opened = closed = 0;
   return getenv("TL_TEST_CLOSE_ERROR") ? 0x1005 : 0;
 }
 int seq_test_release(remote_handle64 h, int32_t fd) {

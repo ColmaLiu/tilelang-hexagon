@@ -36,6 +36,7 @@ from itertools import islice
 from typing import NamedTuple
 
 from . import sequence, session
+from .client import Executable, build_executable
 from .config import hlos
 from .sequence import Run, SequenceResult, SequenceTiming
 from .session import DeviceBuffer, Param, PipelineResult, Session
@@ -553,12 +554,18 @@ class OfflineSession(Session):
         self._views[name] = {"name": name, "buffer": buffer.id, "offset": buffer.offset, "size": buffer.nbytes}
         self._pinned.setdefault(buffer.id, f"view {name!r}")
 
-    def write_package(self, path, *, user: Mapping | None = None, overwrite: bool = False) -> None:
+    def write_package(
+        self, path, *, user: Mapping | None = None, overwrite: bool = False, executable: bool | Executable = False, verbose: bool = False
+    ) -> None:
         """Write the package directory ``path``, which appears complete or not at all.
 
         ``user`` is the caller's own part of the manifest: dicts, lists,
         strings, integers and booleans. An existing directory must be empty,
         or hold a package that ``overwrite=True`` replaces.
+
+        ``executable=True`` builds the command-line tool ``tl_package`` for the
+        package's device and adds it. An :class:`~.client.Executable` builds
+        other sources against the same client.
         """
         skel = os.path.basename(self._artifacts.dsp_skel)
         requests = bytearray(self._requests)
@@ -589,10 +596,19 @@ class OfflineSession(Session):
         }
         if not isinstance(manifest["user"], dict):
             raise ValueError("user must be a dict")
+        if executable is True:
+            executable = Executable()
+        if executable:
+            if not isinstance(executable, Executable):
+                raise TypeError("executable must be a bool or an Executable")
+            if executable.name in (MANIFEST, SETUP, REQUESTS, skel):
+                raise ValueError(f"the package has another file named {executable.name}")
+            manifest["executable"] = executable.name
         _check_json(manifest, "manifest")
         # Follow a symbolic link, so that the directory it names is replaced.
         path = os.path.realpath(path)
         _check_destination(path, overwrite)
+        program = self._build_executable(executable, verbose) if executable else None
         os.makedirs(os.path.dirname(path), exist_ok=True)
         staging = tempfile.mkdtemp(prefix=f".{os.path.basename(path)}.", dir=os.path.dirname(path))
         try:
@@ -608,6 +624,9 @@ class OfflineSession(Session):
             else:
                 open(os.path.join(new, SETUP), "wb").close()
             shutil.copyfile(self._artifacts.dsp_skel, os.path.join(new, skel))
+            if program:
+                shutil.copyfile(program, os.path.join(new, executable.name))
+                os.chmod(os.path.join(new, executable.name), 0o755)
             if os.path.isdir(path):
                 os.rename(path, old)
             try:
@@ -618,6 +637,14 @@ class OfflineSession(Session):
                 raise
         finally:
             shutil.rmtree(staging, ignore_errors=True)
+
+    def _build_executable(self, executable: Executable, verbose: bool) -> str:
+        if hlos() != self._hlos:
+            raise RuntimeError(f"the session was opened for {self._hlos}, TILELANG_HEXAGON_HLOS is now {hlos()}")
+        workdir = os.path.join(tempfile.mkdtemp(prefix="client_", dir=self._workdir), "project")
+        return build_executable(
+            executable, self._workdir, workdir, self._iface, sdk=self._sdk, arch=self._dsp_arch, hlos=self._hlos, verbose=verbose
+        )
 
 
 def _check_destination(path: str, overwrite: bool) -> None:
@@ -688,8 +715,9 @@ def load_package(path) -> Package:
     for data in manifest["data"]:
         if os.path.getsize(os.path.join(path, data["name"])) != data["size"]:
             raise ValueError(f"{path}: {data['name']} does not have {data['size']} bytes")
-    if not os.path.isfile(os.path.join(path, manifest["skel"])):
-        raise ValueError(f"{path}: {manifest['skel']} is missing")
+    for name in (manifest["skel"], *([manifest["executable"]] if "executable" in manifest else [])):
+        if not os.path.isfile(os.path.join(path, name)):
+            raise ValueError(f"{path}: {name} is missing")
     with open(os.path.join(path, REQUESTS), "rb") as f:
         package = Package(path, manifest, f.read(), {})
     for record in manifest["setup"]:

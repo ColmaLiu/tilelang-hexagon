@@ -111,6 +111,8 @@ _WORD, _WHEN, _UNLESS = 7, 8, 9  # resident int32, optional final guard triple
 _MAX_SCHEDULE_WORDS = 1 << 18
 _TURN_TIMEOUT = 253  # timed out waiting for a turn, dependency or ring space
 _STREAM_ERROR = 254  # mapping state unsafe, retire the session
+# tl_agent_serve's own statuses, past main's.
+AGENT_IN_USE, AGENT_UNUSABLE = 3, 4
 _DEFAULT_STREAMED_BUDGET = 512 << 20
 
 # A pipeline's turn word (the skel's tl_turn_wait): a stage that fails leaves
@@ -566,7 +568,10 @@ AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, i
 
 def gen_agent(iface: str, kernels=()) -> str:
     """The agent owns the DSP processes, rpcmem buffers and a TCP socket
-    (reached through the transport's loopback tunnel) for host operations."""
+    (reached through the transport's loopback tunnel) for host operations.
+
+    Compiled with ``TL_AGENT_EMBEDDED`` it has no ``main``. It then serves a
+    client in its own process through ``tl_agent_serve`` (session_client.c)."""
     return f"""// Auto-generated agent of a tilelang Hexagon session.
 #include <AEEStdErr.h>
 #include <remote.h>
@@ -750,6 +755,22 @@ struct launch_gate {{
   int remaining, count, iova_error, expired, cli, disconnected;
   struct timespec start;
 }};
+
+// The driver kept a call or a thread. Never free a schedule or a buffer
+// underneath it. The agent program exits. In a client's process this thread
+// stays instead, with the gate, and the client sees EOF.
+#ifdef TL_AGENT_EMBEDDED
+static void abandon_calls(int cli) {{
+  shutdown(cli, SHUT_RDWR);
+  for (;;) pause();
+}}
+#else
+static void abandon_calls(int cli) {{
+  (void)cli;
+  _exit(124);
+}}
+#endif
+
 struct stage {{
   int32_t kernel, process, n, steps, index, stages;
   int32_t* args;
@@ -817,9 +838,8 @@ static void guard_callers(struct stage* st) {{
   gate->expired = 1;
   abort_pipeline(st, gate->count);
   if (wait_callers(gate, gate->start, st->deadline_ms - 1000)) {{
-    // Never free a schedule or a buffer underneath a stuck driver.
     fprintf(stderr, "FastRPC did not return after abort, DSP state unknown\\n");
-    _exit(124);
+    abandon_calls(gate->cli);
   }}
 }}
 
@@ -897,11 +917,10 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     gate.count = count;
     gate.cli = cli;
     int direct = service_needed && count == 1;
-    st[0].gate = &gate;
+    for (int i = 0; i < count; ++i) st[i].gate = &gate;  // before any thread reads one
     int servicing = service_needed && ok && pthread_create(&service, NULL, dynamic ? run_dynamic : run_iova, st) == 0;
     if (service_needed && !servicing) ok = 0;
     for (; ok && started < count; ++started) {{
-      st[started].gate = &gate;
       if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
     }}
     gate.run = ok && started == count;
@@ -911,8 +930,8 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     if (guarded && gate.run && !direct) guard_callers(st);
     pthread_mutex_unlock(&gate.mutex);
     if (direct && gate.run) run_stage(st);
-    for (int i = 0; i < started; ++i) if (pthread_join(threads[i], 0)) _exit(124);
-    if (servicing && pthread_join(service, 0)) _exit(124);
+    for (int i = 0; i < started; ++i) if (pthread_join(threads[i], 0)) abandon_calls(cli);
+    if (servicing && pthread_join(service, 0)) abandon_calls(cli);
   }}
   if (guarded) pthread_cond_destroy(&gate.done);
   pthread_mutex_destroy(&gate.mutex);
@@ -1325,47 +1344,25 @@ static int serve(int cli, unsigned char op, int* running) {{
   return 1;
 }}
 
-static int serve_session(int port, int connect_timeout_ms) {{
-  int srv = socket(AF_INET, SOCK_STREAM, 0);
-  int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons((unsigned short)port);
-  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {{ perror("bind"); close(srv); return 2; }}
-  socklen_t len = sizeof(addr);
-  getsockname(srv, (struct sockaddr*)&addr, &len);
-  listen(srv, 1);
-  printf("AGENT_READY port=%d\\n", ntohs(addr.sin_port)); fflush(stdout);
-  // One control connection owns this Session. Its EOF also handles legacy
-  // adbd, which may keep the shell's stdin open after the host disappears.
-  // During a dynamic call the service thread also watches for EOF.
-  struct pollfd incoming = {{srv, POLLIN, 0}};
-  int cli = poll(&incoming, 1, connect_timeout_ms) > 0 && (incoming.revents & POLLIN) ? accept(srv, 0, 0) : -1;
-  close(srv);
-  if (cli >= 0) {{
-    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
-    int running = 1;
-    for (;;) {{
-      unsigned char op;
-      if (read_full(cli, &op, 1) || serve(cli, op, &running)) break;
-    }}
-    close(cli);
+// Serve one client until it disconnects or shuts the session down.
+static void serve_connection(int cli) {{
+  int running = 1;
+  for (;;) {{
+    unsigned char op;
+    if (read_full(cli, &op, 1) || serve(cli, op, &running)) break;
   }}
-  return 0;
+  close(cli);
 }}
 
-int main(int argc, char** argv) {{
-  configure_service();
-  // A lost release acknowledgement must still reach the PD close loop.
-  signal(SIGPIPE, SIG_IGN);
-  // The port to listen on, 0 for one the kernel picks, which it reports.
-  int port = argc > 1 ? atoi(argv[1]) : 0;
-  int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
-  if (connect_timeout_ms <= 0 || configure_processes(argc > 2 ? atoi(argv[2]) : 1, argc > 3 ? argv[3] : 0))
-    return 1;
-  int opened = 0, result = 1;
-  while (opened < g_processes && !open_process(opened)) ++opened;
-  if (opened == g_processes && (g_processes == 1 || g_multiple_domains || open_turn() == 0))
-    result = serve_session(port, connect_timeout_ms);
+// Open every process, and the turn word they share. 0 when all are open.
+static int open_session(int* opened) {{
+  *opened = 0;
+  while (*opened < g_processes && !open_process(*opened)) ++*opened;
+  return *opened == g_processes && (g_processes == 1 || g_multiple_domains || open_turn() == 0) ? 0 : 1;
+}}
+
+// Release everything, also after an open that failed. Returns the exit status.
+static int close_session(int opened, int result) {{
   for (int i = 0; i < MAX_BUFFERS; ++i)
     if (free_buffer(i)) result = 1;
   if (g_inputs) rpcmem_free(g_inputs);
@@ -1388,6 +1385,104 @@ int main(int argc, char** argv) {{
   }}
   return close_status ? 1 : result;
 }}
+
+#ifdef TL_AGENT_EMBEDDED
+// The state above holds one session. A clean close allows another, storage
+// that could not be released does not: only process exit reclaims it.
+static int g_embedded;  // 0 free, 1 open, 2 unusable
+
+// Opens the processes and serves requests on the connected fd until it closes
+// or a shutdown. Closes fd in every case. Returns main's status, or
+// {AGENT_IN_USE} while another session is open, {AGENT_UNUSABLE} after one that did not close cleanly.
+int tl_agent_serve(int fd, int processes, const char* domains) {{
+  int unused = 0;
+  if (!__atomic_compare_exchange_n(&g_embedded, &unused, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {{
+    close(fd);
+    return unused == 1 ? {AGENT_IN_USE} : {AGENT_UNUSABLE};
+  }}
+  // The caller keeps its signal dispositions. Block signals on this thread and
+  // the ones it starts: the caller's handlers must not interrupt a transfer,
+  // and writing to a client that left must not raise SIGPIPE.
+  sigset_t blocked, previous, pending;
+  sigfillset(&blocked);
+  const int faults[] = {{SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT, SIGSYS}};
+  for (unsigned i = 0; i < sizeof(faults) / sizeof(*faults); ++i) sigdelset(&blocked, faults[i]);
+  pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+  sigpending(&pending);
+  int had_sigpipe = sigismember(&pending, SIGPIPE);
+  memset(g_handles, 0, sizeof(g_handles));
+  memset(g_domains, 0, sizeof(g_domains));
+  memset(g_placement, 0, sizeof(g_placement));
+  memset(g_buffers, 0, sizeof(g_buffers));
+  g_processes = g_multiple_domains = 0;
+  g_turn = g_inputs = g_outputs = 0;
+  g_turn_fd = -1;
+  g_turn_mapped = 0;
+  g_inputs_size = g_outputs_size = 0;
+  g_last_run_ns = 0;
+  configure_service();
+  int opened = 0, result = 1;
+  if (configure_processes(processes, domains)) {{
+    close(fd);
+    __atomic_store_n(&g_embedded, 0, __ATOMIC_RELEASE);
+  }} else {{
+    int failed = open_session(&opened);
+    if (failed) close(fd);  // before a slow teardown, the client is waiting
+    else serve_connection(fd);
+    // A failed open is not a failed release.
+    int status = close_session(opened, 0);
+    result = failed || status;
+    __atomic_store_n(&g_embedded, status ? 2 : 0, __ATOMIC_RELEASE);
+  }}
+  sigpending(&pending);
+  if (!had_sigpipe && sigismember(&pending, SIGPIPE)) {{
+    // Discard ours before the caller's mask returns.
+    sigset_t sigpipe;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    sigtimedwait(&sigpipe, NULL, &(const struct timespec){{0, 0}});
+  }}
+  pthread_sigmask(SIG_SETMASK, &previous, NULL);
+  return result;
+}}
+#else
+static int serve_session(int port, int connect_timeout_ms) {{
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons((unsigned short)port);
+  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {{ perror("bind"); close(srv); return 2; }}
+  socklen_t len = sizeof(addr);
+  getsockname(srv, (struct sockaddr*)&addr, &len);
+  listen(srv, 1);
+  printf("AGENT_READY port=%d\\n", ntohs(addr.sin_port)); fflush(stdout);
+  // One control connection owns this Session. Its EOF also handles legacy
+  // adbd, which may keep the shell's stdin open after the host disappears.
+  // During a dynamic call the service thread also watches for EOF.
+  struct pollfd incoming = {{srv, POLLIN, 0}};
+  int cli = poll(&incoming, 1, connect_timeout_ms) > 0 && (incoming.revents & POLLIN) ? accept(srv, 0, 0) : -1;
+  close(srv);
+  if (cli >= 0) {{
+    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+    serve_connection(cli);
+  }}
+  return 0;
+}}
+
+int main(int argc, char** argv) {{
+  configure_service();
+  // A lost release acknowledgement must still reach the PD close loop.
+  signal(SIGPIPE, SIG_IGN);
+  // The port to listen on, 0 for one the kernel picks, which it reports.
+  int port = argc > 1 ? atoi(argv[1]) : 0;
+  int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
+  if (connect_timeout_ms <= 0 || configure_processes(argc > 2 ? atoi(argv[2]) : 1, argc > 3 ? argv[3] : 0))
+    return 1;
+  int opened, result = 1;
+  if (!open_session(&opened)) result = serve_session(port, connect_timeout_ms);
+  return close_session(opened, result);
+}}
+#endif
 """
 
 
@@ -1954,7 +2049,7 @@ class Session:
             isolate_imports=isolate_imports,
         )
         sdk = (sdk or (HexagonSDK(dsp_arch=dsp_arch) if dsp_arch else HexagonSDK())).validate()
-        self._iface, self._dsp_arch = iface, dsp_arch or sdk.dsp_arch
+        self._sdk, self._iface, self._dsp_arch = sdk, iface, dsp_arch or sdk.dsp_arch
         self._recycle_iova = iova.needs_recycling(self._dsp_arch)
         self._artifacts = build_cmake_fastrpc(project, iface, sdk=sdk, dsp_arch=dsp_arch, verbose=verbose)
         self.kernels = [SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(lowered)]

@@ -930,9 +930,8 @@ all buffers.
 
 `tilelang.hexagon.runtime.package.OfflineSession` takes a Session's
 arguments and builds the same skel, but contacts no device. It records the
-work instead, and `write_package` stores it in a directory from which a
-client can repeat it without Python. The C client that runs a package on the
-device comes separately.
+work instead, and `write_package` stores it in a directory from which the
+C client below repeats it on the device, without Python.
 
 ```python
 from tilelang.hexagon.runtime.package import FileSpec, OfflineSession, Param, load_package
@@ -975,6 +974,62 @@ wire = load_package("model.package").programs["decode"].encode(first=0, steps=16
   without control characters, 64-bit integers and booleans. `requests.bin`
   holds the request bytes, and the skel keeps its own name. The directory is
   written aside and renamed into place.
+
+#### Running a package on the device
+
+`write_package(..., executable=True)` also builds `tl_package` for the
+package's device, with the toolchain of the Session's agent, and stores it in
+the package. Copy the directory and the declared files to the device, then
+
+```bash
+./tl_package . --write state=in.bin --run decode first=0 steps=16 --events --read state=out.bin
+```
+
+opens the DSP, replays the setup and does the operations in order. `--file
+name=path` gives another path for a declared file, `--repeat N`, `--time`,
+`--cancel STEP` and `--ping N` measure. `tl_package` without arguments lists
+them all. It exits with 0 only when every operation succeeded.
+
+Applications use the same client through `session_client.h`, from C or C++:
+
+```c
+#include "session_client.h"
+
+char error[1024];
+tl_session* s = tl_session_open("model.package", NULL, error, sizeof(error));
+tl_param params[] = {tl_param_integer("first", 0), tl_param_integer("steps", 16)};
+tl_program_result result;
+if (tl_program_run(s, "decode", params, 2, on_event, user, &result))
+  fprintf(stderr, "%s\n", tl_session_error(s));
+tl_view_read(s, "state", 0, data, sizeof(data));
+tl_session_close(s, error, sizeof(error));
+```
+
+`Executable(name, sources, include_dirs)` from `tilelang.hexagon.runtime.client`,
+passed as `executable=`, builds an application's sources, with its own `main`,
+in place of the tool. The C++ runtime is linked statically. The program holds
+the package's agent, so it runs that package, or one exported again from the
+same kernels.
+
+- **Open.** Everything in the manifest is checked before the DSP opens: the
+  sizes of all files, every request against its record, and every buffer
+  range. Each step of the setup must then give the recorded result, otherwise
+  the error names the step and both values. The agent runs on a thread of the
+  process. `tl_session_open` sets the DSP library path variables with
+  `setenv`, so call it before other threads read the environment.
+- **Errors.** `TL_SESSION_FAILED` and `TL_SESSION_INVALID` leave the session
+  usable. `TL_SESSION_BROKEN` means that the DSP state is unknown, as when a
+  live Session closes itself. Later calls then return it at once, and only
+  `tl_session_close` is left. The client never exits the process.
+- **Cancel.** A nonzero return of the event callback, or `tl_session_cancel`
+  from any thread or a signal handler, asks the running dynamic pipeline to
+  stop after its current step. A request made while none runs, or after its
+  last reply, does nothing, and none reaches a later call. Static pipelines,
+  sequences and kernel calls run to their end.
+- **Close.** One session is open per process at a time. Another can be opened
+  after a clean close, not after one that could not release DSP memory. When
+  the driver does not return within ten seconds, the close gives up and leaves
+  the agent's thread to the process exit.
 
 ### Gang stages and overlapped steps on SA8650
 
