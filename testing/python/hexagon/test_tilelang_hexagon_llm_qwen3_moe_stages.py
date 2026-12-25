@@ -102,12 +102,9 @@ def test_bindings(model, host_session, options):
             named = dict(zip(args.buffers, buffers, strict=True))
             for param, (name, buf) in zip(d.session.kernels[st.kernel].plans, named.items()):
                 assert buf.nbytes == param.nbytes * (count if name in args.layer else 1), name
-            with open(model, "rb") as f:
-                for name in args.stacks:
-                    t = h["tensors"][name]
-                    entry = t["nbytes"] // d.c.layers
-                    f.seek(h["data_offset"] + t["offset"] + st.layers.start * entry)
-                    assert named[name].read() == f.read(count * entry), name
+            for name in args.stacks:
+                entry = h["tensors"][name]["nbytes"] // d.c.layers
+                assert named[name].read() == bundle._read_bytes(model, h, name, st.layers.start * entry, count * entry), name
         # The host session's stand-in for a step: a prompt runs through the decode.
         d.prefill([5, 8, 1])
         assert d.session.calls == [(0, 3)] and d.conv_states().numel() == 0

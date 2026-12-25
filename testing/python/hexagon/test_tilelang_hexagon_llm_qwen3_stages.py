@@ -70,6 +70,9 @@ class HostSession(runtime.Session):
             f.seek(start)
             return f.readinto(memoryview(self.storage[bid])[offset : offset + nbytes])
 
+    def _load_strided(self, bid, offset, nbytes, path, start, piece, stride):
+        return sum(self._load(bid, offset + i * piece, piece, path, start + i * stride) for i in range(nbytes // piece))
+
     def pipeline(self, calls, steps, *, dynamic=False, on_event=None, control=None):
         _, groups, _ = self._pipeline_plan(calls)
         for p, local in groups.items():

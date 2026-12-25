@@ -4,6 +4,7 @@
     python quantize.py --model Qwen3-8B-dir --calib train.txt --samples 32 --out qwen3-gptq.bundle
     python quantize.py --model LiquidAI-LFM2-1.2B-dir --out lfm2.bundle
     python quantize.py --model LiquidAI-LFM2-8B-A1B-dir --rtn --out lfm2-8b-a1b.bundle
+    python quantize.py --model LiquidAI-LFM2-8B-A1B-dir --rtn --expert-records --out lfm2-8b-a1b-records.bundle
     python quantize.py --model ... --eval lfm2.bundle --text wikitext2_test.txt
 
 RTN reads one layer at a time, with symmetric 4-bit codes and one fp16
@@ -66,6 +67,11 @@ def main():
     p.add_argument("--out", help="write the bundle here")
     p.add_argument("--rtn", action="store_true", help="round to nearest, 4-bit groups of 64 and 8-bit embedding and head")
     p.add_argument("--partial", action="store_true", help="with --rtn: pack the shards that are present, and continue at the next run")
+    p.add_argument(
+        "--expert-records",
+        action="store_true",
+        help="with --rtn: store each LFM2-MoE expert as one record of the file, for --expert-pool (Qwen3-MoE's always are)",
+    )
     p.add_argument("--calib", help="calibration text (default: WikiText-2 train)")
     p.add_argument("--samples", type=int, default=64, help="calibration windows of 1024 tokens")
     p.add_argument("--bits", type=int, default=4)
@@ -86,6 +92,8 @@ def main():
         p.error("--rtn uses --bits 4 --group 64 --head-bits 8")
     if args.partial and not (args.rtn and args.out):
         p.error("--partial requires --rtn and --out")
+    if args.expert_records and not (args.rtn and args.out):
+        p.error("--expert-records requires --rtn and --out")
     if args.partial and args.eval:
         p.error("--partial packs only. Use --eval once the bundle is complete")
     if args.partial:
@@ -95,13 +103,15 @@ def main():
             p.error(str(error))
     elif args.out:
         c = Config.from_hf(args.model)
+        if args.expert_records and not c.is_moe:
+            p.error(f"--expert-records is for LFM2-MoE and Qwen3-MoE, not {c.family}")
         q = None
         if not args.rtn:
             if c.model_type not in ("lfm2", "qwen3"):
                 p.error("GPTQ is for LFM2 and Qwen3. Use --rtn for this checkpoint.")
             q = calibrate(args.model, args.calib or _wikitext("train"), args.samples, args.bits, args.group, args.head_bits, args.device)
         try:
-            tensors, quant = build_tensors(c, LazyWeights(args.model), q)
+            tensors, quant = build_tensors(c, LazyWeights(args.model), q, expert_records=args.expert_records)
             bundle.write(args.out, c.to_dict(), tensors, quant)
         finally:
             if isinstance(q, _Q4Store):

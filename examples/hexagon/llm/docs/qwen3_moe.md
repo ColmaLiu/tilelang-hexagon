@@ -17,8 +17,9 @@ checkpoint has been packed yet, and speed has not been measured.
 ## Pack a bundle
 
 The bundle is packed with RTN, one expert at a time. Qwen3-30B-A3B's takes
-16.5 GB, 15.4 GB of it experts. A checkpoint that fits on the disk packs in
-one run:
+16.6 GB, 15.4 GB of it experts. Each expert is one record of the file: its
+w1 and w3, their scales, its w2 and its scales, one after another. A
+checkpoint that fits on the disk packs in one run:
 
     MODEL=/path/to/Qwen3-30B-A3B
     B=qwen3-30b-a3b.bundle

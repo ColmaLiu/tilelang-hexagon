@@ -4,7 +4,8 @@ A checkpoint can be larger than the disk. ``pack_shards`` packs what the
 shards present in the directory allow, straight to its place in the bundle,
 and says which shards it no longer needs. Call it again whenever a shard has
 arrived. The result is the bundle that ``bundle.write`` makes of the whole
-checkpoint, byte for byte.
+checkpoint, byte for byte. A Qwen3-MoE's experts lie in records there, whose
+pieces are written as they come.
 
     OUT.partial    the bundle, a sparse file until every entry is written
     OUT.progress   JSON: what has been written, and for which checkpoint
@@ -187,8 +188,7 @@ def pack_shards(model: str, out: str, report=print) -> bool:
                 continue
             written = {}
             for name, at, data in piece.write(weights):
-                f.seek(start + header["tensors"][name]["offset"] + at)
-                bundle.write_chunk(f, data)
+                bundle.write_part(f, start, header["tensors"][name], at, data)
                 written[name] = written.get(name, 0) + data.nbytes
             for name, n in written.items():
                 t = header["tensors"][name]
