@@ -1,4 +1,4 @@
-"""Small random LFM2, LFM3, Qwen3 and LFM2-MoE models with every structure of the real ones, for tests.
+"""Small random LFM2, LFM3, Qwen3, LFM2-MoE and Qwen3-MoE models with every structure of the real ones, for tests.
 
 ``tiny_lfm3()`` returns an LFM3's config and weights, for the fp16 bundle
 (``convert.py``): conv, full attention, conv, sliding attention, with
@@ -10,6 +10,9 @@ of 48 positions.
 attention and a conv layer with 8 experts, 4 of them per token.
 ``tiny_lfm2_moe_decode()`` returns one at the smallest shapes that the Q4
 decode's four workers divide (kernels/lfm/decode_moe_q4.py).
+
+``tiny_qwen3_moe()`` returns a Qwen3-MoE's at the smallest shapes of the Q4
+decode, with the 30B's heads: 32 of 128, wider together than the model.
 """
 
 from __future__ import annotations
@@ -116,5 +119,26 @@ def tiny_lfm2_moe_decode(seed: int = 0) -> tuple:
         head_dim=64,
         layer_types=(CONV, FULL, CONV, FULL, CONV),
         moe=MoE(experts=8, top_k=4, ff=256, dense_layers=2),
+    )
+    return c, random_weights(c, seed)
+
+
+def tiny_qwen3_moe(seed: int = 0, layers: int = 3, vocab: int = 3971, **moe) -> tuple:
+    """(config, weights) of a small random Qwen3-MoE for the Q4 decode kernel:
+    16 experts, 8 per token, and as in the 30B four KV heads with eight query
+    heads each, whose out_proj has two K-slices. The vocabulary is not a whole
+    number of head blocks. `moe` overrides MoE fields."""
+    c = Config(
+        vocab=vocab,
+        dim=1024,
+        ff=1024,
+        heads=32,
+        kv_heads=4,
+        head_dim=128,
+        layer_types=(FULL,) * layers,
+        eps=1e-6,
+        bos=None,
+        tied=False,
+        moe=MoE(**{"experts": 16, "top_k": 8, "ff": 256, "dense_layers": 0, "expert_bias": False, "scoring": "softmax", **moe}),
     )
     return c, random_weights(c, seed)

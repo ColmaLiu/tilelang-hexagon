@@ -72,7 +72,8 @@ class SimSession(HostSession):
         for i, (kernel, _, args) in enumerate(calls):
             params = []
             for param, arg in zip(kernel.params[:-3], args[:-3], strict=True):
-                params.append(f"({CTYPES[str(param.dtype)]}*)(b{arg.id} + {arg.offset})")
+                # Qwen3's stages take their layer count too.
+                params.append(str(arg) if isinstance(arg, int) else f"({CTYPES[str(param.dtype)]}*)(b{arg.id} + {arg.offset})")
             body.append(f"if (stage{kernel.index}({', '.join(params)}, head[2 + 2 * {i}], head[3 + 2 * {i}], head[1] + s)) return 3;")
         (work / "sim.cc").write_text(f"""
 #include <assert.h>

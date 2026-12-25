@@ -224,7 +224,7 @@ def test_headers_without_experts_round_trip(header):
     # As before: the header gains just a family, and LFM2's stays implicit.
     assert c.to_dict() == {**header, **({} if c.model_type == "lfm2" else {"model_type": c.model_type})}
     assert Config.from_dict(c.to_dict()) == c
-    with pytest.raises(ValueError, match="only LFM2-MoE"):
+    with pytest.raises(ValueError, match="only LFM2-MoE and Qwen3-MoE"):
         Config.from_dict({**header, "model_type": c.model_type, "moe": {"experts": 8, "top_k": 2, "ff": 64, "dense_layers": 0}})
 
 

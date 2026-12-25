@@ -42,7 +42,7 @@ SHARED = ("tokens", "xs")
 
 WORKERS = """
 #pragma once
-alignas(2048) static uint8_t arenas[4][1 << 20], stacks[4][1 << 18];
+alignas(2048) static uint8_t arenas[4][1 << 21], stacks[4][1 << 18];
 static unsigned arrived, epoch;
 static unsigned tl_vtcm_worker_arenas(unsigned n, unsigned shared = 0) { assert(n <= sizeof arenas[0]); return n; }
 template<class DMA> struct tl_cooperative_dma_scope {
@@ -141,31 +141,41 @@ def run_in_simulator(tmp_path, arch, c, path, parts, steps=STEPS) -> dict:
     header = bundle.read_header(path)
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     target = {"kind": "hexagon", "mcpu": "hexagon" + arch}
+    kernels = []
+    for i, layers in enumerate(parts):
+        a = stage_kernel.stage_shapes(c, shapes, layers, MAX_POS, MAX_TOKENS)
+        func = stage_kernel.make_decode(c, shapes, MAX_POS, MAX_TOKENS, layers).with_attr("global_symbol", f"stage{i}")
+        ((name, src, _, _),) = lower_kernels([(func, [])], target=target)
+        kernels.append((name, src, a, stage_inputs(c, header, path, layers, a), f"0, {len(PROMPT)}, t"))
+    return simulate(tmp_path, arch, kernels, steps, STATE)
+
+
+def simulate(tmp_path, arch, kernels, steps, state=()) -> dict:
+    """Call the stage kernels in turn for `steps` steps. A kernel is its name,
+    its source, its buffer arguments {name: (shape, dtype)} in order, their
+    initial data and its scalar arguments in C++, with the step t. Returns
+    the outputs after each step, and each stage's `state` after the last."""
     headers = tmp_path / "tl_templates/hexagon"
     headers.mkdir(parents=True)
     for name, text in (("worker", ""), ("vtcm", VTCM), ("dma", DMA), ("cooperative", WORKERS)):
         (headers / f"{name}.h").write_text(text)
     args, calls, decls, reads, inputs = [], [], [], [], []
-    for i, layers in enumerate(parts):
-        a = stage_kernel.stage_shapes(c, shapes, layers, MAX_POS, MAX_TOKENS)
-        func = stage_kernel.make_decode(c, shapes, MAX_POS, MAX_TOKENS, layers).with_attr("global_symbol", f"stage{i}")
-        ((name, src, _, _),) = lower_kernels([(func, [])], target=target)
+    for i, (name, src, a, data, scalars) in enumerate(kernels):
         (tmp_path / f"stage{i}.cc").write_text(src)
-        data = stage_inputs(c, header, path, layers, a)
         for arg, (shape, dtype) in a.items():
             if arg in SHARED and i:
                 continue
             decls.append(f"alignas(128) static uint8_t {_array(i, arg)}[{nbytes((shape, dtype))}];")
             reads.append(f"if (!fread({_array(i, arg)}, sizeof {_array(i, arg)}, 1, in)) return 2;")
             inputs.append(data[arg])
-        params = [f"({CTYPES[a[arg][1]]}*){_array(i, arg)}" for arg in stage_kernel.BUFFER_ARGS]
-        calls.append(f"if ({name}({', '.join(params)}, 0, {len(PROMPT)}, t)) return 3;")
+        params = [f"({CTYPES[a[arg][1]]}*){_array(i, arg)}" for arg in a]
+        calls.append(f"if ({name}({', '.join(params)}, {scalars})) return 3;")
         args.append(a)
-    last = len(parts) - 1
+    last = len(kernels) - 1
     writes = [f"fwrite({_array(last if k in ('logits', 'scores') else 0, k)}, 1, sizeof {_array(last, k)}, out);" for k in STEP_OUTPUTS]
-    writes += [f"fwrite({_array(i, k)}, 1, sizeof {_array(i, k)}, out);" for i in range(len(parts)) for k in ("x", "part")]
-    state = [f"fwrite({_array(i, k)}, 1, sizeof {_array(i, k)}, out);" for i in range(len(parts)) for k in STATE]
-    includes = "".join(f'#include "stage{i}.cc"\n' for i in range(len(parts)))
+    writes += [f"fwrite({_array(i, k)}, 1, sizeof {_array(i, k)}, out);" for i in range(len(kernels)) for k in ("x", "part")]
+    finals = [f"fwrite({_array(i, k)}, 1, sizeof {_array(i, k)}, out);" for i in range(len(kernels)) for k in state]
+    includes = "".join(f'#include "stage{i}.cc"\n' for i in range(len(kernels)))
     (tmp_path / "sim.cc").write_text(f"""
 #include <assert.h>
 #include <hexagon_standalone.h>
@@ -182,7 +192,7 @@ int main(int argc, char **argv) {{
     {chr(10).join(calls)}
     {chr(10).join(writes)}
   }}
-  {chr(10).join(state)}
+  {chr(10).join(finals)}
   return fclose(out);
 }}
 """)
@@ -220,7 +230,7 @@ int main(int argc, char **argv) {{
             outputs = [{k: read(f, a[k]) for k in ("x", "part")} for a in args]
             step["x"], step["part"] = [o["x"] for o in outputs], [o["part"] for o in outputs]
             run["steps"].append(step)
-        run["state"] = [{k: read(f, a[k]) for k in STATE} for a in args]
+        run["state"] = [{k: read(f, a[k]) for k in state} for a in args]
         assert not f.read(1)
     return run
 

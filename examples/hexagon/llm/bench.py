@@ -166,11 +166,11 @@ def main():
         p.error(f"--depth plus each --pp or --tg length must fit --max-pos {capacity}")
     if tg and max(tg) + 1 > capacity:
         p.error(f"--tg needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
-    # Only the Qwen3 and LFM2-MoE stages can suppress the final prediction at capacity.
+    # Only the Qwen3, Qwen3-MoE and LFM2-MoE stages can suppress the final prediction at capacity.
     if (
         args.prefill_rows is None
         and capacity in pp
-        and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type not in ("qwen3", "lfm2_moe")
+        and Config.from_dict(bundle.read_header(args.bundle)["config"]).model_type not in ("qwen3", "qwen3_moe", "lfm2_moe")
     ):
         p.error(f"LFM --pp with --prefill-rows none needs one extra token slot, use at most {capacity - 1} with --max-pos {capacity}")
     t0 = time.time()

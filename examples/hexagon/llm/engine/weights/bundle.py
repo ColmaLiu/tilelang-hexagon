@@ -69,20 +69,52 @@ def _atomic_writer(path):
         raise
 
 
-def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
-    """Write `tensors` (name -> (data, dtype, shape, layout)). Data is a tensor
-    or a function returning a tensor or an iterable of consecutive tensor
-    chunks. Each chunk supplies its bytes in contiguous order. A writer
-    that classifies scales as it packs can change normal_scales from
-    false to true, which only shortens the header."""
+def declare(config: dict, tensors: dict, quant: dict) -> tuple:
+    """The header of the bundle that ``write`` makes of these arguments, with
+    every tensor's place after the header, the bytes to reserve for the
+    header's JSON, and the bundle's size. It reads no tensor's data."""
     header = {"config": config, "quant": quant, "tensors": {}}
     offset = 0
     for name, (_, dtype, shape, layout) in tensors.items():
         nbytes = math.prod(shape) * _BITS[dtype] // 8
         header["tensors"][name] = {"dtype": dtype, "shape": list(shape), "offset": offset, "nbytes": nbytes, "layout": layout}
         offset = _pad(offset + nbytes)
+    reserved = len(json.dumps(header).encode())
+    return header, reserved, data_offset(reserved) + offset
+
+
+def data_offset(n: int) -> int:
+    """Where the tensors start after a header of n bytes of JSON."""
+    return _pad(len(MAGIC) + 8 + n)
+
+
+def write_header(f, header: dict, reserved: int) -> None:
+    """Write the header that ``declare`` reserved bytes for. Its
+    normal_scales may have changed from false to true since, which only
+    shortens it."""
     head = json.dumps(header).encode()
-    start = _pad(len(MAGIC) + 8 + len(head))
+    if len(head) > reserved:
+        raise ValueError("bundle header grew while writing tensors")
+    # A shorter JSON boolean can move the end across a page boundary.
+    # Preserve the offset the reader derives from the header length.
+    if data_offset(len(head)) < data_offset(reserved):
+        head = head.ljust(reserved)
+    f.seek(0)
+    f.write(MAGIC + struct.pack("<Q", len(head)) + head)
+
+
+def write_chunk(f, chunk: torch.Tensor) -> None:
+    f.write(memoryview(chunk.contiguous().view(torch.uint8).reshape(-1).numpy()))
+
+
+def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
+    """Write `tensors` (name -> (data, dtype, shape, layout)). Data is a tensor
+    or a function returning a tensor or an iterable of consecutive tensor
+    chunks. Each chunk supplies its bytes in contiguous order. A writer
+    that classifies scales as it packs can change normal_scales from
+    false to true, which only shortens the header."""
+    header, reserved, size = declare(config, tensors, quant)
+    start = data_offset(reserved)
     with _atomic_writer(path) as f:
         for name, (data, *_) in tensors.items():
             t = header["tensors"][name]
@@ -95,21 +127,12 @@ def write(path: str, config: dict, tensors: dict, quant: dict) -> dict:
                 written += chunk.nbytes
                 if written > t["nbytes"]:
                     raise ValueError(f"{name} exceeds its declared size of {t['nbytes']} bytes")
-                f.write(memoryview(chunk.contiguous().view(torch.uint8).reshape(-1).numpy()))
+                write_chunk(f, chunk)
                 del chunk  # Release this layer before the producer packs the next one.
             if written != t["nbytes"]:
                 raise ValueError(f"{name} supplied {written} bytes, expected {t['nbytes']}")
-        f.truncate(start + offset)
-        final = json.dumps(header).encode()
-        if len(final) > len(head):
-            raise ValueError("bundle header grew while writing tensors")
-        # A shorter JSON boolean can move the end across a page boundary.
-        # Preserve the offset the reader derives from the header length.
-        if _pad(len(MAGIC) + 8 + len(final)) < start:
-            final = final.ljust(len(head))
-        head = final
-        f.seek(0)
-        f.write(MAGIC + struct.pack("<Q", len(head)) + head)
+        f.truncate(size)
+        write_header(f, header, reserved)
     header["data_offset"] = start
     return header
 
@@ -120,7 +143,7 @@ def read_header(path: str) -> dict:
             raise ValueError(f"{path} is not a weight bundle")
         (n,) = struct.unpack("<Q", f.read(8))
         header = json.loads(f.read(n))
-    header["data_offset"] = _pad(len(MAGIC) + 8 + n)
+    header["data_offset"] = data_offset(n)
     return header
 
 

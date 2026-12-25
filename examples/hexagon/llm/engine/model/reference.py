@@ -1,4 +1,4 @@
-"""LFM2, LFM3, Qwen3 and LFM2-MoE in plain PyTorch, with the state a device decode keeps: the reference.
+"""LFM2, LFM3, Qwen3, LFM2-MoE and Qwen3-MoE in plain PyTorch, with the state a device decode keeps: the reference.
 
 LFM2 and LFM3 stack gated short-conv blocks and GQA attention blocks, each followed by a
 SwiGLU FFN, with pre-norm residuals; LFM3 also norms each branch's output
@@ -25,6 +25,10 @@ and adds their SwiGLU outputs, weighted by the unbiased scores normalized
 to sum to one. The experts run on the tokens that selected them, one expert
 at a time, so that a prefill runs each expert once.
 
+Qwen3-MoE is Qwen3 with experts in every layer. Its router's scores are a
+softmax over all experts, and the top k of them, normalized to sum to one,
+are the weights.
+
 ``Model`` runs a prompt (``prefill``) and then one token at a time
 (``decode``) over explicit state, so that the device kernels can be checked
 step by step. A quantized model supplies the device arithmetic for the
@@ -45,11 +49,15 @@ from .config import SLIDING, Config
 
 
 def _weight_name(name: str) -> str:
-    """LFM3 and Qwen3 checkpoint names in the reference's LFM2 spelling."""
+    """LFM3, Qwen3 and Qwen3-MoE checkpoint names in the reference's LFM2 spelling."""
+    if ".mlp.experts." in name:
+        for src, dst in ((".gate_proj.", ".w1."), (".up_proj.", ".w3."), (".down_proj.", ".w2."), (".mlp.", ".feed_forward.")):
+            name = name.replace(src, dst)
     for src, dst in (
         (".self_attn.q_norm.", ".self_attn.q_layernorm."),
         (".self_attn.k_norm.", ".self_attn.k_layernorm."),
         (".self_attn.o_proj.", ".self_attn.out_proj."),
+        (".mlp.gate.", ".feed_forward.gate."),
         (".mlp.gate_proj.", ".feed_forward.w1."),
         (".mlp.up_proj.", ".feed_forward.w3."),
         (".mlp.down_proj.", ".feed_forward.w2."),
@@ -103,7 +111,8 @@ class LazyWeights(Mapping):
 
 class _LayerWeights(dict):
     """One layer of LazyWeights. Experts are read when used and not kept:
-    an LFM2-MoE layer's 32 take 1.4 GB in fp32, and a decode step uses 4."""
+    an LFM2-MoE layer's 32 take 1.4 GB in fp32, and a decode step uses 4. A
+    Qwen3-30B-A3B layer's 128 take 2.4 GB, and a step uses 8."""
 
     def __init__(self, weights: LazyWeights, layer: int):
         prefix = f"model.layers.{layer}."
@@ -266,7 +275,14 @@ class Model:
         """Each row's experts [T, top_k], best first, and their weights."""
         m = self.c.moe
         p = f"model.layers.{layer}.feed_forward."
-        scores = torch.sigmoid(x @ self.w[p + "gate.weight"].t())
+        logits = x @ self.w[p + "gate.weight"].t()
+        if m.scoring == "softmax":
+            # The order of the logits is the probabilities'. Two that round
+            # to one probability keep their order, which topk leaves open.
+            experts = logits.sort(dim=-1, descending=True, stable=True).indices[:, : m.top_k]
+            weights = logits.softmax(-1).gather(-1, experts)
+            return experts, weights / weights.sum(-1, keepdim=True)
+        scores = torch.sigmoid(logits)
         choice = scores + self.w[p + "expert_bias"] if m.expert_bias else scores
         # Ties go to the lower expert, as in the device's top-k. torch.topk,
         # which transformers uses, leaves the order of ties unspecified.

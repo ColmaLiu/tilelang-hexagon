@@ -64,6 +64,7 @@ class Decoder:
     four v73 workers. Its 1024-row schedule uses four workers on either.
     Tensor parallelism uses four workers per cDSP. For any Qwen3
     placement, set w8a8=False or prefill_rows=None for decode only.
+    Qwen3-MoE has no prefill: its prompts run through the decode.
     Set profile_prefill to record phase cycles."""
 
     w8a8 = False
@@ -115,8 +116,8 @@ class Decoder:
             profile_decode=profile_decode,
         )
         self.fp16 = not header["quant"]
-        self.qwen3 = c.model_type == "qwen3"
-        self.moe = c.is_moe
+        self.qwen3 = c.is_qwen3  # Qwen3-MoE too
+        self.moe = c.is_moe and not c.is_qwen3  # LFM2-MoE
         args = c, header, bundle_path, device_path, max_pos, max_tokens
         if self.qwen3:
             self.session, self.stages, bufs = stages.open_qwen3(*args, placement)

@@ -566,10 +566,10 @@ def _validate_qwen3(c, header):
     tensors = header["tensors"]
     shapes = {k: tuple(t["shape"]) for k, t in tensors.items()}
     q.stage_shapes(c, shapes, range(c.layers))
-    for name in q.BUNDLE_ARGS:
+    for name in q.kernel_args(c).bundle:
         t = tensors[name]
         dtype, bits, layout = "float32", 32, "row_major"
-        if name in PROJECTIONS or name == "head":
+        if name in (*PROJECTIONS, *q.MOE_PROJECTIONS, "head"):
             bits, group, block = (8, c.dim, HEAD_BLOCK) if name == "head" else (4, GROUP, BLOCK)
             meta = header["quant"].get(name, {})
             if (meta.get("bits"), meta.get("group"), meta.get("block")) != (bits, group, block):
@@ -685,13 +685,15 @@ def _qwen3_buffers(
     workers=4,
     profile=False,
 ) -> BufferPlan:
-    """Pack the read-only stacks separately from each stage's K and V."""
+    """Pack the read-only stacks separately from each stage's K and V, and
+    Qwen3-MoE's experts' w1 and w3 apart from the other stacks."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(stages[-2].process if tensor_parallel else last)
 
     def tensor(name, st=None):
-        start, count = (st.layers.start, len(st.layers)) if st else (0, None)
+        per = q.entries_per_layer(c, name)
+        start, count = (st.layers.start * per, len(st.layers) * per) if st else (0, None)
 
         def fill(buf, path, device_path):
             bundle.load_part(buf, path, header, name, start, count, device_path)
@@ -740,7 +742,11 @@ def _qwen3_buffers(
 
     for st in stages:
         i, procs = st.index, [st.process]
-        plan.pack((i, "weights"), [tensor(k, st) for k in q.STACKS], procs, stream_stage=i if streamed else None)
+        experts = [k for k in q.kernel_args(c).stacks if k in MOE_EXPERTS]
+        if experts:
+            plan.pack((i, "experts"), [tensor(k, st) for k in experts], procs)
+        stacks = [tensor(k, st) for k in q.kernel_args(c).stacks if k not in MOE_EXPERTS]
+        plan.pack((i, "weights"), stacks, procs, stream_stage=i if streamed else None)
         positions = kv.kv_plan(c, max_pos, st.layers)[2]
         cache_bytes = c.kv_heads * positions * c.head_dim * 2
         for key in ("kv_k", "kv_v"):
@@ -748,7 +754,8 @@ def _qwen3_buffers(
 
         # Absent arguments are never accessed but still need their full
         # formal extents. Keep them private to avoid extra endpoint mappings.
-        local = {"x": c.dim * 4, "mix": c.dim * 4, "ff": c.ff * 4, "cand": q.NW * 4 * 4}
+        ffn = {"part": c.moe.top_k * c.dim * 4} if c.is_moe else {"ff": c.ff * 4}
+        local = {"x": c.dim * 4, "mix": c.heads * c.head_dim * 4, **ffn, "cand": q.NW * 4 * 4}
         if rows:
             words = -(-max_tokens // rows) * len(st.layers) * workers * PROFILE_WORDS if profile else 1
             local["times"] = words * 8
@@ -831,7 +838,8 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
         most = min(c.layers, limit)
         counts = range(1, most + 1) if processes == "auto" else [processes]
 
-    per_layer = sum(bundle.part_nbytes(header, k, 1) for k in q.STACKS) + c.kv_heads * c.head_dim * max_pos * 4
+    stack_bytes = {k: bundle.part_nbytes(header, k, q.entries_per_layer(c, k)) for k in q.kernel_args(c).stacks}
+    per_layer = sum(stack_bytes.values()) + c.kv_heads * c.head_dim * max_pos * 4
     # Writable mappings need a cache flush at retirement. Keep the short
     # context path free of that cost even when it needs more weight stages.
     cache_modes = (False, True) if streamed and not placement.streamed_kv else (placement.streamed_kv,)
@@ -874,9 +882,16 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             failure = str(error)
             continue
         return parts, plan
-    message = f"no Qwen3 placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}"
+    message = f"no {c.family} placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}"
     if tp and processes != "auto":
         message += _larger_pairs(_plan_qwen3, c, header, max_pos, max_tokens, placement)
+    if c.is_moe:
+        experts = sum(n for k, n in stack_bytes.items() if k.startswith("moe.w"))
+        message += (
+            f". Every expert stays resident: {experts * c.layers / 1e9:.1f} GB in {c.layers} layers, at most "
+            f"{min(c.layers, q.expert_layers(header['tensors']['moe.w13']['shape'], c))} layers a process, on up to {limit} processes. "
+            "Experts read from storage are not supported yet"
+        )
     raise ValueError(message)
 
 
@@ -931,7 +946,7 @@ def open_qwen3(
                 profile=profile_decode,
                 streamed_kv=hexagon_arch(target) == "v79" and plan.buffers[st.index, "kv_k"].streamed,
             )
-            kernels.append(q.lower_stage(func, target))
+            kernels.append(q.lower_stage(func, target, c))
         st.kernel = indices[key]
         if rows:
             # Decode takes a runtime layer count. Prefill has fixed layer
@@ -966,11 +981,12 @@ def open_qwen3(
         if rows:
             required = max(required, workers)
         if min(session.worker_capacities) < required:
-            raise ValueError(f"Qwen3 needs {required} workers on every process")
+            raise ValueError(f"{c.family} needs {required} workers on every process")
         bufs = plan.allocate(session, path, device_path)
         if overlap:
             stages[0].prefill_control = bufs["prefill_control"]
-        keys = q.GANG_ARGS if tensor_parallel else q.BUFFER_ARGS
+        args = q.kernel_args(c)
+        keys = q.GANG_ARGS if tensor_parallel else args.buffers
         if profile_decode:
             keys = (*keys, "times")
         for st in stages:
@@ -984,7 +1000,7 @@ def open_qwen3(
             # stack and cache against the full span before binding the count.
             params = session.kernels[st.kernel].plans
             for name, buf, param in zip(keys, st.decode, params[: len(keys)], strict=True):
-                if name in q.LAYER_ARGS and buf.nbytes != len(st.layers) * param.nbytes:
+                if name in args.layer and buf.nbytes != len(st.layers) * param.nbytes:
                     raise ValueError(f"invalid {name} buffer for {len(st.layers)} layers")
             if tensor_parallel:
                 st.control = bufs["control"]

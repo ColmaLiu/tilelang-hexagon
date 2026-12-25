@@ -147,6 +147,17 @@ def _moe_options(*, streamed_kv, overlap, prefill_rows, w8a8, profile_decode):
     return prefill_rows
 
 
+def _qwen3_moe_options(*, streamed, overlap, tensor_parallel, prefill_rows, w8a8):
+    """Qwen3-MoE runs resident decode stages, and prompts through forced
+    decode. Reject the rest."""
+    if streamed:
+        raise ValueError("Qwen3-MoE keeps its weights, experts and KV resident. Remove --streamed and --streamed-kv")
+    if tensor_parallel or overlap:
+        raise ValueError("Qwen3-MoE splits its layers over processes only. Remove --tensor-parallel and --overlap")
+    if w8a8 or prefill_rows not in ("auto", None):
+        raise ValueError("Qwen3-MoE has no prefill kernel yet: prompts run through forced decode. Remove --w8a8 and --prefill-rows")
+
+
 def normalize_placement(
     c: Config,
     header,
@@ -172,8 +183,8 @@ def normalize_placement(
 
     fp16 = not header["quant"]
     c.require_device_model(fp16=fp16)
-    qwen3 = c.model_type == "qwen3"
-    # Qwen3 and LFM2-MoE place their decode stages over processes and domains.
+    qwen3 = c.is_qwen3
+    # Qwen3, Qwen3-MoE and LFM2-MoE place their decode stages over processes and domains.
     staged = qwen3 or c.is_moe
     for name, value in (
         ("streamed", streamed),
@@ -196,7 +207,11 @@ def normalize_placement(
     if prefill_workers is not None and (type(prefill_workers) is not int or prefill_workers < 1):
         raise ValueError(f"--workers must be a positive integer, got {prefill_workers!r}")
     profile_decode = prof.enabled(profile_decode, tensor_parallel, error="--profile-decode requires --tensor-parallel")
-    if c.is_moe:
+    if qwen3 and c.is_moe:
+        prefill_rows = _qwen3_moe_options(
+            streamed=streamed, overlap=overlap, tensor_parallel=tensor_parallel, prefill_rows=prefill_rows, w8a8=w8a8
+        )
+    elif c.is_moe:
         prefill_rows = _moe_options(
             streamed_kv=streamed_kv,
             overlap=overlap,
@@ -244,7 +259,7 @@ def normalize_placement(
             overlap=overlap,
             tensor_parallel=tensor_parallel,
             rows=rows,
-            family="Qwen3" if qwen3 else "LFM2-MoE",
+            family=c.family,
         )
 
     workers = prefill_workers

@@ -11,8 +11,15 @@ scale per 64 columns. Qwen3's embedding and head each have 8-bit rows.
 For an untied head the panel has zero rows up to the next multiple of 512.
 The reference scores just the vocabulary in the config.
 
-LFM2-MoE packs with RTN only, one expert at a time
-([docs/lfm2_moe.md](docs/lfm2_moe.md)).
+LFM2-MoE and Qwen3-MoE pack with RTN only, one expert at a time
+([docs/lfm2_moe.md](docs/lfm2_moe.md), [docs/qwen3_moe.md](docs/qwen3_moe.md)).
+A Qwen3 or Qwen3-MoE checkpoint that does not fit on the disk packs as its
+shards arrive:
+
+    python quantize.py --model Qwen3-30B-A3B-dir --rtn --partial --out qwen3-30b-a3b.bundle
+
+Each run packs what the shards in the directory allow, and lists those that
+can be deleted and those still needed.
 
 Qwen3 GPTQ calibrates the projections layer by layer, keeping the same
 8-bit RTN embedding and head. Use a disk-backed TMPDIR for the packed
@@ -50,6 +57,7 @@ from engine.weights.evaluate import BundleModel, StreamedBundleModel, StreamedW8
 from engine.weights.gptq import _Q4Store, calibrate
 from engine.weights.q4 import build_tensors
 from engine.weights.q4_layout import GROUP
+from engine.weights.shards import pack_shards
 
 
 def main():
@@ -57,6 +65,7 @@ def main():
     p.add_argument("--model", required=True, help="the checkpoint directory (safetensors + config.json)")
     p.add_argument("--out", help="write the bundle here")
     p.add_argument("--rtn", action="store_true", help="round to nearest, 4-bit groups of 64 and 8-bit embedding and head")
+    p.add_argument("--partial", action="store_true", help="with --rtn: pack the shards that are present, and continue at the next run")
     p.add_argument("--calib", help="calibration text (default: WikiText-2 train)")
     p.add_argument("--samples", type=int, default=64, help="calibration windows of 1024 tokens")
     p.add_argument("--bits", type=int, default=4)
@@ -75,7 +84,16 @@ def main():
 
     if args.rtn and (args.bits, args.group, args.head_bits) != (4, GROUP, 8):
         p.error("--rtn uses --bits 4 --group 64 --head-bits 8")
-    if args.out:
+    if args.partial and not (args.rtn and args.out):
+        p.error("--partial requires --rtn and --out")
+    if args.partial and args.eval:
+        p.error("--partial packs only. Use --eval once the bundle is complete")
+    if args.partial:
+        try:
+            pack_shards(args.model, args.out)
+        except ValueError as error:
+            p.error(str(error))
+    elif args.out:
         c = Config.from_hf(args.model)
         q = None
         if not args.rtn:
@@ -93,6 +111,8 @@ def main():
         config = Config.from_dict(bundle.read_header(args.eval)["config"])
         windows = text_windows(args.model, args.text or _wikitext("test"), config.bos, args.windows)
         if args.prefill or args.w8a8:
+            if config.model_type == "qwen3_moe":
+                p.error("Qwen3-MoE has no prefill kernel yet. Evaluate its bundle without --prefill and --w8a8")
             if config.model_type in ("qwen3", "lfm2_moe"):
                 if args.prefill:
                     p.error("Qwen3 and LFM2-MoE support --w8a8 or streamed decode evaluation")
