@@ -16,7 +16,8 @@ functions that make the live calls:
     chat_save      the conv states to their checkpoint
     chat_restore   and back. Qwen3 has none.
 
-The manifest's `user` object (``config``) tells a driver how to use them.
+The manifest's `user` object (``config``) tells a driver how to use them. With a
+checkpoint, the package also holds its tokenizer (export_text.py).
 """
 
 import hashlib
@@ -27,6 +28,7 @@ from tilelang.hexagon.runtime.package import SETUP, FileSpec, Param, offline
 
 from ..kernels.common import kv
 from ..kernels.common.control import MAX_STOPS
+from ..model.config import Config
 from ..weights import bundle
 from . import lfm_q4, stages
 from .decoder import Decoder
@@ -37,8 +39,9 @@ VERSION = 1
 SMALL_WRITES = 4 << 20
 
 NATIVE = Path(__file__).resolve().parents[2] / "native"
+SOURCES = ("main.cc", "llm.cc", "decoder.cc", "text.cc", "tokenizer.cc", "manifest.cc", "sha256.cc")
 # The program that generates from the package on the device.
-DRIVER = Executable("llm", [NATIVE / name for name in ("main.cc", "llm.cc", "decoder.cc", "sha256.cc")], [NATIVE])
+DRIVER = Executable("llm", [NATIVE / name for name in SOURCES], [NATIVE])
 
 
 def bundle_size(header: dict) -> int:
@@ -155,6 +158,7 @@ def export_decoder(
     device_bundle: str,
     out,
     *,
+    checkpoint: str | None = None,
     worker_capacity: int | None = None,
     overwrite: bool = False,
     executable=DRIVER,
@@ -163,16 +167,26 @@ def export_decoder(
 ) -> None:
     """Write the package `out` of a Decoder with these `options`, for the
     environment's target. `header_path` is the bundle or its header. The device
-    loads the weights from `device_bundle`. `executable` is as for write_package."""
+    loads the weights from `device_bundle`. `checkpoint`, a directory with the
+    tokenizer's files, adds text to the token ids that every package takes.
+    `executable` is as for write_package."""
     if options.get("profile_prefill") or options.get("profile_decode"):
         raise ValueError("a package has no profiling. Use bench.py")
     header = bundle.read_header(header_path)
+    extra, text = {}, {}
+    if checkpoint is not None:  # refused before the long part
+        from . import export_text  # needs tokenizers and jinja2
+
+        c = Config.from_dict(header["config"])
+        tables, text["text"] = export_text.export_text(checkpoint, c.model_type, c.vocab, c.bos, MAX_STOPS)
+        extra[export_text.TOKENIZER] = tables
     files = {BUNDLE: FileSpec(device_bundle, bundle_size(header))}
     with offline(worker_capacity=worker_capacity, files=files):
         d = Decoder(header_path, device_bundle, stream_q4=True, **options)
         try:
             exported = add_programs(d)
             check_weights(d)
-            d.session.write_package(out, user=config(d, header_path, exported), overwrite=overwrite, executable=executable, verbose=verbose)
+            user = {**config(d, header_path, exported), **text}
+            d.session.write_package(out, user=user, extra=extra, overwrite=overwrite, executable=executable, verbose=verbose)
         finally:
             d.close()

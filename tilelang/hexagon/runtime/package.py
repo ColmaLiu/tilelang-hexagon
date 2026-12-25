@@ -27,6 +27,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import struct
 import tempfile
@@ -560,12 +561,20 @@ class OfflineSession(Session):
         self._pinned.setdefault(buffer.id, f"view {name!r}")
 
     def write_package(
-        self, path, *, user: Mapping | None = None, overwrite: bool = False, executable: bool | Executable = False, verbose: bool = False
+        self,
+        path,
+        *,
+        user: Mapping | None = None,
+        extra: Mapping[str, bytes] | None = None,
+        overwrite: bool = False,
+        executable: bool | Executable = False,
+        verbose: bool = False,
     ) -> None:
         """Write the package directory ``path``, which appears complete or not at all.
 
         ``user`` is the caller's own part of the manifest: dicts, lists,
-        strings, integers and booleans. An existing directory must be empty,
+        strings, integers and booleans. ``extra`` holds the contents of further
+        files for the caller's program, by name. An existing directory must be empty,
         or hold a package that ``overwrite=True`` replaces.
 
         ``executable=True`` builds the command-line tool ``tl_package`` for the
@@ -609,6 +618,12 @@ class OfflineSession(Session):
             if executable.name in (MANIFEST, SETUP, REQUESTS, skel):
                 raise ValueError(f"the package has another file named {executable.name}")
             manifest["executable"] = executable.name
+        extra = dict(extra or {})
+        for name in extra:
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", name):
+                raise ValueError(f"{name!r} is not a file name for a package")
+            if name in (MANIFEST, SETUP, REQUESTS, skel, manifest.get("executable")):
+                raise ValueError(f"the package has another file named {name}")
         _check_json(manifest, "manifest")
         # Follow a symbolic link, so that the directory it names is replaced.
         path = os.path.realpath(path)
@@ -629,6 +644,9 @@ class OfflineSession(Session):
             else:
                 open(os.path.join(new, SETUP), "wb").close()
             shutil.copyfile(self._artifacts.dsp_skel, os.path.join(new, skel))
+            for name, contents in extra.items():
+                with open(os.path.join(new, name), "wb") as f:
+                    f.write(contents)
             if program:
                 shutil.copyfile(program, os.path.join(new, executable.name))
                 os.chmod(os.path.join(new, executable.name), 0o755)

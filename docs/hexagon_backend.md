@@ -972,7 +972,8 @@ wire = load_package("model.package").programs["decode"].encode(first=0, steps=16
 - **Files.** `manifest.json` describes the target, files, setup, programs,
   views and the caller's `user` data. It holds only objects, arrays, strings
   without control characters, 64-bit integers and booleans. `requests.bin`
-  holds the request bytes, and the skel keeps its own name. The directory is
+  holds the request bytes, and the skel keeps its own name. `extra=` adds
+  files for the caller's own program, as bytes by name. The directory is
   written aside and renamed into place.
 
 #### Running a package on the device

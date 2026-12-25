@@ -766,6 +766,16 @@ def test_manifest_values_are_restricted(fake_build, tmp_path, bad):
     assert not (tmp_path / "out").exists()
 
 
+def test_a_package_carries_extra_files(fake_build, tmp_path):
+    s = _open_offline()
+    s.write_package(tmp_path / "out", extra={"table.bin": b"\0abc"})
+    assert (tmp_path / "out" / "table.bin").read_bytes() == b"\0abc"
+    for name, message in (("setup.bin", "another file named"), ("../x", "not a file name"), ("", "not a file name")):
+        with pytest.raises(ValueError, match=message):
+            s.write_package(tmp_path / "bad", extra={name: b""})
+    assert not (tmp_path / "bad").exists()
+
+
 def test_packages_replace_only_packages(fake_build, tmp_path, monkeypatch):
     s = _open_offline()
     out = tmp_path / "deep" / "out"
