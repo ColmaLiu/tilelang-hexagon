@@ -127,6 +127,8 @@ def encode(session, operations):
                     payload += struct.pack("<IIQQ", 0, value.id, value.offset, allocation.generation)
         elif isinstance(op, Copy):
             src, dst = buffer(op.src), buffer(op.dst)
+            if dst.pool:
+                raise ValueError("a sequence cannot copy into a pool's buffer")
             size = _integer(op.nbytes, "copy size")
             source = _integer(op.src_offset, "copy source offset")
             target = _integer(op.dst_offset, "copy destination offset")
