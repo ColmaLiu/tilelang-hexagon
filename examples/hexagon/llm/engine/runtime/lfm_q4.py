@@ -113,6 +113,11 @@ def open_q4(c, header, path, device_path, max_pos, max_tokens, placement, *, str
     return session, placement, bufs
 
 
+def stream_call(session, bufs, pos0: int, n: int, n_forced: int, on_event):
+    """run_stream's request: all steps in one call of the kernel, one step of a dynamic pipeline."""
+    return session.pipeline([(session.kernels[0], 0, [*bufs["decode"], pos0, n, n_forced])], 1, on_event=on_event)
+
+
 def run_stream(session, bufs, pos0: int, n: int, n_forced: int, *, stops=(), on_token=None):
     """Decode up to n steps with the tokens and sampling settings already written.
 
@@ -138,6 +143,5 @@ def run_stream(session, bufs, pos0: int, n: int, n_forced: int, *, stops=(), on_
         if on_token is not None:
             return on_token(event.value)
 
-    args = [*bufs["decode"], pos0, n, n_forced]
-    result = session.pipeline([(session.kernels[0], 0, args)], 1, on_event=emit)
+    result = stream_call(session, bufs, pos0, n, n_forced, emit)
     return generated, n_forced - 1 + len(generated), result
