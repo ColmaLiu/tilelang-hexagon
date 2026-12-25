@@ -926,6 +926,56 @@ Freeing any buffer view invalidates every view of that allocation, even
 if the agent later reuses its numeric ID. Closing the Session invalidates
 all buffers.
 
+#### Offline Sessions and packages
+
+`tilelang.hexagon.runtime.package.OfflineSession` takes a Session's
+arguments and builds the same skel, but contacts no device. It records the
+work instead, and `write_package` stores it in a directory from which a
+client can repeat it without Python. The C client that runs a package on the
+device comes separately.
+
+```python
+from tilelang.hexagon.runtime.package import FileSpec, OfflineSession, Param, load_package
+
+path = "/data/local/tmp/model.bin"
+with OfflineSession(kernels, files={"weights": FileSpec(path, size)}) as s:
+    weights, state = s.buffer(size), s.buffer(4096)
+    weights.load(path)
+    stages = [(s.kernels[0], 0, [weights, state, s.STEP + Param("first")])]
+    s.program("decode", lambda: s.pipeline(stages, Param("steps"), dynamic=True), max_steps=128)
+    s.view("state", state)
+    s.write_package("model.package", user={"vocab": 64400})
+
+wire = load_package("model.package").programs["decode"].encode(first=0, steps=16)
+```
+
+- **Setup.** Allocations, frees, host writes, file loads, kernel calls and
+  sequences are recorded in order, and each must succeed when replayed.
+  Buffer ids and generations follow the agent's rule, the smallest free id.
+  Host writes are stored in `setup.bin`, equal ones once, and become loads
+  from it. A load assumes the size declared in `files`, and the package names
+  the file so that a client can choose another path. Inline tensors,
+  `DeviceBuffer.read` and pipelines outside a program raise.
+- **Programs.** `program(name, call)` keeps the one kernel call, pipeline or
+  sequence that `call()` makes as request bytes and a list of patches. A
+  `Param` stands for a scalar argument, the `k` of `Session.STEP + k` or a
+  pipeline's `steps`, and has one type. With variable steps the streamed and
+  IOVA budgets are checked as for many steps, or for `max_steps`, which then
+  limits the parameter. The schedule page, and a control page when the call
+  gives none, stay allocated and join the setup. The whole setup runs before
+  any program. Export compares the patched template with the ordinary
+  encoder's bytes for extreme and random values and fails on a difference.
+- **Worker capacity.** Queries answer `worker_capacity=`, by default 6 on v79
+  and 4 on v73. The package records it as each process's requirement.
+- **Existing code.** Inside `with package.offline(worker_capacity=..., files=...)`,
+  `Session(...)` and `Session.of_lowered(...)` open an `OfflineSession`, and
+  `device_worker_capacity` answers without a device.
+- **Files.** `manifest.json` describes the target, files, setup, programs,
+  views and the caller's `user` data. It holds only objects, arrays, strings
+  without control characters, 64-bit integers and booleans. `requests.bin`
+  holds the request bytes, and the skel keeps its own name. The directory is
+  written aside and renamed into place.
+
 ### Gang stages and overlapped steps on SA8650
 
 A stage can contain a gang of two member triples on distinct cDSPs.
