@@ -10,7 +10,9 @@ weights are scaled to sum to one.
 resident, 15.4 GB in all, and a phone's four DSP processes hold at most 40
 of its 48 layers. The planner rejects it before it opens a session. The host
 reference, the bundle and the decode kernel are ready for it, and smaller
-models of the family run. Nothing here has been measured on a device.
+models of the family run. On an SM8750 phone, a small random model's greedy
+tokens equal the host reference's on one, two and three processes. No real
+checkpoint has been packed yet, and speed has not been measured.
 
 ## Pack a bundle
 
