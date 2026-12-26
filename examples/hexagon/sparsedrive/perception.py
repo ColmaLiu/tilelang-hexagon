@@ -171,6 +171,17 @@ class Layers(Schedule):
 
 
 class Perception(Layers):
+    def sample(self, points, prob):
+        """The injected sampler accepts a complete query range and no tuning arguments."""
+        r = points.rows
+        aggregate = Tensor(r, 256)
+        if self.p.sampler is not None:
+            self.call((self.p.sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, 0, r)
+        else:
+            for start, count in stripes(r, 300 if r == 900 else (18 if self.p.workers == 6 else 16)):
+                self.call((query_sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, start, count, 8, 0)
+        return aggregate
+
     def deform(self, module, x, anchor, pos):
         r = x.rows
         p = 13 if r == 900 else 300
@@ -194,9 +205,7 @@ class Perception(Layers):
             prob = Tensor(r, 192 * p)
             for start, count in stripes(r, 300 if p == 13 else 24):
                 self.row("Probability", prob, logits, k=p, start=start, count=count)
-        aggregate = Tensor(r, 256)
-        for start, count in stripes(r, 300 if p == 13 else (18 if self.p.workers == 6 else 16)):
-            self.call((query_sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, start, count, 8, 0)
+        aggregate = self.sample(points, prob)
         if self.debug:
             self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})
         out = self.fc(module, aggregate, "output")

@@ -101,3 +101,14 @@ def test_position_across_long_gap():
         actual = np.frombuffer(out.read(), "f").reshape(ref.shape)
         assert np.isfinite(actual).all() and np.linalg.norm(actual - ref) < 0.002 * np.linalg.norm(ref)
         np.testing.assert_allclose(actual[0], ref[0], atol=0.02, rtol=0.002)
+
+
+@pytest.mark.parametrize("rows,points", [(100, 300), (900, 13)])
+def test_sampling_interface(rows, points):
+    marker = object()
+    p = Program({"modules": {}, "frame_graph": {}}, 4, sampler=marker)
+    g = Perception(p)
+    xyz, prob = Tensor(rows, points * 3), Tensor(rows, points * 192)
+    out = g.sample(xyz, prob)
+    assert g.calls == [("", (marker, rows), (p.image, xyz, prob, p.camera, out, 0, rows))]
+    assert out.rows == rows and out.cols == 256 and out.dtype == "f"

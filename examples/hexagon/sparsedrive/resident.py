@@ -54,11 +54,12 @@ def workspace(calls, retained):
 class Program:
     """Bind prepared tensors without modifying weights or their layout."""
 
-    def __init__(self, prepared, workers, *, optimized=False):
+    def __init__(self, prepared, workers, *, optimized=False, sampler=None):
         self.params = prepared["modules"] | prepared["frame_graph"]
         self.constants = {}
         self.workers = workers
         self.optimized = optimized
+        self.sampler = sampler
         self.sizes = {"old": 0, "new": 0, "input": 0, "constant": 0, "image": 0, "outputs": 0}
         self.kernels = {}
         self.state = {}
