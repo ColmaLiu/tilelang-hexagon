@@ -237,7 +237,13 @@ static inline void sd_joint(float *y, const float *a, const float *b,
       break;
     }
     case Append:
-      __builtin_memcpy(out, r == rows - 1 ? b : a + r * n, n * 4);
+      if (n == 256) {
+        auto src = r == rows - 1 ? b : a + r * 256;
+        for (int j = 0; j < 256; j += 32)
+          tl_hvx_store<true>(out + j, tl_hvx_load<true>(src + j));
+      } else {
+        __builtin_memcpy(out, r == rows - 1 ? b : a + r * n, n * 4);
+      }
       break;
     case Save:
       __builtin_memcpy(out, r == rows - 1 ? b + 900 * n : a + r * n, n * 4);

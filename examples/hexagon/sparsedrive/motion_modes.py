@@ -122,12 +122,11 @@ def predict_modes(workers):
                             T.evaluate(
                                 T.call_extern(
                                     "void",
-                                    "sd_next_layer",
+                                    "sd_mode_layer",
                                     a.access_ptr("w"),
                                     z.access_ptr("r"),
                                     params.access_ptr("r"),
                                     layer,
-                                    T.if_then_else(layer < 4, 1, 0),
                                 )
                             )
                         if layer == 3:

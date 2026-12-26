@@ -56,4 +56,57 @@ sd_mode_skip(half *dst, const half *src, const float *params,
     }
   }
 }
+
+// The two rows of a tile share the affine parameters. Reduce their mean
+// and centered variance in parallel and keep the sums on HVX.
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_mode_layer(half *dst, const half *src, const float *params, int layer) {
+  auto bias = params + layer * 768;
+  for (int i = 0; i < 64; i += 2) {
+    int base = (i >> 5) * 128 + (i & 31) / 2;
+    HVX_Vector a[2][8];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) {
+      auto b = tl_hvx_load<true>(bias + j * 32);
+      auto v = tl_hvx_convert_hf_to_sf(
+          reinterpret_cast<const HVX_Vector *>(src)[base + j * 16]);
+      a[0][j] =
+          Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(Q6_V_lo_W(v), b), Q6_V_vzero());
+      a[1][j] =
+          Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(Q6_V_hi_W(v), b), Q6_V_vzero());
+    }
+    if (layer < 4) {
+#pragma clang loop unroll(full)
+      for (int t = 0; t < 2; t++) {
+        auto sum = Q6_V_vzero();
+        for (int j = 0; j < 8; j++)
+          sum = tl_hvx_add_sf(sum, a[t][j]);
+        for (int r = 64; r >= 4; r /= 2)
+          sum = tl_hvx_add_sf(sum, Q6_V_vror_VR(sum, r));
+        auto scale = tl_hvx_splat_f(1.f / 256.f);
+        auto mean = tl_hvx_mul_sf(sum, scale);
+        sum = Q6_V_vzero();
+        for (int j = 0; j < 8; j++) {
+          auto z = tl_hvx_sub_sf(a[t][j], mean);
+          a[t][j] = z;
+          sum = tl_hvx_add_sf(sum, tl_hvx_mul_sf(z, z));
+        }
+        for (int r = 64; r >= 4; r /= 2)
+          sum = tl_hvx_add_sf(sum, Q6_V_vror_VR(sum, r));
+        auto inv = tl_hvx_rsqrt_vsf(
+            tl_hvx_add_sf(tl_hvx_mul_sf(sum, scale), tl_hvx_splat_f(1.e-5f)));
+        for (int j = 0; j < 8; j++) {
+          auto z = tl_hvx_mul_sf(a[t][j], inv);
+          a[t][j] = tl_hvx_add_sf(
+              tl_hvx_mul_sf(z, tl_hvx_load<true>(bias + 256 + j * 32)),
+              tl_hvx_load<true>(bias + 512 + j * 32));
+        }
+      }
+    }
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++)
+      reinterpret_cast<HVX_Vector *>(dst)[base + j * 16] =
+          tl_hvx_convert_sf_to_hf(a[0][j], a[1][j]);
+  }
+}
 #endif
