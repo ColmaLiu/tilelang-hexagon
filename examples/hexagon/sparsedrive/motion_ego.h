@@ -30,13 +30,13 @@ static inline void sd_ego_windows(half *dst, const half *image, int base,
   }
 }
 
-static inline void sd_ego_pixels(half *out, const half *src, const float *bias,
-                                 int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_ego_pixels(half *out, const half *src, const float *bias, int base) {
   for (int i = 0; i < 64 && base + i < 176; i += 2) {
     auto *p = reinterpret_cast<const HVX_Vector *>(src) + (i >> 5) * 128 +
               (i & 31) / 2;
     for (int j = 0; j < 8; j += 2) {
-      auto add = [&](int k) -> HVX_Vector {
+      auto add = [&](int k) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         auto b = tl_hvx_load<true>(bias + k * 32);
         auto f = tl_hvx_convert_hf_to_sf(p[k * 16]);
         return tl_hvx_convert_sf_to_hf(tl_hvx_add_sf(Q6_V_lo_W(f), b),
@@ -49,7 +49,8 @@ static inline void sd_ego_pixels(half *out, const half *src, const float *bias,
   }
 }
 
-static inline void sd_ego_mean(float *out, const half *src, const float *bias) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_ego_mean(float *out, const half *src, const float *bias) {
   for (int j = 0; j < 8; j++) {
     auto sum = Q6_V_vzero();
     auto b = tl_hvx_load<true>(bias + j * 32);

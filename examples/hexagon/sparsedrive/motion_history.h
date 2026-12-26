@@ -104,10 +104,10 @@ static inline void sd_scatter_anchor(float *dst, const float *tile, int start,
 
 // Pack each valid slot once. Features feed the shared value projection.
 // The current box embedding already came from the detection head.
-static inline void sd_live(half *a, half *keys, const float *history,
-                           const float *pos, const float *past,
-                           const int32_t *index, int base, int chunk, int count,
-                           bool multi) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_live(half *a, half *keys, const float *history, const float *pos,
+        const float *past, const int32_t *index, int base, int chunk, int count,
+        bool multi) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
   auto *feat = reinterpret_cast<HVX_Vector *>(a);
   auto *k = reinterpret_cast<HVX_Vector *>(keys);
@@ -129,7 +129,8 @@ static inline void sd_live(half *a, half *keys, const float *history,
       }
     }
     for (int j = 0; j < 8; j++) {
-      auto pack = [&](const float **data) -> HVX_Vector {
+      auto pack = [&](const float **data)
+                      TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         auto lo = data[0] ? tl_hvx_load<true>(data[0] + j * 32) : Q6_V_vzero();
         auto hi = data[1] ? tl_hvx_load<true>(data[1] + j * 32) : Q6_V_vzero();
         return tl_hvx_convert_sf_to_hf(lo, hi);
@@ -144,13 +145,14 @@ static inline void sd_live(half *a, half *keys, const float *history,
   }
 }
 
-static inline void sd_query(half *dst, const float *x, const float *pos,
-                            const int32_t *index, int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_query(half *dst, const float *x, const float *pos, const int32_t *index,
+         int base) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
   auto *a = reinterpret_cast<HVX_Vector *>(dst);
   for (int i = 0; i < 32; i += 2)
     for (int j = 0; j < 16; j++) {
-      auto read = [&](int t) -> HVX_Vector {
+      auto read = [&](int t) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         if (base + i + t >= 901)
           return Q6_V_vzero();
         int r = order->row[base + i + t];
@@ -176,9 +178,9 @@ static inline void sd_reduce_slots(float *q, const float *k, const float *v,
 }
 
 template <bool Residual>
-static inline void sd_projected(half *dst, const float *bias, const float *x,
-                                const float *pos, const int32_t *index,
-                                int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_projected(half *dst, const float *bias, const float *x, const float *pos,
+             const int32_t *index, int base) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
   auto *tile = reinterpret_cast<HVX_Vector *>(dst);
   for (int j = 0; j < 16; j++) {
@@ -186,7 +188,8 @@ static inline void sd_projected(half *dst, const float *bias, const float *x,
     for (int i = 0; i < 32; i += 2) {
       auto *p = tile + j * 16 + i / 2;
       auto pair = tl_hvx_convert_hf_to_sf(*p);
-      auto add = [&](HVX_Vector data, int t) -> HVX_Vector {
+      auto add = [&](HVX_Vector data, int t)
+                     TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         auto z = tl_hvx_add_sf(data, b);
         if (Residual && base + i + t < 901) {
           int r = order->row[base + i + t];
@@ -201,8 +204,9 @@ static inline void sd_projected(half *dst, const float *bias, const float *x,
   }
 }
 
-static inline void sd_restore(float *dst, const half *tile, const float *bias,
-                              const int32_t *index, int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_restore(float *dst, const half *tile, const float *bias,
+           const int32_t *index, int base) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
   for (int i = 0; i < 32 && base + i < 901; i += 2)
     for (int j = 0; j < 8; j++) {

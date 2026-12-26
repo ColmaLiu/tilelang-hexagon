@@ -4,12 +4,13 @@
 // Detection concatenates the feature and box embedding. Map attention adds
 // them. In both cases the projection consumes interleaved half row pairs.
 template <int N>
-static inline void sd_motion_input(half *dst, const float *x, const float *pos,
-                                   int first, int rows, int m) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_motion_input(half *dst, const float *x, const float *pos, int first,
+                int rows, int m) {
   auto *out = reinterpret_cast<HVX_Vector *>(dst);
   for (int i = 0; i < m; i += 2)
     for (int j = 0; j < N / 32; j++) {
-      auto load = [&](int r) -> HVX_Vector {
+      auto load = [&](int r) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         if (r >= rows)
           return Q6_V_vzero();
         if (N == 512)
@@ -23,15 +24,17 @@ static inline void sd_motion_input(half *dst, const float *x, const float *pos,
 }
 
 template <int N, bool Skip>
-static inline void sd_motion_bias(half *dst, const float *bias, const float *x,
-                                  const float *pos, int first, int m) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_motion_bias(half *dst, const float *bias, const float *x, const float *pos,
+               int first, int m) {
   auto *out = reinterpret_cast<HVX_Vector *>(dst);
   for (int j = 0; j < N / 32; j++) {
     auto b = tl_hvx_load<true>(bias + 32 * j);
     for (int i = 0; i < m; i += 2) {
       auto *p = out + (i >> 5) * (N / 2) + j * 16 + (i & 31) / 2;
       auto f = tl_hvx_convert_hf_to_sf(*p);
-      auto add = [&](HVX_Vector v, int r) -> HVX_Vector {
+      auto add = [&](HVX_Vector v, int r)
+                     TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         v = tl_hvx_add_sf(v, b);
         if (Skip && r < 901)
           v = tl_hvx_add_sf(
@@ -122,9 +125,9 @@ TL_HEXAGON_IEEE_ARITHMETIC static inline void sd_motion_softmax(half *scores) {
 }
 
 template <bool Skip>
-static inline void sd_motion_output(float *dst, const half *src,
-                                    const float *bias, const float *skip,
-                                    const float *g, const float *b, int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_motion_output(float *dst, const half *src, const float *bias,
+                 const float *skip, const float *g, const float *b, int base) {
   for (int i = 0; i < 32 && base + i < 901; i += 2) {
     HVX_Vector row[2][8];
     for (int j = 0; j < 8; j++) {

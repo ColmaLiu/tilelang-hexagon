@@ -36,8 +36,9 @@ sd_mode_tiles(half *dst, const float *prior, const float *inv, const float *cls,
   }
 }
 
-static inline void sd_mode_skip(half *dst, const half *src, const float *params,
-                                const float *features, int base, int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_mode_skip(half *dst, const half *src, const float *params,
+             const float *features, int base, int rows) {
   for (int i = 0; i < 64; i += 2) {
     int r = base + i;
     auto f = features + (r < rows && rows != 18 ? r / 6 : 900) * 256;
@@ -47,7 +48,7 @@ static inline void sd_mode_skip(half *dst, const half *src, const float *params,
           reinterpret_cast<const HVX_Vector *>(src)[at]);
       auto b = tl_hvx_load<true>(params + 768 + j * 32);
       auto skip = tl_hvx_load<true>(f + j * 32);
-      auto add = [&](HVX_Vector x) {
+      auto add = [&](HVX_Vector x) TL_HEXAGON_IEEE_ARITHMETIC {
         return tl_hvx_add_sf(tl_hvx_add_sf(x, b), skip);
       };
       reinterpret_cast<HVX_Vector *>(dst)[at] =
