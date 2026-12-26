@@ -104,25 +104,52 @@ sd_group_norm(HVX_Vector (&v)[Rows][N / 32], const float *gain,
   }
 }
 
-template <int K>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_ffn_inputs(half *dst, const float *x, const float *res, const float *g,
-              const float *b, int base, int rows, int m) {
+sd_ffn_inputs(half *dst, const float *x, const float *g, const float *b,
+              int base, int rows, int m) {
   for (int i = 0; i < m; i += 2) {
-    HVX_Vector values[2][K / 32];
+    HVX_Vector values[2][8];
     for (int j = 0; j < 2; j++) {
       int r = base + i + j;
-      for (int c = 0; c < K / 32; c++) {
-        auto src = c < 8 ? x : res;
-        values[j][c] = r < rows
-                           ? tl_hvx_load<true>(src + r * 256 + (c % 8) * 32)
-                           : Q6_V_vzero();
+      for (int c = 0; c < 8; c++) {
+        values[j][c] =
+            r < rows ? tl_hvx_load<true>(x + r * 256 + c * 32) : Q6_V_vzero();
       }
-      sd_normalize<K>(values[j], g, b);
+      sd_normalize<256>(values[j], g, b);
     }
     auto out =
-        reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * (K / 2) + (i & 31) / 2;
-    for (int c = 0; c < K / 32; c++)
+        reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * 128 + (i & 31) / 2;
+    for (int c = 0; c < 8; c++)
+      out[c * 16] = tl_hvx_convert_sf_to_hf(values[0][c], values[1][c]);
+  }
+}
+
+// The first half of the row is still an HMX result. Apply the projection
+// bias in float and append the residual before normalizing all 512 channels.
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_projected_ffn(half *dst, const half *project, const float *bias,
+                 const float *res, const float *g, const float *b, int base,
+                 int rows, int m) {
+  for (int i = 0; i < m; i += 2) {
+    HVX_Vector values[2][16];
+    int off = (i >> 5) * 128 + (i & 31) / 2;
+    for (int c = 0; c < 8; c++) {
+      auto pair = tl_hvx_convert_hf_to_sf(
+          reinterpret_cast<const HVX_Vector *>(project)[off + c * 16]);
+      auto add = tl_hvx_load<true>(bias + c * 32);
+      for (int j = 0; j < 2; j++) {
+        int r = base + i + j;
+        auto x = j ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+        values[j][c] = tl_hvx_add_sf(x, add);
+        values[j][c + 8] =
+            r < rows ? tl_hvx_load<true>(res + r * 256 + c * 32) : Q6_V_vzero();
+      }
+    }
+    for (int j = 0; j < 2; j++)
+      sd_normalize<512>(values[j], g, b);
+    auto out =
+        reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * 256 + (i & 31) / 2;
+    for (int c = 0; c < 16; c++)
       out[c * 16] = tl_hvx_convert_sf_to_hf(values[0][c], values[1][c]);
   }
 }

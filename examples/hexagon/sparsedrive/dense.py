@@ -123,32 +123,26 @@ def dense(k, n, workers, *, queries=0):
 
 
 def feed_forward(k, workers):
-    """Input normalization, two affine layers, skip projection and final normalization."""
+    """Project the aggregate if present, normalize, then apply the MLP and skip branch."""
     if k not in (256, 512):
         raise ValueError("Expected a sparse head FFN")
     m, h = 64, 2 * k
-    source = SOURCE + Path(__file__).with_name("ffn.h").read_text()
+    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
 
-    @T.prim_func
-    def block(
-        y: T.Tensor((1,), "float32"),
-        x: T.Tensor((1,), "float32"),
-        res: T.Tensor((1,), "float32"),
-        gamma: T.Tensor((k,), "float32"),
-        beta: T.Tensor((k,), "float32"),
-        hidden: T.Tensor((k * h,), "float16"),
-        bias: T.Tensor((h,), "float32"),
-        output: T.Tensor((h * 256,), "float16"),
-        out_bias: T.Tensor((256,), "float32"),
-        identity: T.Tensor((k * 256,), "float16"),
-        id_bias: T.Tensor((256,), "float32"),
-        post_g: T.Tensor((256,), "float32"),
-        post_b: T.Tensor((256,), "float32"),
-        rows: T.int32,
-    ):
+    @T.macro
+    def run(y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.import_source(source)
-            T.annotate_dma_only(hidden, output, identity)
+            if k == 512:
+                T.annotate_dma_only(hidden, output, identity, proj)
+                wp = T.alloc_global((256 * 256,), "float16", scope="global.vtcm")
+                bp = T.make_tensor_from_addr(T.address_of(wp[0]), (256, 256), "float16", storage_scope="shared.dyn")
+                sampled = T.alloc_shared((m, 256), "float16")
+                T.annotate_layout({bp: make_hmx_weight_layout(bp, True), sampled: make_hmx_activation_layout(sampled)})
+                if wk == 3:
+                    T.dma_copy(proj, wp)
+            else:
+                T.annotate_dma_only(hidden, output, identity)
             w0 = T.alloc_global((k * h,), "float16", scope="global.vtcm")
             w1 = T.alloc_global((h * 256,), "float16", scope="global.vtcm")
             w2 = T.alloc_global((k * 256,), "float16", scope="global.vtcm")
@@ -181,20 +175,38 @@ def feed_forward(k, workers):
             for i in T.serial(T.ceildiv(rows, m * workers)):
                 base = (i * workers + wk) * m
                 if base < rows:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_ffn_inputs<{k}>",
-                            a.access_ptr("w"),
-                            x.access_ptr("r"),
-                            res.access_ptr("r"),
-                            gamma.access_ptr("r"),
-                            beta.access_ptr("r"),
-                            base,
-                            rows,
-                            m,
+                    if k == 512:
+                        T.evaluate(T.call_extern("void", "sd_load<256>", sampled.access_ptr("w"), x.access_ptr("r"), base, rows, m))
+                        T.gemm(sampled, bp, c, transpose_B=True, clear_accum=True)
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_projected_ffn",
+                                a.access_ptr("w"),
+                                c.access_ptr("r"),
+                                proj_b.access_ptr("r"),
+                                res.access_ptr("r"),
+                                gamma.access_ptr("r"),
+                                beta.access_ptr("r"),
+                                base,
+                                rows,
+                                m,
+                            )
                         )
-                    )
+                    else:
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_ffn_inputs",
+                                a.access_ptr("w"),
+                                x.access_ptr("r"),
+                                gamma.access_ptr("r"),
+                                beta.access_ptr("r"),
+                                base,
+                                rows,
+                                m,
+                            )
+                        )
                     T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
                     T.evaluate(T.call_extern("void", f"sd_hidden<{h}>", z.access_ptr("rw"), bias.access_ptr("r"), m))
                     T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
@@ -215,6 +227,49 @@ def feed_forward(k, workers):
                             m,
                         )
                     )
+
+    if k == 512:
+
+        @T.prim_func
+        def projected(
+            y: T.Tensor((1,), "float32"),
+            x: T.Tensor((1,), "float32"),
+            res: T.Tensor((1,), "float32"),
+            gamma: T.Tensor((k,), "float32"),
+            beta: T.Tensor((k,), "float32"),
+            hidden: T.Tensor((k * h,), "float16"),
+            bias: T.Tensor((h,), "float32"),
+            output: T.Tensor((h * 256,), "float16"),
+            out_bias: T.Tensor((256,), "float32"),
+            identity: T.Tensor((k * 256,), "float16"),
+            id_bias: T.Tensor((256,), "float32"),
+            post_g: T.Tensor((256,), "float32"),
+            post_b: T.Tensor((256,), "float32"),
+            rows: T.int32,
+            proj: T.Tensor((256 * 256,), "float16"),
+            proj_b: T.Tensor((256,), "float32"),
+        ):
+            run(y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b)
+
+        return projected
+
+    @T.prim_func
+    def block(
+        y: T.Tensor((1,), "float32"),
+        x: T.Tensor((1,), "float32"),
+        gamma: T.Tensor((k,), "float32"),
+        beta: T.Tensor((k,), "float32"),
+        hidden: T.Tensor((k * h,), "float16"),
+        bias: T.Tensor((h,), "float32"),
+        output: T.Tensor((h * 256,), "float16"),
+        out_bias: T.Tensor((256,), "float32"),
+        identity: T.Tensor((k * 256,), "float16"),
+        id_bias: T.Tensor((256,), "float32"),
+        post_g: T.Tensor((256,), "float32"),
+        post_b: T.Tensor((256,), "float32"),
+        rows: T.int32,
+    ):
+        run(y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, identity, id_bias)
 
     return block
 

@@ -31,15 +31,13 @@ class Layers(Schedule):
             return self.p.constants[key][0]
         return self.p.constant(key, tiles(np.asarray(self.p.params[module][name])[:n]))
 
-    def fc(self, module, x, name, *, output=None, camera=None):
-        n = self.p.params[module][name + "_weight"].shape[0]
-        if name == "logits":
-            n = 416 if module.startswith("head.det_head.") else 9600
-        if x.cols != 256 or n not in (256, 416, 9600):
+    def sampling_logits(self, module, x, *, output=None, camera=None):
+        rows, n = (900, 416) if module.startswith("head.det_head.") else (100, 9600)
+        if x.cols != 256 or (camera and x.rows != rows):
             raise ValueError("Invalid camera projection")
         y = output or Tensor(x.rows + (6 if camera else 0), n)
-        w = self.packed_weight(module, name + "_weight", n)
-        b = self.p.weight(module, name + "_bias")
+        w = self.packed_weight(module, "logits_weight", n)
+        b = self.p.weight(module, "logits_bias")
         if camera:
             self.call((camera_projection, x.rows), 3, x, w, b, y, *camera)
         else:
@@ -57,14 +55,19 @@ class Layers(Schedule):
     def add(self, x, y):
         return self.row("Add", Tensor(x.rows, x.cols), x, y)
 
-    def feed_forward(self, module, post, x, res=None):
+    def feed_forward(self, module, post, x, res=None, *, projection=None):
         k, h = (512, 1024) if res else (256, 512)
         out = Tensor(x.rows, 256)
         params = [self.p.weight(module, "norm_" + key) for key in ("gamma", "beta")]
         for branch, n in (("hidden", h), ("output", 256), ("identity", 256)):
             params.extend([self.packed_weight(module, branch + "_weight", n), self.p.weight(module, branch + "_bias")])
         params.extend(self.p.weight(post, key) for key in ("gamma", "beta"))
-        self.call((feed_forward, k), 0, out, x, res or x, *params, x.rows)
+        if res is not None:
+            weight = self.packed_weight(projection, "output_weight", 256)
+            bias = self.p.weight(projection, "output_bias")
+            self.call((feed_forward, k), 0, out, x, res, *params, x.rows, weight, bias)
+        else:
+            self.call((feed_forward, k), 0, out, x, *params, x.rows)
         return out
 
     def embedding(self, x, module=None):
@@ -283,7 +286,7 @@ class Perception(Layers):
         query = p.reserve(900, 416, "fixed")
         camera = p.reserve(6, 416, "fixed")
         assert camera.offset == query.offset + query.size
-        self.fc(module, self.add(x, pos), "logits", output=query)
+        self.sampling_logits(module, self.add(x, pos), output=query)
         logits = Tensor(906, 416, pool="fixed", offset=query.offset)
         self.results = dict(pos=pos, points=points, logits=logits, camera=camera)
         return self.finish()
@@ -293,14 +296,14 @@ class Perception(Layers):
         if initial:
             fixed = self.p.initial.results
             points, logits = fixed["points"], fixed["logits"]
-            self.fc(module, cam, "logits", output=fixed["camera"])
+            self.sampling_logits(module, cam, output=fixed["camera"])
         else:
             points = self.points(module, x, anchor)
-            logits = self.fc(module, x, "logits", camera=(pos, cam))
+            logits = self.sampling_logits(module, x, camera=(pos, cam))
         aggregate = self.sample(points, logits, self.p.weight(module, "logits_bias"))
         if self.debug:
             self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})
-        return self.fc(module, aggregate, "output")
+        return aggregate
 
     def build(self, name, warm, debug=False, *, intermediates=True):
         if name not in ("det", "map"):
@@ -342,8 +345,9 @@ class Perception(Layers):
                     x = self.attend(layer("gnn"), x, pos)
                     x = self.norm(layer("norm"), x)
             res = x
-            x = self.deform(layer("deformable"), x, a, pos, initial=det and i == 0)
-            x = self.feed_forward(layer("ffn"), layer("norm"), x, res)
+            projection = layer("deformable")
+            x = self.deform(projection, x, a, pos, initial=det and i == 0)
+            x = self.feed_forward(layer("ffn"), layer("norm"), x, res, projection=projection)
             mod = layer("refine")
             if det:
                 # Scores select fresh queries after the first refinement.

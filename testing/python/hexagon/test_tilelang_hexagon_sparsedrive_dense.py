@@ -33,7 +33,9 @@ def test_dense_source(k):
     assert "tl_hexagon_dma_" in plain[1] and "tl_grid_sync" in plain[1]
     assert f"sd_load<{k}>" in plain[1]
     assert f"sd_hidden<{k * 2}>" in ffn[1]
-    assert ffn[1].count("tl_hexagon_hmx_gemm<") == 3
+    assert ffn[1].count("tl_hexagon_hmx_gemm<") == (4 if k == 512 else 3)
+    assert ("sd_projected_ffn((" in ffn[1]) == (k == 512)
+    assert "static inline float sd_center_scale(" in ffn[1]
     assert "tl_crouton_pack_transposed" not in ffn[1]
 
 
