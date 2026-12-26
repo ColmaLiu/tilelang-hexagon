@@ -5,7 +5,7 @@ from pathlib import Path
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_weight_layout, make_hmx_activation_layout, make_hmx_output_layout
 
-from .attention_io import IO
+from .dense import SOURCE
 
 
 def detection_attention(keys, normalize, workers):
@@ -17,7 +17,7 @@ def detection_attention(keys, normalize, workers):
     rows = 900
     nk = (keys + 63) // 64 * 64
     root = Path(__file__).parent
-    source = IO + (root / "attention_rows.h").read_text() + (root / "attention_fused.h").read_text()
+    source = SOURCE + "".join((root / name).read_text() for name in ("attention_io.h", "attention_rows.h", "attention_fused.h"))
     params = 768 if normalize else 256
     if normalize:
         source += (root / "center.h").read_text() + (root / "ffn.h").read_text() + (root / "normalize.h").read_text()

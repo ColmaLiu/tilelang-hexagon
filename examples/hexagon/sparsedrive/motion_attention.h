@@ -125,41 +125,26 @@ TL_HEXAGON_IEEE_ARITHMETIC static inline void sd_motion_softmax(half *scores) {
     sd_object_softmax(scores);
     return;
   }
+  // The map branch attends to ten lines in a single padded tile.
   auto *a = reinterpret_cast<HVX_Vector *>(scores);
-  const int tail = D == 64 ? 19 : 10;
-  auto scale = tl_hvx_splat_f(D == 64 ? .125f : .1767766952966369f);
+  auto scale = tl_hvx_splat_f(.1767766952966369f);
   for (int i = 0; i < 16; i++) {
-    HVX_Vector v[2][D / 32];
-    for (int j = 0; j < D / 32; j++) {
-      auto pair = tl_hvx_convert_hf_to_sf(a[j * 16 + i]);
-      for (int t = 0; t < 2; t++) {
-        auto z = tl_hvx_mul_sf(t ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair), scale);
-        if (j == D / 32 - 1)
-          z = Q6_V_vmux_QVV(Q6_Q_vsetq_R(tail * 4), z, tl_hvx_splat_f(-1.e30f));
-        v[t][j] = z;
-      }
-    }
+    auto pair = tl_hvx_convert_hf_to_sf(a[i]);
+    HVX_Vector v[2] = {Q6_V_lo_W(pair), Q6_V_hi_W(pair)};
 #pragma clang loop unroll(full)
     for (int t = 0; t < 2; t++) {
-      auto peak = v[t][0];
-      if constexpr (D == 64)
-        peak = Q6_Vsf_vmax_VsfVsf(peak, v[t][1]);
+      auto z = tl_hvx_mul_sf(v[t], scale);
+      z = Q6_V_vmux_QVV(Q6_Q_vsetq_R(10 * 4), z, tl_hvx_splat_f(-1.e30f));
+      auto peak = z;
       for (int r = 64; r >= 4; r /= 2)
         peak = Q6_Vsf_vmax_VsfVsf(peak, Q6_V_vror_VR(peak, r));
-      auto sum = Q6_V_vzero();
-      for (int j = 0; j < D / 32; j++) {
-        v[t][j] = tl_hvx_exp_vsf(tl_hvx_sub_sf(v[t][j], peak));
-        sum = tl_hvx_add_sf(sum, v[t][j]);
-      }
-      // Keep both rows in HVX across the reduction and reciprocal.
+      auto e = tl_hvx_exp_vsf(tl_hvx_sub_sf(z, peak));
+      auto sum = tl_hvx_add_sf(Q6_V_vzero(), e);
       for (int r = 64; r >= 4; r /= 2)
         sum = tl_hvx_add_sf(sum, Q6_V_vror_VR(sum, r));
-      auto inv = tl_hvx_recip_vsf(sum);
-      for (int j = 0; j < D / 32; j++)
-        v[t][j] = tl_hvx_mul_sf(v[t][j], inv);
+      v[t] = tl_hvx_mul_sf(e, tl_hvx_recip_vsf(sum));
     }
-    for (int j = 0; j < D / 32; j++)
-      a[j * 16 + i] = tl_hvx_convert_sf_to_hf(v[0][j], v[1][j]);
+    a[i] = tl_hvx_convert_sf_to_hf(v[0], v[1]);
   }
 }
 

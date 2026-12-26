@@ -52,8 +52,7 @@ upstream model in inference mode.
 
 The batched C5 encoder shares filters across three views and submits
 all camera stages in a single item. The batch then runs six detection
-and map refinements, motion and planning,
-and decoding. On the dual board, detection and map run independently
+and map refinements, motion, planning and decoding. On the dual board, detection and map run independently
 for two refinements per call. They publish their outputs before joint
 prediction. Both generations of tracking and motion state remain resident.
 The runner swaps them only after decoding and optional checks succeed.
@@ -67,6 +66,12 @@ unpacking and the state swap. It excludes input preprocessing, setup and
 optional checks. Enable `intermediates=True` in `Heads` for all refinement
 outputs during golden comparisons.
 
+Detection computes projections, masked attention and the output merge
+in one kernel. Detection, map and the 51-key motion attention use an
+FP16 approximation of the exponential. They sum the mass in FP32.
+The ten-key motion branch uses FP32 exponentials. The approximation
+changes outputs, so compare complete sequences with their own feedback.
+
 ## Golden tests
 
 Run the opt-in device suites separately. The image tests take one frame
@@ -78,5 +83,5 @@ two-process test.
 ```bash
 export TL_HEXAGON_DEVICE_TEST=1
 export TL_SD_GOLDEN="$FRAME_DIRECTORY"
-python -m pytest -q testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{perception,motion,motion_fast,dual}.py
+python -m pytest -q testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{attention,perception,motion,motion_fast,dual}.py
 ```

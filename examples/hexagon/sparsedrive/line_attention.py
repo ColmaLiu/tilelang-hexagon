@@ -38,7 +38,6 @@ def line_attention(workers):
             k = T.alloc_shared((128, 32), "float16")
             v = T.alloc_shared((128, 32), "float16")
             scores = T.alloc_shared((128, 128), "float16")
-            scratch = T.alloc_shared((2, 128), "float32")
             inv = T.alloc_shared((128,), "float32")
             result = T.alloc_shared((128, 256), "float16")
             T.annotate_layout(
@@ -91,11 +90,11 @@ def line_attention(workers):
                     T.evaluate(
                         T.call_extern(
                             "void",
-                            "sd_attention_rows<128,128,32>",
+                            "sd_attention_softmax<128>",
                             scores.access_ptr("rw"),
                             mask.access_ptr("r"),
                             inv.access_ptr("w"),
-                            scratch.access_ptr("w"),
+                            100,
                         )
                     )
                     T.gemm(scores, v, t, clear_accum=True)
