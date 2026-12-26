@@ -76,13 +76,22 @@ sd_screen(const float *pt, const float *m, float guard, float *out) {
   return Q6_R_vextract_VR(bit, 0);
 }
 
+template <bool Split = false>
 static inline void sd_visible(int32_t *data, const float *xyz,
                               const float *proj, int first, int count, int p,
                               int n, int id, int workers) {
   auto base = xyz + first * p * 3;
-  for (int cam = id; cam < 6; cam += workers) {
+  // Twelve half-cameras give three ranges to each of four workers.
+  // Split only between complete input vectors to keep the lane order.
+  int size = count * p;
+  int middle = Split ? ((size + 32) / 64 * 32) : size;
+  for (int task = id; task < (Split ? 12 : 6); task += workers) {
+    int cam = task % 6;
+    int second = task / 6;
+    int start = second ? middle : 0;
+    int end = second ? size : middle;
     int32_t *head = data + cam * (n * 3 + 32);
-    auto hits = reinterpret_cast<SdVisible *>(head + 32);
+    auto hits = reinterpret_cast<SdVisible *>(head + 32) + second * (n / 64);
     int valid = 0;
     auto m = proj + cam * 16;
     float guard = 0;
@@ -121,8 +130,8 @@ static inline void sd_visible(int32_t *data, const float *xyz,
       if (u > 0 && u < 1 && v > 0 && v < 1)
         append(j, u, v);
     };
-    int j = 0;
-    for (; j + 32 <= count * p; j += 32) {
+    int j = start;
+    for (; j + 32 <= end; j += 32) {
       alignas(128) float tmp[96];
       auto keep = sd_screen(base + j * 3, m, guard, tmp);
 
@@ -179,9 +188,9 @@ static inline void sd_visible(int32_t *data, const float *xyz,
           exact(index);
       }
     }
-    for (; j < count * p; j++)
+    for (; j < end; j++)
       exact(j);
-    *head = valid;
+    head[second] = valid;
     while (valid % 32)
       append(0, 0, 0);
   }
@@ -240,7 +249,7 @@ struct alignas(16) SdSample {
 };
 static_assert(sizeof(SdSample) == 16);
 
-template <bool Byte = false>
+template <bool Byte = false, bool Split = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
              int level, int offset, int block, const float *quant) {
@@ -260,7 +269,19 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
   int valid = data[0] - offset;
   if (valid > block)
     valid = block;
+  // Join the two ranges in input order. Skip padding at the end of
+  // the first range without flushing the bin heads or loading a patch
+  // twice. No lane from either padded tail enters the linked lists.
+  int first = valid;
+  int pivot = (first + 31) & ~31;
+  if constexpr (Split)
+    valid = pivot + data[1];
   for (int i = 0; i < valid; i += 32) {
+    if constexpr (Split) {
+      if (i == pivot)
+        hits =
+            reinterpret_cast<const HVX_Vector *>(data + 32) + 3 * (block / 64);
+    }
     HVX_Vector x = tl_hvx_sub_sf(tl_hvx_mul_sf(hits[0], width), half);
     HVX_Vector y = tl_hvx_sub_sf(tl_hvx_mul_sf(hits[1], height), half);
     auto col =
@@ -324,7 +345,7 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
     // reads of the previous records from VTCM are expensive on both DSPs.
     alignas(128) int indices[32];
     *reinterpret_cast<HVX_Vector *>(indices) = key;
-    int live = valid - i;
+    int live = (Split && i < pivot ? first : valid) - i;
     if (live > 32)
       live = 32;
     for (int q = 0; q < live; ++q) {
