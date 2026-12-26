@@ -395,6 +395,16 @@ class OfflineSession(Session):
         self._record_load(bid, offset, nbytes, name, start, expect)
         return expect
 
+    def _load_strided(self, bid: int, offset: int, nbytes: int, path: str, start: int, piece: int, stride: int) -> int:
+        """A load for each piece. The client replays them on the device, where round trips are short."""
+        done = 0
+        while done < nbytes:
+            got = self._load(bid, offset + done, piece, path, start + done // piece * stride)
+            done += got
+            if got < piece:
+                break
+        return done
+
     def _read(self, bid: int, offset: int, n: int) -> bytes:
         raise RuntimeError("DeviceBuffer.read needs a device, an offline Session has none")
 

@@ -678,6 +678,16 @@ def test_setup_records_calls_in_order_and_stores_equal_writes_once(fake_build, t
     assert recorded == sent
 
 
+def test_a_strided_load_is_recorded_piece_by_piece(fake_build):
+    s = _open_offline()
+    a = s.buffer(1024)
+    assert a.at(128, 300).load("/data/bundle", 4096, piece=100, stride=2000) == 300
+    assert a.at(0, 300).load("/data/bundle", 7950, piece=100, stride=2000) == 150  # the file has 10000 bytes
+    loads = [(r["offset"], r["size"], r["start"], r["expect"]) for r in s._setup if r["op"] == "load"]
+    assert loads == [(128, 100, 4096, 100), (228, 100, 6096, 100), (328, 100, 8096, 100), (0, 100, 7950, 100), (100, 100, 9950, 50)]
+    s.close()
+
+
 def test_offline_errors_name_the_operation(fake_build):
     s = _open_offline()
     a = s.buffer(128)

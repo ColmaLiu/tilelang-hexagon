@@ -1224,6 +1224,9 @@ def test_a_buffer_loads_a_range_of_a_device_file(sess, tmp_path):
     got = torch.frombuffer(bytearray(buf.read()), dtype=torch.float32)
     torch.testing.assert_close(got, torch.cat([data[3 * N :], data[N : 2 * N], sevens]))
     torch.testing.assert_close(k_add(x, buf), x + data[3 * N :])
+    # Halves of the file's first and third N floats, in one request.
+    assert buf.at(0, N * 4).load(path, piece=N * 2, stride=2 * N * 4) == N * 4
+    torch.testing.assert_close(k_add(x, buf), x + torch.cat([data[: N // 2], data[2 * N : 2 * N + N // 2]]))
     with pytest.raises(RuntimeError, match="could not read"):
         buf.load(f"{sess._device_dir}/missing.bin")
     buf.free()
@@ -1855,12 +1858,32 @@ def test_resident_writes_keep_large_contiguous_storage_and_preserve_byte_order()
     instance._closed = True
 
 
+def test_load_requests():
+    """A strided load is one request. Without a stride, and where the pieces are contiguous, the request is the plain one."""
+    sock = _WireSocket(reply=struct.pack("<q", 128) * 5)
+    instance, buffer = _wire_session(sock)
+    plain = struct.pack("<BiQQQI", 7, 0, 0, 128, 4096, 6) + b"/model"
+    for options in ({}, {"piece": 128, "stride": 4096}, {"piece": 32, "stride": 32}):
+        assert buffer.load("/model", 4096, **options) == 128
+        assert sock.sent.pop() == plain
+    assert buffer.load("/model", 4096, piece=32, stride=8192) == 128
+    assert sock.sent.pop() == struct.pack("<BiQQQQQI", session._OP_LOAD_STRIDED, 0, 0, 128, 4096, 32, 8192, 6) + b"/model"
+    for options in ({"piece": 32}, {"stride": 32}, {"piece": 0, "stride": 32}, {"piece": 48, "stride": 64}, {"piece": 64, "stride": 32}):
+        with pytest.raises(ValueError, match="a strided load needs"):
+            buffer.load("/model", **options)
+    for start in (-1, (1 << 63) - 4096):
+        with pytest.raises(ValueError, match="a strided load cannot read 4 pieces"):
+            buffer.load("/model", start, piece=32, stride=8192)
+    assert not sock.sent
+    instance._closed = True
+
+
 @pytest.mark.parametrize("failure", [TimeoutError, KeyboardInterrupt])
 @pytest.mark.parametrize(
     "operation,phase",
     [
         (op, phase)
-        for op in ("run", "pipeline", "write", "read", "load", "timing", "allocate", "free", "stream_free", "sequence")
+        for op in ("run", "pipeline", "write", "read", "load", "strided_load", "timing", "allocate", "free", "stream_free", "sequence")
         for phase in ("send", "reply")
         if (op, phase) != ("free", "reply")
     ],
@@ -1868,7 +1891,7 @@ def test_resident_writes_keep_large_contiguous_storage_and_preserve_byte_order()
 def test_interrupted_wire_operation_invalidates_session_and_buffers(operation, phase, failure):
     # For multibyte replies, consume a prefix before failing. No future
     # allocation may mistake the missing reply's tail for a buffer ID.
-    prefix = b"\0" if phase == "reply" and operation in ("read", "load", "timing", "allocate", "sequence") else b""
+    prefix = b"\0" if phase == "reply" and operation in ("read", "load", "strided_load", "timing", "allocate", "sequence") else b""
     sock = _WireSocket(prefix, failure("interrupted exchange"), phase == "send")
     instance, buffer = _wire_session(sock)
     kernel = instance.kernels[0]
@@ -1879,6 +1902,7 @@ def test_interrupted_wire_operation_invalidates_session_and_buffers(operation, p
         "write": lambda: buffer.write(b"test"),
         "read": lambda: buffer.read(4),
         "load": lambda: buffer.load("/model"),
+        "strided_load": lambda: buffer.load("/model", piece=32, stride=64),
         "timing": instance.last_run_seconds,
         "allocate": lambda: instance.buffer(128),
         "free": buffer.free,
