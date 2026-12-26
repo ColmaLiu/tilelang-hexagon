@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .dense import dense, feed_forward, tiles, anchor_branch
+from .camera import distribution, factors
 from .heads import attention, query_sampler
 from .projection import linear, rows_kernel
 from .resident import Schedule, Tensor, align
@@ -36,8 +38,32 @@ class Layers(Schedule):
         self.call((rows_kernel,), 0, y, *args, OPS.index(name), rows or y.rows, y.cols if n is None else n, k, start, count or y.rows)
         return y
 
+    def packed_weight(self, module, name, n):
+        key = (module, name, "tiles", n)
+        if key in self.p.constants:
+            return self.p.constants[key][0]
+        return self.p.constant(key, tiles(np.asarray(self.p.params[module][name])[:n]))
+
     def fc(self, module, x, name="", width=None, relu=False, skip=None, offset=0, depth=None, rows=None, bias=None):
         prefix = name + "_" if name else ""
+        param = self.p.params[module][prefix + "weight"]
+        out, k = param.shape
+        use_tiles = (
+            self.p.optimized
+            and k == x.cols
+            and k in (128, 256, 512, 1024)
+            and (width or out) in (128, 256, 416, 512, 1024, 9600)
+            and (width or out) <= out
+            and not offset
+            and (depth is None or depth == k)
+        )
+        if use_tiles:
+            n = width or out
+            y = Tensor(rows or x.rows, n)
+            w = self.packed_weight(module, prefix + "weight", n)
+            b = self.p.weight(module, prefix + "bias")
+            self.call((dense, k, n, False), 4, x, w, b, skip or x, y, y.rows, int(relu) + 2 * int(skip is not None), self.p.clock)
+            return y
         w = self.p.weight(module, prefix + "weight")
         b = bias or self.p.weight(module, prefix + "bias")
         m = rows or x.rows
@@ -67,6 +93,16 @@ class Layers(Schedule):
     def add(self, x, y, cat=False, rows=None):
         return self.row("Cat" if cat else "Add", Tensor(rows or x.rows, x.cols + int(cat) * y.cols), x, y, k=x.cols)
 
+    def fused(self, module, post, x, res=None):
+        k, h = (512, 1024) if res else (256, 512)
+        out = Tensor(x.rows, 256)
+        params = [self.p.weight(module, "norm_" + key) for key in ("gamma", "beta")]
+        for branch, n in (("hidden", h), ("output", 256), ("identity", 256)):
+            params.extend([self.packed_weight(module, branch + "_weight", n), self.p.weight(module, branch + "_bias")])
+        params.extend(self.p.weight(post, key) for key in ("gamma", "beta"))
+        self.call((feed_forward, k), 0, out, x, res or x, *params, x.rows)
+        return out
+
     def ffn(self, module, x):
         norm = self.norm(module, x, "norm")
         skip = self.fc(module, norm, "identity")
@@ -78,6 +114,22 @@ class Layers(Schedule):
         out = []
         for branch, start, d, n in branches:
             prefix = f"head.{'det' if det else 'map'}_head.anchor_encoder.{branch}_fc."
+            if det and self.p.optimized:
+                key = ("chain", prefix)
+                if key not in self.p.constants:
+                    panels = []
+                    affine = []
+                    for index in range(4):
+                        mod = self.p.params[prefix + str(index * 3)]
+                        norm = self.p.params[prefix + str(index * 3 + 2)]
+                        panels.append(tiles(np.asarray(mod["weight"])[:n, :n]))
+                        affine.extend([np.asarray(mod["bias"])[:n], np.asarray(norm["gamma"]), np.asarray(norm["beta"])])
+                    self.p.constant(key, np.concatenate(panels))
+                    self.p.constant(("params", prefix), np.stack(affine))
+                z = Tensor(a.rows, n)
+                self.call((anchor_branch, n), 0, z, a, self.p.constants[key][0], self.p.constants["params", prefix][0], a.rows, start, d)
+                out.append(z)
+                continue
             z = a
             for i in range(4 if det else 2):
                 z = self.fc(prefix + str(3 * i), z, width=n, relu=True, offset=start if i == 0 else 0, depth=d if i == 0 else n)
@@ -128,17 +180,27 @@ class Perception(Layers):
         for i in range(2):
             cam = self.fc(module, cam, f"camera{i}", relu=True, depth=12 if i == 0 else 256)
             cam = self.norm(module, cam, f"norm{i}")
-        base = self.row("Camera", Tensor(6 * r, 256), self.add(x, pos), cam)
-        logits = self.fc(module, base, "logits", 32 * p)
-        prob = Tensor(r, 192 * p)
-        for start, count in stripes(r, 300 if p == 13 else 24):
-            self.row("Probability", prob, logits, k=p, start=start, count=count)
+        if self.p.optimized:
+            base = Tensor(r + 6, 256)
+            self.call((factors, r), 0, base, x, pos, cam)
+            logits = self.fc(module, base, "logits", 32 * p)
+            prob = Tensor(r, 192 * p)
+            bias = self.p.weight(module, "logits_bias")
+            for start, count in stripes(r, 300 if p == 13 else 24):
+                self.call((distribution, r), 0, prob, logits, bias, start, count)
+        else:
+            base = self.row("Camera", Tensor(6 * r, 256), self.add(x, pos), cam)
+            logits = self.fc(module, base, "logits", 32 * p)
+            prob = Tensor(r, 192 * p)
+            for start, count in stripes(r, 300 if p == 13 else 24):
+                self.row("Probability", prob, logits, k=p, start=start, count=count)
         aggregate = Tensor(r, 256)
         for start, count in stripes(r, 300 if p == 13 else (18 if self.p.workers == 6 else 16)):
             self.call((query_sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, start, count, 8, 0)
         if self.debug:
             self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})
-        return self.add(self.fc(module, aggregate, "output"), x, True)
+        out = self.fc(module, aggregate, "output")
+        return out if self.p.optimized else self.add(out, x, True)
 
     def build(self, name, warm, debug=False):
         if name not in ("det", "map"):
@@ -173,9 +235,13 @@ class Perception(Layers):
             if i or not det:
                 x = self.attend(layer("gnn"), x, pos)
                 x = self.norm(layer("norm"), x)
+            res = x
             x = self.deform(layer("deformable"), x, a, pos)
-            x = self.ffn(layer("ffn"), x)
-            x = self.norm(layer("norm"), x)
+            if self.p.optimized:
+                x = self.fused(layer("ffn"), layer("norm"), x, res)
+            else:
+                x = self.ffn(layer("ffn"), x)
+                x = self.norm(layer("norm"), x)
             mod = layer("refine")
             z = self.add(x, pos)
             delta = self.branch(mod, "regression", z, d, 2)

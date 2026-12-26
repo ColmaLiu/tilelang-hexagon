@@ -1,0 +1,162 @@
+#ifndef TL_SPARSEDRIVE_FFN
+#define TL_SPARSEDRIVE_FFN
+
+// Normalize one row in registers, keeping centered variance and affine math
+// in FP32. Broadcast the same reduction lane to every output channel.
+static inline HVX_Vector sd_horizontal(HVX_Vector v) {
+  for (int i = 64; i >= 4; i /= 2)
+    v = tl_hvx_add_sf(v, Q6_V_vror_VR(v, i));
+  return Q6_V_vsplat_R(Q6_R_vextract_VR(v, 0));
+}
+
+template <int N>
+static inline void sd_normalize(HVX_Vector *v, const float *g, const float *b) {
+  auto sum = Q6_V_vzero();
+  for (int j = 0; j < N / 32; j++)
+    sum = tl_hvx_add_sf(sum, v[j]);
+  auto inv = tl_hvx_splat_f(1.f / N);
+  auto mean = tl_hvx_mul_sf(sd_horizontal(sum), inv);
+  sum = Q6_V_vzero();
+  for (int j = 0; j < N / 32; j++) {
+    v[j] = tl_hvx_sub_sf(v[j], mean);
+    sum = tl_hvx_add_sf(sum, tl_hvx_mul_sf(v[j], v[j]));
+  }
+  auto scale = tl_hvx_rsqrt_vsf(tl_hvx_add_sf(
+      tl_hvx_mul_sf(sd_horizontal(sum), inv), tl_hvx_splat_f(1.e-5f)));
+  for (int j = 0; j < N / 32; j++) {
+    auto a = tl_hvx_mul_sf(v[j], scale);
+    v[j] = tl_hvx_add_sf(tl_hvx_mul_sf(a, tl_hvx_load<true>(g + 32 * j)),
+                         tl_hvx_load<true>(b + 32 * j));
+  }
+}
+
+template <int K>
+static inline void sd_ffn_inputs(half *dst, const float *x, const float *res,
+                                 const float *g, const float *b, int base,
+                                 int rows, int m) {
+  for (int i = 0; i < m; i += 2) {
+    HVX_Vector values[2][K / 32];
+    for (int j = 0; j < 2; j++) {
+      int r = base + i + j;
+      for (int c = 0; c < K / 32; c++) {
+        auto src = c < 8 ? x : res;
+        values[j][c] = r < rows
+                           ? tl_hvx_load<true>(src + r * 256 + (c % 8) * 32)
+                           : Q6_V_vzero();
+      }
+      sd_normalize<K>(values[j], g, b);
+    }
+    auto out =
+        reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * (K / 2) + (i & 31) / 2;
+    for (int c = 0; c < K / 32; c++)
+      out[c * 16] = tl_hvx_convert_sf_to_hf(values[0][c], values[1][c]);
+  }
+}
+
+template <int N>
+static inline void sd_hidden(half *src, const float *b, int m) {
+  for (int i = 0; i < m / 32; i++)
+    for (int j = 0; j < N; j += 32) {
+      auto bias = tl_hvx_load<true>(b + j);
+      auto tile = reinterpret_cast<HVX_Vector *>(src) + (i * N + j) / 2;
+      for (int r = 0; r < 16; r++) {
+        auto v = tl_hvx_convert_hf_to_sf(tile[r]);
+        auto a =
+            Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(Q6_V_lo_W(v), bias), Q6_V_vzero());
+        auto d =
+            Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(Q6_V_hi_W(v), bias), Q6_V_vzero());
+        tile[r] = tl_hvx_convert_sf_to_hf(a, d);
+      }
+    }
+}
+
+static inline void sd_residual(float *dst, const half *a, const half *skip,
+                               const float *bias, const float *id_bias,
+                               const float *gamma, const float *beta, int base,
+                               int rows, int m) {
+  for (int i = 0; i < m && base + i < rows; i += 2) {
+    HVX_Vector val[2][8];
+    for (int j = 0; j < 8; j++) {
+      int off = (i >> 5) * 128 + (i % 32) / 2 + j * 16;
+      auto x =
+          tl_hvx_convert_hf_to_sf(reinterpret_cast<const HVX_Vector *>(a)[off]);
+      auto y = tl_hvx_convert_hf_to_sf(
+          reinterpret_cast<const HVX_Vector *>(skip)[off]);
+      auto add = [&](HVX_Vector u, HVX_Vector v) {
+        return tl_hvx_add_sf(
+            tl_hvx_add_sf(u, tl_hvx_load<true>(bias + j * 32)),
+            tl_hvx_add_sf(v, tl_hvx_load<true>(id_bias + j * 32)));
+      };
+      val[0][j] = add(Q6_V_lo_W(x), Q6_V_lo_W(y));
+      val[1][j] = add(Q6_V_hi_W(x), Q6_V_hi_W(y));
+    }
+    for (int r = 0; r < 2 && base + i + r < rows; r++) {
+      sd_normalize<256>(val[r], gamma, beta);
+      for (int j = 0; j < 8; j++)
+        tl_hvx_store<true>(dst + (base + i + r) * 256 + j * 32, val[r][j]);
+    }
+  }
+}
+#endif
+#ifndef TL_SPARSEDRIVE_ANCHOR
+#define TL_SPARSEDRIVE_ANCHOR
+
+template <int Width>
+static inline void sd_anchor_input(half *dst, float *scales, const float *x,
+                                   int base, int rows, int m, int start,
+                                   int size) {
+  for (int i = 0; i < m; i += 2) {
+    auto target = reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * (Width / 2) +
+                  (i & 31) / 2;
+    for (int j = 0; j < Width / 32; j++)
+      target[j * 16] = Q6_V_vzero();
+    for (int t = 0; t < 2; t++) {
+      int r = base + i + t;
+      scales[i + t] = 1;
+      if (r >= rows)
+        continue;
+      auto src = x + r * 11 + start;
+      if (!start)
+        scales[i + t] = sd_center_scale(src);
+      for (int j = 0; j < size; j++)
+        reinterpret_cast<half *>(target)[j * 2 + t] =
+            half(src[j] / scales[i + t]);
+    }
+  }
+}
+
+template <int N>
+static inline void sd_anchor_layer(half *dst, float *out, const half *x,
+                                   const float *scales, const float *params,
+                                   int base, int rows, int m, int layer,
+                                   int last) {
+  const float *b = params + layer * N * 3;
+  for (int i = 0; i < m; i += 2) {
+    HVX_Vector values[2][N / 32];
+    auto off = (i >> 5) * (N / 2) + (i & 31) / 2;
+    for (int j = 0; j < N / 32; j++) {
+      auto pair = tl_hvx_convert_hf_to_sf(
+          reinterpret_cast<const HVX_Vector *>(x)[off + j * 16]);
+      auto bias = tl_hvx_load<true>(b + 32 * j);
+      for (int t = 0; t < 2; t++) {
+        auto y = t ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
+        if (!layer)
+          y = tl_hvx_mul_sf(y, tl_hvx_splat_f(scales[i + t]));
+        values[t][j] = Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(y, bias), Q6_V_vzero());
+      }
+    }
+    for (int t = 0; t < 2; t++)
+      sd_normalize<N>(values[t], b + N, b + 2 * N);
+    for (int j = 0; j < N / 32; j++) {
+      if (last) {
+        for (int t = 0; t < 2; t++)
+          if (base + i + t < rows)
+            tl_hvx_store<true>(out + (base + i + t) * N + j * 32, values[t][j]);
+      } else {
+        reinterpret_cast<HVX_Vector *>(dst)[off + j * 16] =
+            tl_hvx_convert_sf_to_hf(values[0][j], values[1][j]);
+      }
+    }
+  }
+}
+#endif

@@ -92,7 +92,7 @@ class Motion(Layers):
             x = self.norm(layer(2), x)
             x = self.attend(layer(3), x, pos, map_key, map_pos)
             x = self.norm(layer(4), x)
-            x = self.norm(layer(6), self.ffn(layer(5), x))
+            x = self.fused(layer(5), layer(6), x) if self.p.optimized else self.norm(layer(6), self.ffn(layer(5), x))
         self.tag = "modes"
         self.op("Save", new_hist, hist, x)
         both = self.add(x, pos)
