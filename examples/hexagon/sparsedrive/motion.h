@@ -37,6 +37,9 @@ static inline SdTrack sd_track(int r, const float *scores, const int32_t *ids,
 }
 
 static inline void sd_window(float *dst, const float *src, int r, int stride) {
+  bool compact = stride == 0;
+  if (compact)
+    stride = 1;
   int width = 22 / stride;
   for (int i = 0; i < 9; i++) {
     int y = r / width * stride + i / 3 - 1, x = r % width * stride + i % 3 - 1;
@@ -45,7 +48,8 @@ static inline void sd_window(float *dst, const float *src, int r, int stride) {
       for (int j = 0; j < 256; j++)
         dst[j * 9 + i] = 0;
     } else if (stride == 1) {
-      auto p = reinterpret_cast<const half *>(src) + 14784 * 256 + base;
+      auto p = reinterpret_cast<const half *>(src) +
+               (compact ? 0 : 14784 * 256) + base;
       for (int j = 0; j < 256; j++)
         dst[j * 9 + i] = float(p[j]);
     } else {
@@ -55,9 +59,41 @@ static inline void sd_window(float *dst, const float *src, int r, int stride) {
   }
 }
 
+// The priors use 64 frequencies per coordinate. Reduce modulo pi before
+// evaluating paired sine and cosine series on [-pi/2, pi/2].
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_wave(float *out, const float *wave, float z) {
+  for (int j = 0; j < 128; j += 64) {
+    auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(tl_hvx_load<true>(wave + j + 32),
+                                              tl_hvx_load<true>(wave + j), -4));
+    auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), tl_hvx_recip_vsf(frequency));
+    auto x = tl_hvx_mul_sf(a, tl_hvx_splat_f(0.3183098861837907f));
+    auto bias = tl_hvx_splat_f(0x1.8p23f);
+    auto index = Q6_Vw_vsub_VwVw(Q6_Vsf_vadd_VsfVsf(x, bias), bias);
+    auto sign = Q6_Vw_vasl_VwR(index, 31);
+    auto n = Q6_Vsf_equals_Vw(index);
+    auto r = tl_hvx_sub_sf(a, tl_hvx_mul_sf(n, tl_hvx_splat_f(3.140625f)));
+    r = tl_hvx_sub_sf(r,
+                      tl_hvx_mul_sf(n, tl_hvx_splat_f(.00096765358979323846f)));
+    auto t = tl_hvx_mul_sf(r, r);
+    auto step = [&](HVX_Vector v, float c) {
+      return tl_hvx_add_sf(tl_hvx_mul_sf(t, v), tl_hvx_splat_f(c));
+    };
+    auto s = step(tl_hvx_splat_f(-1.f / 39916800), 1.f / 362880);
+    s = step(step(s, -1.f / 5040), 1.f / 120);
+    s = tl_hvx_mul_sf(r, step(step(s, -1.f / 6), 1));
+    auto c = step(tl_hvx_splat_f(1.f / 479001600), -1.f / 3628800);
+    c = step(step(c, 1.f / 40320), -1.f / 720);
+    c = step(step(step(c, 1.f / 24), -.5f), 1);
+    auto sc = Q6_W_vshuff_VVR(Q6_V_vxor_VV(c, sign), Q6_V_vxor_VV(s, sign), -4);
+    tl_hvx_store<true>(out + j, Q6_V_lo_W(sc));
+    tl_hvx_store<true>(out + j + 32, Q6_V_hi_W(sc));
+  }
+}
+
 static inline void sd_modes(float *out, int r, const float *prior,
                             const float *wave, const float *cls,
-                            const float *box, bool ego) {
+                            const float *box, bool ego, bool vectorized) {
   float xy[2];
   if (ego) {
     xy[0] = prior[2 * r];
@@ -73,6 +109,10 @@ static inline void sd_modes(float *out, int r, const float *prior,
   }
   for (int axis = 0; axis < 2; axis++) {
     float z = 6.283185307179586f * xy[1 - axis];
+    if (vectorized) {
+      sd_wave(out + 128 * axis, wave, z);
+      continue;
+    }
     for (int j = 0; j < 128; j += 2) {
       float t = z / wave[j];
       out[128 * axis + j] = sinf(t);
@@ -188,7 +228,7 @@ static inline void sd_joint(float *y, const float *a, const float *b,
                reinterpret_cast<const SdTrack *>(d)[r].length);
       break;
     case Modes:
-      sd_modes(out, r, a, b, c, d, rows == 18);
+      sd_modes(out, r, a, b, c, d, rows == 18, k);
       break;
     case Expand:
       for (int j = 0; j < n; j += 32)

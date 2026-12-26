@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from .front import front_p5
 from .perception import Layers, stripes
 from .projection import rows_kernel
 from .resident import Tensor
@@ -22,9 +23,12 @@ class Motion(Layers):
 
     def ego(self, status):
         x = self.p.image
+        if self.p.sampler:
+            x = Tensor(176, 256, "e")
+            self.call((front_p5, self.p.quant is not None), 0, x, self.p.image, self.p.quant or self.p.pose)
         for i, m in enumerate((176, 44)):
             module = f"ego_conv_{i}"
-            windows = self.op("Window", Tensor(m, 2304), x, k=i + 1)
+            windows = self.op("Window", Tensor(m, 2304), x, k=0 if i == 0 and self.p.sampler else i + 1)
             b = self.op("Widen", Tensor(1, 256), self.p.weight(module, "bias"))
             x = self.fc(module, windows, bias=b, relu=bool(i))
         x = self.op("Pool", Tensor(1, 256), x)
@@ -57,7 +61,14 @@ class Motion(Layers):
         wave = self.p.weight("motion_priors", "wavelength")
         enc = "head.motion_plan_head." + name + "_anchor_encoder."
         x = self.op(
-            "Modes", Tensor(count, 256), prior, wave, self.p.exports["det.classification.5"], self.p.exports["det.prediction.5"], limit=432
+            "Modes",
+            Tensor(count, 256),
+            prior,
+            wave,
+            self.p.exports["det.classification.5"],
+            self.p.exports["det.prediction.5"],
+            k=int(self.p.fused),
+            limit=1800 if self.p.fused else 432,
         )
         x = self.norm(enc + "2", self.fc(enc + "0", x, relu=True))
         return self.op("Expand", Tensor(count, 256), self.fc(enc + "3", x), features)

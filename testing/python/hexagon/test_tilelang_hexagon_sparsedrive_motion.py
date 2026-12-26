@@ -135,3 +135,20 @@ def test_collision_penalty():
                 expected[5] = 0
             np.testing.assert_allclose(actual[:18], expected, atol=1.0e-5)
             np.testing.assert_array_equal(actual[18:], paths[np.argmax(expected[:6])])
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_motion_modes():
+    coords = np.linspace(-55, 55, 36, dtype="f").reshape(18, 2)
+    wave = np.repeat(np.logspace(0, 4, 64, dtype="f"), 2)
+    t = coords[:, ::-1, None] * np.float32(2 * np.pi) / wave[::2]
+    ref = np.stack([np.sin(t), np.cos(t)], axis=-1).reshape(18, 256)
+    with Session([(motion_rows(4), [0])]) as session:
+        out = session.buffer(ref.nbytes)
+        x = session.buffer(coords.nbytes)
+        w = session.buffer(wave.nbytes)
+        x.write(coords)
+        w.write(wave)
+        session.kernels[0](out, x, w, x, x, x, JOINT.index("Modes"), 18, 256, 1, 0, 18)
+        got = np.frombuffer(out.read(), "f").reshape(ref.shape)
+        np.testing.assert_allclose(got, ref, atol=1e-4, rtol=1e-5)
