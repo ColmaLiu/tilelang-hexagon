@@ -1,0 +1,77 @@
+"""SparseDrive resident scheduling and opt-in stage comparisons."""
+
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
+from sparsedrive.perception import Perception, OPS
+from sparsedrive.projection import linear, rows_kernel
+from sparsedrive.resident import Executor, Program, Tensor, bundle, metadata, workspace
+from tilelang.hexagon.runtime.session import Session, lower_kernels
+
+
+def test_lifetime():
+    a, b, c, d = [Tensor(1, k) for k in (32, 3, 32, 4)]
+    calls = [("", None, args) for args in [(a, b), (b, c), (c, d)]]
+    assert workspace(calls, [b]) == 384
+    assert c.offset == a.offset
+    assert len({x.offset for x in [b, c, d]}) == 3
+    assert bundle([1.0, 3.0, 6.0, 7.0, 3.0], 10) == [3, 5]
+
+
+def test_pose():
+    t = 1_537_000_000.0
+    old = np.eye(4)
+    old[1, 3] = 1.0
+    inp = dict(timestamp=np.array([t + 0.25]), img_metas=[dict(T_global=np.eye(4), T_global_inv=np.eye(4))], gt_ego_fut_cmd=np.eye(3)[1])
+    x, _ = metadata(inp, (t, old))
+    np.testing.assert_array_equal(x[16:23], [0.25, 0.25, 1, 1, 0, 1, 0])
+    assert x[7] == 1
+    x, _ = metadata(inp, (t - 10.0, old))
+    np.testing.assert_array_equal(x[16:20], [10.25, 0.5, 0, 1])
+    x, _ = metadata(inp, None)
+    np.testing.assert_array_equal(x[16:20], [0, 0.5, 0, 0])
+
+
+def test_projections():
+    _, s, *_ = lower_kernels([(linear(256, 4), [4])])[0]
+    assert "sd_weight(" in s and "tl_hexagon_hmx_gemm<" in s
+    _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
+    assert "sd_rows(" in s and "sd_warp(" in s
+    enum = s.split("enum SdRow")[1].split("{")[1].split("}")[0]
+    assert [token.strip() for token in enum.split(",") if token.strip()] == OPS
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not os.getenv("TL_SD_PREPARED") or not os.getenv("TL_SD_GOLDEN"),
+    reason="requires device, prepared weights and golden captures",
+)
+def test_perception_device():
+    import torch
+
+    weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
+    p = Program(weights, 6 if os.getenv("DSP_ARCH") == "v79" else 4)
+    plans = [Perception(p).build(name, False) for name in ("det", "map")]
+    with np.load(Path(os.environ["TL_SD_GOLDEN"]) / "000.npz") as ref, Session(p.lower()) as s:
+        ex = Executor(p, plans, s)
+        ex.bind(p.image).write(ref["packed.0"][0].astype("e"))
+        ex.bind(p.camera).write(ref["input.projection_mat"])
+        pose = np.zeros(32, "f")
+        pose[17] = 0.5
+        ex.bind(p.pose).write(pose)
+        for g in plans:
+            times = ex.run(g)
+            ex.run(g, bundle(times))
+            for key, tensor in g.results.items():
+                x = ex.read(tensor).ravel()
+                y = ref[key].ravel()
+                if key == "det.instance_id":
+                    np.testing.assert_array_equal(x[:-1], y)
+                    assert x[-1] == 900
+                else:
+                    assert np.isfinite(x).all() and np.linalg.norm(x - y) <= 0.05 * np.linalg.norm(y), key
+                    assert x @ y >= 0.999 * np.linalg.norm(x) * np.linalg.norm(y), key
