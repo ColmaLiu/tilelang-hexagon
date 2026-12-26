@@ -2,9 +2,9 @@
 
 import numpy as np
 
-from .attention_io import project_heads, merge_heads, merge_tiles
+from .attention_io import project_heads, merge_heads, merge_tiles, normalized_merge
 from .attention_rows import attention_rows, attention_tiles
-from .refinement import predict_branch
+from .refinement import predict_branch, box_predictions
 from .dense import dense, feed_forward, tiles, anchor_branch, anchor_part
 from .line_attention import line_attention
 from .geometry import embed_rows, point_projection
@@ -172,7 +172,7 @@ class Layers(Schedule):
             return combined
         return self.row("Embed", Tensor(a.rows, 256), *out) if det else out[0]
 
-    def decoupled(self, module, x, pos, key, key_pos, cold):
+    def decoupled(self, module, x, pos, key, key_pos, cold, post=None):
         m, n = x.rows, key.rows
         if n > m or key_pos.rows < n:
             raise ValueError("Invalid decoupled attention")
@@ -204,7 +204,22 @@ class Layers(Schedule):
         y = Tensor(q.rows, 64, "e" if packed else "f")
         self.call((attention_tiles if packed else attention_rows, m, n), 4, q, k, v, mask, y)
         out = Tensor(m, 256)
-        self.call((merge_tiles if packed else merge_heads,), 0, out, y, x, pos, *params("output"), *params("after", 256), m)
+        if post is None:
+            self.call((merge_tiles if packed else merge_heads,), 0, out, y, x, pos, *params("output"), *params("after", 256), m)
+        else:
+            weight, _ = params("after", 256)
+            affine = self.p.constant(
+                (module, "merge"),
+                np.stack(
+                    [
+                        np.asarray(self.p.params[module]["after_bias"]),
+                        np.asarray(self.p.params[post]["gamma"]),
+                        np.asarray(self.p.params[post]["beta"]),
+                    ]
+                ),
+            )
+            self.call((normalized_merge,), 0, out, y, x, pos, *params("output"), weight, affine, m)
+
         return out
 
     def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False):
@@ -306,6 +321,43 @@ class Perception(Layers):
         )
         return out
 
+    def boxes(self, module, x, pos, anchor):
+        keys = [(module, "boxes", key) for key in ("weights", "parameters", "heads", "bias")]
+        if keys[0] not in self.p.constants:
+            data = self.p.params[module]
+            weights, heads, biases = [], [], []
+            params = np.zeros((8, 3, 256), "f")
+            for name, depth in [("regression", 2), ("classification", 1), ("quality", 1)]:
+                for j in range(2 * depth):
+                    i = len(weights)
+                    prefix = f"{name}_linear{j}_"
+                    weights.append(tiles(np.asarray(data[prefix + "weight"])))
+                    params[i, 0] = np.asarray(data[prefix + "bias"])
+                    if (j + 1) % depth == 0:
+                        norm = f"{name}_norm{j // depth}_"
+                        params[i, 1] = np.asarray(data[norm + "gamma"])
+                        params[i, 2] = np.asarray(data[norm + "beta"])
+                prefix = f"{name}_linear{2 * depth}_"
+                heads.append(tiles(np.asarray(data[prefix + "weight"])[:64]))
+                biases.append(np.asarray(data[prefix + "bias"])[:64])
+            for key, value in zip(keys, [np.concatenate(weights), params, np.concatenate(heads), np.stack(biases)]):
+                self.p.constant(key, value)
+        out, cls, quality = (Tensor(900, n) for n in (11, 10, 2))
+        self.call(
+            (box_predictions,),
+            0,
+            out,
+            cls,
+            quality,
+            x,
+            pos,
+            anchor,
+            *(self.p.constants[k][0] for k in keys),
+            self.p.weight(module, "regression_scale"),
+            self.p.pose,
+        )
+        return out, cls, quality
+
     def sample(self, points, prob, bias=None):
         """The injected sampler accepts a complete query range and no tuning arguments."""
         r = points.rows
@@ -392,8 +444,11 @@ class Perception(Layers):
                 mod = layer("temp_gnn")
                 x = self.attend(mod, x, pos, old_feat, temp_pos) if warm else self.attend(mod, x, pos, cold=True)
             if i or not det:
-                x = self.attend(layer("gnn"), x, pos)
-                x = self.norm(layer("norm"), x)
+                if det and self.p.fused:
+                    x = self.decoupled(layer("gnn"), x, pos, x, pos, False, post=layer("norm"))
+                else:
+                    x = self.attend(layer("gnn"), x, pos)
+                    x = self.norm(layer("norm"), x)
             res = x
             x = self.deform(layer("deformable"), x, a, pos)
             if self.p.optimized:
@@ -402,14 +457,19 @@ class Perception(Layers):
                 x = self.ffn(layer("ffn"), x)
                 x = self.norm(layer("norm"), x)
             mod = layer("refine")
-            z = self.add(x, pos)
-            delta = self.branch(mod, "regression", z, d, 2)
-            a = self.row("Refine", Tensor(n, d), a, delta, self.p.weight(mod, "regression_scale"), pose)
-            cls = self.branch(mod, "classification", x, classes)
+            if det and self.p.fused:
+                a, cls, quality = self.boxes(mod, x, pos, a)
+            else:
+                z = self.add(x, pos)
+                delta = self.branch(mod, "regression", z, d, 2)
+                a = self.row("Refine", Tensor(n, d), a, delta, self.p.weight(mod, "regression_scale"), pose)
+                cls = self.branch(mod, "classification", x, classes)
+                if det:
+                    quality = self.branch(mod, "quality", z, 2)
             self.results[f"{name}.prediction.{i}"] = a
             self.results[f"{name}.classification.{i}"] = cls
             if det:
-                self.results[f"{name}.quality.{i}"] = self.branch(mod, "quality", z, 2)
+                self.results[f"{name}.quality.{i}"] = quality
             if not i and warm:
                 rank = self.row("Select", Tensor(1, n - k, "i"), cls, rows=n, n=classes, k=n - k)
                 x = self.row("Insert", Tensor(n, 256), x, old_feat, rank, pose, k=k)

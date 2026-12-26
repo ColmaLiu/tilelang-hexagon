@@ -139,3 +139,14 @@ def test_softmax_targets():
 
     for _, src, *_ in lower_kernels([(distribution(100, 4), [0]), (rows_kernel(4), [0])]):
         assert re.search(r"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline void\s+sd_(distribution|probability)\(", src)
+
+
+def test_detection_refinement_source():
+    from sparsedrive.refinement import box_predictions
+    from sparsedrive.attention_io import normalized_merge
+
+    for n in (4, 6):
+        a, b = lower_kernels([(box_predictions(n), [0]), (normalized_merge(n), [0])])
+        assert "sd_box_inputs((&" in a[1] and "sd_box_output((&" in a[1]
+        assert a[1].count("sd_prediction((&") == 2
+        assert "sd_normalized_merge((&" in b[1]

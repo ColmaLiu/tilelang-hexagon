@@ -110,7 +110,19 @@ def merge_tiles(workers):
     return merge_heads(workers, packed=True)
 
 
-def merge_heads(workers, *, packed=False):
+def normalized_merge(workers):
+    return merge_heads(workers, packed=True, normalize=True)
+
+
+def merge_heads(workers, *, packed=False, normalize=False):
+    params = 768 if normalize else 256
+    source = IO
+    if normalize:
+        source += (
+            Path(__file__).with_name("linear.h").read_text()
+            + Path(__file__).with_name("ffn.h").read_text()
+            + Path(__file__).with_name("normalize.h").read_text()
+        )
     input_dtype = "float16" if packed else "float32"
 
     @T.prim_func
@@ -122,11 +134,11 @@ def merge_heads(workers, *, packed=False):
         wo: T.Tensor((512 * 512,), "float16"),
         bo: T.Tensor((512,), "float32"),
         wa: T.Tensor((512 * 256,), "float16"),
-        ba: T.Tensor((256,), "float32"),
+        ba: T.Tensor((params,), "float32"),
         rows: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(IO)
+            T.import_source(source)
             T.annotate_dma_only(wo, wa)
             t0 = T.alloc_global((512 * 512,), "float16", scope="global.vtcm")
             t1 = T.alloc_global((512 * 256,), "float16", scope="global.vtcm")
@@ -181,21 +193,28 @@ def merge_heads(workers, *, packed=False):
                         )
                     )
                     T.gemm(z, ma, c, transpose_B=True, clear_accum=True)
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_store<256>",
-                            out.access_ptr("w"),
-                            c.access_ptr("r"),
-                            ba.access_ptr("r"),
-                            x.access_ptr("r"),
-                            r,
-                            rows,
-                            64,
-                            0,
-                            256,
-                            0,
+                    if normalize:
+                        T.evaluate(
+                            T.call_extern(
+                                "void", "sd_normalized_merge", out.access_ptr("w"), c.access_ptr("r"), ba.access_ptr("r"), r, rows
+                            )
                         )
-                    )
+                    else:
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_store<256>",
+                                out.access_ptr("w"),
+                                c.access_ptr("r"),
+                                ba.access_ptr("r"),
+                                x.access_ptr("r"),
+                                r,
+                                rows,
+                                64,
+                                0,
+                                256,
+                                0,
+                            )
+                        )
 
     return merge
