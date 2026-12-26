@@ -45,12 +45,15 @@ class Layers(Schedule):
         d = depth or x.cols
         if not (offset + d <= x.cols and d <= w.cols and align(n, 64) == w.rows == b.cols and m <= x.rows and w.dtype == "e"):
             raise ValueError((module, name, x, w, m, n, d, b))
+        flags = int(relu) + 2 * int(skip is not None)
+        if module == "head.det_head.anchor_encoder.pos_fc.0":
+            if (x.cols, offset, d) != (11, 0, 3) or skip is not None:
+                raise ValueError("Expected a box center")
+            flags |= 4
         y = Tensor(m, n)
         blocks = align(m, 64) // 64 * (w.rows // 64)
         for first, count in stripes(blocks, 512 * 256 // w.cols):
-            self.call(
-                (linear, w.cols), 4, x, w, b, skip or x, y, m, x.cols, offset, d, n, int(relu) + 2 * int(skip is not None), first, count
-            )
+            self.call((linear, w.cols), 4, x, w, b, skip or x, y, m, x.cols, offset, d, n, flags, first, count)
         return y
 
     def norm(self, module, x, name=""):

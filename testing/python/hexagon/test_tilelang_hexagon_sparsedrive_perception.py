@@ -75,3 +75,29 @@ def test_perception_device():
                 else:
                     assert np.isfinite(x).all() and np.linalg.norm(x - y) <= 0.05 * np.linalg.norm(y), key
                     assert x @ y >= 0.999 * np.linalg.norm(x) * np.linalg.norm(y), key
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_position_across_long_gap():
+    """Translation can exceed FP16 range by three orders of magnitude."""
+    rng = np.random.default_rng(9)
+    x = np.zeros((64, 11), "f")
+    x[:, :3] = rng.uniform(-5e7, 5e7, (64, 3))
+    x[0, :3] = [1, 2, -4]
+    w = np.zeros((128, 128), "e")
+    w[:, :3] = rng.normal(size=(128, 3))
+    bias = rng.normal(size=128).astype("f")
+    ref = x[:, :3] @ w[:, :3].astype("f").T + bias
+    with Session([(linear(128, 4), [4])]) as s:
+
+        def upload(a):
+            b = s.buffer(a.nbytes)
+            b.write(a)
+            return b
+
+        a = upload(x)
+        out = s.buffer(ref.nbytes)
+        s.kernels[0](a, upload(w), upload(bias), a, out, 64, 11, 0, 3, 128, 4, 0, 2)
+        actual = np.frombuffer(out.read(), "f").reshape(ref.shape)
+        assert np.isfinite(actual).all() and np.linalg.norm(actual - ref) < 0.002 * np.linalg.norm(ref)
+        np.testing.assert_allclose(actual[0], ref[0], atol=0.02, rtol=0.002)

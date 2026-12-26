@@ -41,7 +41,9 @@ def linear(k, workers):
                 col = t % T.ceildiv(n, 64) * 64
                 if t < first + count:
                     T.evaluate(
-                        T.call_extern("void", "sd_input", act.access_ptr("w"), x.access_ptr("r"), base, rows, stride, offset, width, k)
+                        T.call_extern(
+                            "void", "sd_input", act.access_ptr("w"), x.access_ptr("r"), base, rows, stride, offset, width, k, flags
+                        )
                     )
                     T.copy(act, a)
                     T.evaluate(T.call_extern("void", "sd_weight", wt.access_ptr("w"), w.access_ptr("r"), col, k))
