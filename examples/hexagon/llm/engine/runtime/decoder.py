@@ -65,7 +65,15 @@ class Decoder:
     Tensor parallelism uses four workers per cDSP. For any Qwen3
     placement, set w8a8=False or prefill_rows=None for decode only.
     Qwen3-MoE has no prefill: its prompts run through the decode.
-    Set profile_prefill to record phase cycles."""
+    Set profile_prefill to record phase cycles.
+
+    `expert_pool` bytes hold the experts of LFM2-MoE or Qwen3-MoE, over all
+    processes, and everything else stays resident. The kernels read an expert
+    that is not there from `device_path` when a token needs it. The tokens and
+    logits are those of all experts in memory. The bundle needs its experts in
+    records, and prompts run through forced decode. pool_stats() counts the
+    reads. When one fails, the call raises PoolError and leaves a partly
+    updated context: reset() before the next one."""
 
     w8a8 = False
     qwen3 = False
@@ -92,6 +100,7 @@ class Decoder:
         w8a8: bool | None = None,
         prefill_workers: int | None = None,
         profile_prefill: bool = False,
+        expert_pool: int | None = None,
     ):
         if type(stream_q4) is not bool:
             raise ValueError("stream_q4 must be a bool")
@@ -114,7 +123,10 @@ class Decoder:
             w8a8=w8a8,
             profile_prefill=profile_prefill,
             profile_decode=profile_decode,
+            expert_pool=expert_pool,
         )
+        if expert_pool is not None and device_path is None:
+            raise ValueError("a pool of experts reads the bundle on the device: give its path there")
         self.fp16 = not header["quant"]
         self.qwen3 = c.is_qwen3  # Qwen3-MoE too
         self.moe = c.is_moe and not c.is_qwen3  # LFM2-MoE
@@ -154,6 +166,7 @@ class Decoder:
                 self.batch_x, self.phase_times = bufs["batch_x"], bufs["phase_times"]
                 self.profile_shape = bufs["profile_shape"]
 
+        self.pools = [buf for key, buf in bufs.items() if key[0] == "pool"]
         self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
         if "stops" in bufs:
             self.stops = bufs["stops"]
@@ -212,6 +225,15 @@ class Decoder:
         calls, each timed by the agent on the device, without the host's
         round trips."""
         return self.seconds
+
+    def pool_stats(self):
+        """The PoolStats of the pools of experts since the Decoder was made,
+        summed over the processes. The seconds are summed over the workers
+        that waited too. None without a pool."""
+        from tilelang.hexagon.runtime.pool import PoolStats
+
+        self._check_idle()
+        return PoolStats(*map(sum, zip(*(pool.stats() for pool in self.pools)))) if self.pools else None
 
     def kv_positions(self, n: int) -> list:
         """For tests: each attention layer's keys and values, in order, at the

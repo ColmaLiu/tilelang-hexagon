@@ -25,6 +25,10 @@ auto`), its layers split among them (stages.plan_stages). LFM2-MoE prefills
 with its W8A8 kernel on every placement, in 512-row batches, or 1024-row
 batches for ppN of 1024 or more; `--prefill-rows none` runs the prompt
 through forced decode.
+
+With `--expert-pool GB`, memory holds only some experts of LFM2-MoE or
+Qwen3-MoE. Each test then adds the pools' hits, reads and waits per token, the
+mean of its runs.
 """
 
 import argparse
@@ -32,6 +36,8 @@ import statistics
 import time
 
 import torch
+
+from tilelang.hexagon.runtime.pool import PoolStats
 
 from engine.kernels.common import profile_decode as prof
 from engine.kernels.common.profile_prefill import COUNTERS, MOE_COUNTERS, MOE_PHASES, PHASES
@@ -51,6 +57,15 @@ def prefill_name(decoder) -> str:
             return f"W8A8, {decoder.prefill_workers} workers, {rows} a batch"
         return f"W8A8, {decoder.prefill_workers} workers"
     return "fp16" if decoder.fp16 else "4-bit"
+
+
+def pool_line(stats, tokens) -> str:
+    """What the pools of experts did, per token."""
+    asked = max(stats.hits + stats.misses, 1)
+    return (
+        f"experts per token: {stats.hits / tokens:.1f} hits, {stats.misses / tokens:.1f} misses ({stats.hits / asked:.1%} hits), "
+        f"{stats.bytes_read / tokens / 1e6:.2f} MB read, {stats.wait_seconds / tokens * 1e3:.2f} ms waited, summed over workers"
+    )
 
 
 def print_qwen3_prefill_profile(stages, rows, n, seconds, workers, counters):
@@ -200,6 +215,9 @@ def _run(decoder, args, seconds):
         if args.tensor_parallel:
             stages += " tensor parallel"
         stages += f" on domains {decoder.session.domains}"
+        if decoder.pools:
+            slots = " and ".join(f"{pool.slots} of {pool.records}" for pool in decoder.pools)
+            stages += f", {slots} experts in memory"
         if args.overlap:
             stages += ", overlapped prefill (two slots), strict decode"
         if args.streamed or args.streamed_kv:
@@ -218,15 +236,26 @@ def _run(decoder, args, seconds):
         else:
             decoder.run(tokens, pos0, len(tokens), len(tokens))
 
+    used = None  # what the pools of experts did in the last test's timed runs
+
     def measure(run) -> tuple[float, float]:
-        times = []
+        nonlocal used
+        times, counts = [], []
         for _ in range(args.runs):
             decoder.reset()
             if depth:
                 prefill(prompt[:depth])
+            before = decoder.pool_stats() if decoder.pools else None
             run()
             times.append(decoder.last_run_seconds())
+            if before is not None:
+                counts.append([b - a for a, b in zip(before, decoder.pool_stats())])
+        used = PoolStats(*map(sum, zip(*counts))) if counts else None
         return statistics.median(times), times[-1]
+
+    def print_pools(n):
+        if used is not None:
+            print(pool_line(used, n * args.runs), flush=True)
 
     at = f" @ d{depth}" if depth else ""
     if args.stream_decode:
@@ -236,6 +265,7 @@ def _run(decoder, args, seconds):
     for n in pp:
         s, last = measure(lambda n=n: prefill(prompt[depth : depth + n], depth))
         print(f"| pp{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
+        print_pools(n)
         if decoder.profile_prefill and decoder.moe:
             print_moe_prefill_profile(decoder, n, last, *decoder.prefill_profile(n, details=True))
         elif decoder.profile_prefill:
@@ -269,6 +299,7 @@ def _run(decoder, args, seconds):
     for n in tg:
         s, _ = measure(lambda n=n: decode(n))
         print(f"| tg{n}{at} | {s * 1e3:.1f} | {n / s:.1f} |", flush=True)
+        print_pools(n)
         if decoder.profile_decode:
             print_decode_profile(decoder, n)
 

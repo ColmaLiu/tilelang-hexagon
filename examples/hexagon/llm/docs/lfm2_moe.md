@@ -209,6 +209,32 @@ tensor-parallel pair's decode kernel holds all 24 layers: about two and a
 half minutes to lower and six to build. Its prefill kernel, whose layers run
 in a loop, takes half a minute and one minute.
 
+### Experts in a pool
+
+`--expert-pool GB` keeps only that many GB of experts in memory, over all
+processes, and reads the others from the bundle on the device when a token
+needs them. The tokens are those of a run with every expert resident. It
+needs a bundle that stores each expert as one record:
+
+    python quantize.py --model "$MODEL" --rtn --expert-records --out lfm2-8b-a1b-records.bundle
+
+Such a bundle also runs without a pool, on every placement. With a pool,
+prompts run through forced decode, a token a step, and `--streamed`,
+`--tensor-parallel`, `--w8a8` and exported packages are rejected.
+[Qwen3-MoE](qwen3_moe.md#experts-in-a-pool) describes the option in full.
+
+LFM2-8B-A1B on an SM8750 phone with two processes, 256 tokens after a
+21-token prompt. The first row's pool holds every expert, already read, so
+its difference from the resident run is the cost of asking for them. Tokens
+and final logits equal the resident run's bit for bit in every row.
+
+| pool | experts in memory, of 704 | hits | read per token | decode |
+|---|---:|---:|---:|---:|
+| 4.2 GB | 704 | 100% | 0 | 63.6 tokens/s |
+| 3 GB | 512 | 92% | 43 MB | 30 to 33 tokens/s |
+| 2 GB | 340 | 75% | 129 MB | 18 tokens/s |
+| none, all resident | 704 | | | 64.1 tokens/s |
+
 ## Phone commands (Android, v79)
 
 Copy the full bundle to the phone, and keep the bundle or its

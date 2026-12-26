@@ -21,6 +21,7 @@ checkpoint, the package also holds its tokenizer (export_text.py).
 """
 
 import hashlib
+from bisect import bisect_right
 from pathlib import Path
 
 from tilelang.hexagon.runtime.client import Executable
@@ -46,7 +47,7 @@ DRIVER = Executable("llm", [NATIVE / name for name in SOURCES], [NATIVE])
 
 def bundle_size(header: dict) -> int:
     """The size of the bundle that bundle.write makes with this header."""
-    return header["data_offset"] + max(bundle._pad(t["offset"] + t["nbytes"]) for t in header["tensors"].values())
+    return header["data_offset"] + bundle.data_size(header)
 
 
 def header_sha256(path: str, header: dict) -> str:
@@ -134,15 +135,18 @@ def config(d: Decoder, path: str, exported: dict) -> dict:
 def check_weights(d: Decoder) -> None:
     """Every tensor must be a load from the bundle, and none a copy in setup.bin."""
     loads = [record for record in d.session.setup if record["op"] == "load"]
-    spans = sorted((r["start"], r["start"] + r["expect"]) for r in loads if r["file"] == BUNDLE)
+    loaded = []  # disjoint [first, end) in order
+    for first, end in sorted((r["start"], r["start"] + r["expect"]) for r in loads if r["file"] == BUNDLE):
+        if loaded and first <= loaded[-1][1]:
+            loaded[-1][1] = max(loaded[-1][1], end)
+        else:
+            loaded.append([first, end])
     for name, t in d.header["tensors"].items():
-        at = d.header["data_offset"] + t["offset"]
-        end = at + t["nbytes"]
-        for start, stop in spans:
-            if start <= at < stop:
-                at = stop
-        if at < end:
-            raise RuntimeError(f"the setup does not load all of {name} from the bundle")
+        for at, nbytes in bundle.spans(t, 0, t["nbytes"]):
+            at += d.header["data_offset"]
+            i = bisect_right(loaded, at, key=lambda span: span[0]) - 1
+            if i < 0 or loaded[i][1] < at + nbytes:
+                raise RuntimeError(f"the setup does not load all of {name} from the bundle")
     writes = {r["start"]: r for r in loads if r["file"] == SETUP}.values()
     tables = 2 * d.max_pos * d.c.head_dim * 4  # cos and sin, at most fp32 of all dimensions
     total = sum(r["size"] for r in writes)
@@ -172,6 +176,8 @@ def export_decoder(
     `executable` is as for write_package."""
     if options.get("profile_prefill") or options.get("profile_decode"):
         raise ValueError("a package has no profiling. Use bench.py")
+    if options.get("expert_pool") is not None:
+        raise ValueError("a package cannot hold a pool of experts yet. Export without --expert-pool")
     header = bundle.read_header(header_path)
     extra, text = {}, {}
     if checkpoint is not None:  # refused before the long part

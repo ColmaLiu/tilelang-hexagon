@@ -53,6 +53,10 @@ LFM2-MoE models, half a weight block: the four workers of a member each load
 one block of its K or V rows into VTCM that they share, meet, and take their
 own heads' rows from there.
 
+With ``slots``, the expert stacks are the slots of a record pool
+(common/moe.py), which the stages of a process share. Each stage then gets
+the pool's control buffer and the record of its first expert.
+
 A barrier waits for the worker's own writes, and the DMA queue completes in
 order. So each phase queues its results before its last prefetch, which
 stays in flight while the members meet.
@@ -86,6 +90,8 @@ BUFFER_ARGS = (
 # A gang hands the residual on in x, and its members meet at the control page.
 # The scalar rank follows.
 GANG_ARGS = (*BUFFER_ARGS[:-1], "control")
+# With a pool of experts, whose first record of the stage follows as a scalar.
+POOL_ARGS = (*BUFFER_ARGS, "pool")
 MEMBERS = 2
 # Projections whose rows the members halve, all along axis 2.
 _HALVED = (*projection_args(PROJECTIONS), "head", "head.scale")
@@ -170,10 +176,13 @@ def _halve(c: Config, out: dict, stage: dict, layers: range):
     out["control"] = ((1024,), "int32")
 
 
-def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_tokens: int, *, tensor_parallel: bool = False) -> dict:
+def stage_shapes(
+    c: Config, shapes: dict, layers: range, max_pos: int, max_tokens: int, *, tensor_parallel: bool = False, slots: int | None = None
+) -> dict:
     """Check the bundle's tensor `shapes` and the stage, and return the shape
     and dtype of each of the stage kernel's buffer arguments (BUFFER_ARGS).
-    With `tensor_parallel`, those of one member of its gang (GANG_ARGS).
+    With `tensor_parallel`, those of one member of its gang (GANG_ARGS). With
+    `slots`, those of a stage whose experts are in a pool (POOL_ARGS).
 
     The weights are the stage's slices of the stacks (stage_ranges). The KV
     cache [attention layer, KV head, position, 64] and the conv state [conv
@@ -219,6 +228,10 @@ def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_token
         raise ValueError("the LFM2-MoE decode normalizes the selected experts' weights and scales them by 1")
     if layers.step != 1 or not 0 <= layers.start < layers.stop <= c.layers:
         raise ValueError(f"invalid LFM2-MoE stage {layers}")
+    if slots is not None and (tensor_parallel or slots < m.top_k or not any(map(c.is_moe_layer, layers))):
+        raise ValueError(
+            f"a pool of experts needs a stage with MoE layers, no tensor parallelism and at least {m.top_k} slots, got {slots}"
+        )
     if max_pos <= 0 or max_pos % POS_BLOCK or max_tokens <= 0:
         raise ValueError(f"the LFM2-MoE decode needs a positive token capacity and a context of whole {POS_BLOCK}-position blocks")
 
@@ -271,6 +284,8 @@ def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_token
         shape, dtype = tuple(shapes[name]) if name in shapes else (), dtypes.get(name, "float32")
         if name in STACKS:
             count = stage[name][1]
+            if slots is not None and KINDS[name.removesuffix(".scale")] == "experts":
+                count = slots
             out[name] = ((count, *shape[1:]), dtype) if count else _placeholder(len(shape) or 2, dtype)
         else:
             out[name] = (shape, dtype)
@@ -294,6 +309,9 @@ def stage_shapes(c: Config, shapes: dict, layers: range, max_pos: int, max_token
     out["xs"] = ((1, D), "float32")
     if tensor_parallel:
         _halve(c, out, stage, layers)
+    if slots is not None:
+        # The kernel only passes its address on.
+        out["pool"] = ((32,), "int32")
     for name, (shape, dtype) in out.items():
         if prod(shape) * _BITS[dtype] // 8 >= 1 << 31:
             raise ValueError(f"the stage's {name} takes {prod(shape) * _BITS[dtype] // 8} bytes, more than a buffer's 2 GiB")
@@ -415,6 +433,7 @@ def make_decode(
     *,
     cooperative: bool = True,
     tensor_parallel: bool = False,
+    slots: int | None = None,
 ):
     """The decode kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: step t of a generation, at position
@@ -429,10 +448,14 @@ def make_decode(
 
     With `tensor_parallel`, the kernel of both members of the stage's gang,
     which takes GANG_ARGS and the member's rank before pos0.
+
+    With `slots`, the experts are in a record pool of at most that many slots,
+    so that one kernel serves pools of all sizes, and the kernel takes POOL_ARGS and the record of the stage's first expert before
+    pos0.
     """
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
-    a = stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=tp)
+    a = stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=tp, slots=slots)
     first, last = layers.start == 0, layers.stop == c.layers
     D, F, V, HD = c.dim, c.ff, c.vocab, c.head_dim
     H, KVH, K = c.heads, c.kv_heads, c.moe.top_k
@@ -492,7 +515,9 @@ def make_decode(
         sampling: T.Tensor(*a["sampling"]),
         # The gang's control page, in its place.
         xs: T.Tensor(*a["control" if tp else "xs"]),
+        pool: T.Tensor(*a.get("pool", ((32,), "int32"))),
         rank: T.int32,
+        first_record: T.int32,
         pos0: T.int32,
         n_forced: T.int32,
         t: T.int32,
@@ -583,7 +608,8 @@ def make_decode(
                 if tp:
                     experts = Experts(e13_w, e13_s, e2_w, e2_s, router, bias, K, MEMBERS, member)
                 else:
-                    experts = Experts(e13_w, e13_s, e2_w, e2_s, router, bias, K)
+                    records = (pool, first_record) if slots is not None else None
+                    experts = Experts(e13_w, e13_s, e2_w, e2_s, router, bias, K, pool=records)
                 if Ld:
                     _share_ring(experts, st, p_2)
                 # The expert of worker w's slot in each MoE layer.
@@ -736,6 +762,8 @@ def make_decode(
                     quantize(hf, xq, sa, amax, D)
                     if c.is_moe_layer(layer):
                         experts.route(mi, hf)
+                        if slots is not None:
+                            experts.request(mi, w)
                         experts.run(streams[mi], w, xq, sa, part)
                         T.sync_grid()
                         combine(x, part, xf, 0, D, K)
@@ -781,9 +809,11 @@ def make_decode(
                     T.dma_copy(xv, xs)
                     T.dma_wait()
 
-    if tp:
-        return decode
-    # The layer split's kernels have no rank.
-    params = list(decode.params)
-    params.pop(len(BUFFER_ARGS))
-    return type(decode)(params, decode.body, decode.ret_type, decode.buffer_map, decode.attrs)
+    # The layer split's kernels have no rank, those without a pool no pool.
+    unused = {"rank"} if not tp else set()
+    if slots is None:
+        unused |= {"pool", "first_record"}
+    dropped = [k for k, v in decode.buffer_map.items() if v.name in unused]
+    params = [p for p in decode.params if p.name not in unused and not any(p.same_as(k) for k in dropped)]
+    buffers = {k: v for k, v in decode.buffer_map.items() if v.name not in unused}
+    return type(decode)(params, decode.body, decode.ret_type, buffers, decode.attrs)

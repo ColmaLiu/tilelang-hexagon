@@ -54,6 +54,16 @@ def prefill_options(args) -> dict:
     return {"w8a8": args.w8a8, "prefill_workers": args.workers, "prefill_rows": args.prefill_rows}
 
 
+def _gigabytes(value):
+    try:
+        nbytes = int(float(value) * 1e9)
+    except (ValueError, OverflowError):
+        nbytes = 0
+    if nbytes <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive number of GB, e.g. 4 or 1.5, got {value!r}")
+    return nbytes
+
+
 def add_placement_arguments(parser, *, scoring=False) -> None:
     """Options shared by generation, benchmarking and perplexity scoring."""
     parser.add_argument("--max-pos", type=int, help="set both context and token capacity (default 4096)")
@@ -78,6 +88,13 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
         action="store_true",
         help="Qwen3 and LFM2-MoE: split every layer across cDSP domains 3 and 4, on one or two process pairs",
     )
+    parser.add_argument(
+        "--expert-pool",
+        type=_gigabytes,
+        metavar="GB",
+        help="LFM2-MoE and Qwen3-MoE: memory for the experts of all processes. The others stay in the bundle on the device until a token "
+        "needs them (a bundle with expert records, prompts run through forced decode)",
+    )
 
 
 def placement_options(args) -> dict:
@@ -96,4 +113,6 @@ def placement_options(args) -> dict:
         opts["overlap"] = True
     if args.tensor_parallel:
         opts["tensor_parallel"] = True
+    if args.expert_pool is not None:
+        opts["expert_pool"] = args.expert_pool
     return opts

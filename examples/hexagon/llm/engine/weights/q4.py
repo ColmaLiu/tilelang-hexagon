@@ -129,11 +129,20 @@ def pack_entry(p: Projection, layout: Q4Layout, parts: list) -> tuple:
     return layout.pack(levels), layout.pack_scales(torch.where(zero, ZERO_GROUP_SCALE, sc))
 
 
-def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
+EXPERTS = ("moe.w13", "moe.w2")
+
+
+def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None, *, expert_records: bool = False):
     """Pack GPTQ results `q`, or round the checkpoint to nearest as it is read.
     Only the current projection's fp16 scales wait for the codes to be written.
 
-    The checkpoint's tensors are read only when their data is written."""
+    The checkpoint's tensors are read only when their data is written.
+
+    `expert_records` puts a MoE's experts into records (bundle.py), which a
+    pool of experts needs. Qwen3-MoE's always are."""
+    if expert_records and not c.is_moe:
+        raise ValueError(f"{c.family} has no experts to put into records")
+    records = c.is_moe and (expert_records or c.is_qwen3)
     if c.is_moe:
         _check_moe_layout(c, q)
     D, V = c.dim, c.vocab
@@ -164,8 +173,9 @@ def build_tensors(c: Config, weights, q: dict | _Q4Store | None = None):
             yield from scales
             scales.clear()
 
-        tensors[name] = (chunks, f"int{bits}", layout.shape, "panel")
-        tensors[name + ".scale"] = (scale_chunks, "float16", layout.scale_shape, "row_major")
+        in_record = (True,) if records and name in EXPERTS else ()
+        tensors[name] = (chunks, f"int{bits}", layout.shape, "panel", *in_record)
+        tensors[name + ".scale"] = (scale_chunks, "float16", layout.scale_shape, "row_major", *in_record)
 
     for p in projections(c):
         projection(p)

@@ -60,6 +60,8 @@ class Stage:
     prefill_kernel: int | None = None
     # Only the producer of a two-stage prefill ring owns this edge.
     prefill_control: DeviceBuffer | None = None
+    # The place of its first expert in its process's pool of experts.
+    first_record: int | None = None
 
 
 def _stages(parts, streamed=False):
@@ -117,6 +119,28 @@ class Buffer:
         return self.stream_stage is not None
 
 
+@dataclass
+class PoolPlan:
+    """A process's pool of experts: `records` consecutive ones of the bundle
+    from `first` on, `slots` of them in memory at a time."""
+
+    first: int
+    records: int
+    slots: int
+    # From the bundle's header: the place of record `first` in the file, the
+    # distance to the next, and each piece's name, offset and bytes.
+    start: int
+    stride: int
+    pieces: list
+
+    @property
+    def buffers(self) -> dict:
+        """The buffers that Session.pool allocates, by name."""
+        from tilelang.hexagon.runtime.pool import _CONTROL_LINES
+
+        return {"control": 128 * _CONTROL_LINES + 8 * self.slots, **{name: nbytes * self.slots for name, _, nbytes in self.pieces}}
+
+
 class BufferPlan:
     """One entry per allocation. Shared buffers count once in each mapping."""
 
@@ -130,6 +154,7 @@ class BufferPlan:
         self.page_size = page_size
         self.buffers: dict[str | tuple, Buffer] = {}
         self.views = {}
+        self.pools: dict[int, PoolPlan] = {}  # by process
         # Extra allocations with disjoint lifetimes, outside the resident set.
         self.temporary = [0] * processes
 
@@ -218,14 +243,17 @@ class BufferPlan:
         # Views share the agent handle of their root. A turn page consumes
         # one resident address-table slot, but no agent buffer ID.
         schedule = int(bool(self.schedule_bytes))
-        if len(self.buffers) + schedule + int(any(self.temporary)) > _MAX_BUFFERS:
+        buffers = dict(self.buffers)
+        for p, pool in self.pools.items():
+            buffers |= {(p, "pool", name): Buffer(nbytes, [p], None) for name, nbytes in pool.buffers.items()}
+        if len(buffers) + schedule + int(any(self.temporary)) > _MAX_BUFFERS:
             raise ValueError("stage plan exceeds the session buffer limit")
         handles = [int(bool(self.turn_bytes)) + schedule + int(bool(n)) for n in self.temporary]
         streamed = self.streamed_budget
         if self.grant_limit is not None and streamed > self.grant_limit:
             raise ValueError(f"streamed window needs {streamed} bytes, domain IOVA grant budget {self.grant_limit} bytes")
         totals = [self._mapped(n) + self.turn_bytes + self.schedule_bytes + streamed for n in self.temporary]
-        for key, buf in self.buffers.items():
+        for key, buf in buffers.items():
             if not 0 < buf.nbytes < 1 << 31:
                 raise ValueError(f"buffer {key} needs {buf.nbytes} bytes, expected a positive size below 2 GiB")
             mapped = range(self.processes) if buf.processes is None else set(buf.processes)
@@ -249,7 +277,13 @@ class BufferPlan:
         # request order on ties, including the zero-filled placeholders.
         self.check()
         result = {}
-        for key, buf in sorted(self.buffers.items(), key=lambda item: -item[1].nbytes):
+        largest = [(buf.nbytes, key, buf) for key, buf in self.buffers.items()]
+        largest += [(max(pool.buffers.values()), ("pool", p), pool) for p, pool in self.pools.items()]
+        for _, key, buf in sorted(largest, key=lambda item: -item[0]):
+            if isinstance(buf, PoolPlan):
+                pieces = [(offset, nbytes) for _, offset, nbytes in buf.pieces]
+                result[key] = session.pool(device_path, buf.records, pieces, buf.slots, process=key[1], start=buf.start, stride=buf.stride)
+                continue
             options = {"streamed": True, "writable": buf.writable} if buf.streamed else {}
             result[key] = session.buffer(buf.nbytes, buf.processes, **options)
             if buf.fill is not None:
@@ -561,6 +595,72 @@ def open_fp16(c: Config, header: dict, path: str, device_path: str | None, max_p
     return session, stages, row_major, bufs
 
 
+# The stacks of a MoE's experts, which a pool can hold.
+EXPERTS = projection_args(("moe.w13", "moe.w2"))
+
+
+def _record_bytes(c: Config, header: dict) -> int:
+    """Check the bundle's expert records, and return the bytes of one in memory."""
+    records, tensors = header["records"], header["tensors"]
+    pieces = records["pieces"]
+    count = len(c.moe_layers) * c.moe.experts
+    if set(pieces) != set(EXPERTS) or records["count"] != count or records["offset"] % bundle.ALIGN or records["stride"] % bundle.ALIGN:
+        raise ValueError(f"the bundle's records are not its {count} experts")
+    for name, piece in pieces.items():
+        t = tensors[name]
+        place = (records["offset"] + piece["offset"], records["stride"], count)
+        if (t["offset"], t.get("stride"), t["shape"][0]) != place or t["nbytes"] != count * piece["nbytes"]:
+            raise ValueError(f"{name} does not fill its part of the bundle's records")
+    return sum(piece["nbytes"] for piece in pieces.values())
+
+
+def expert_pools(c: Config, header: dict, stages: list[Stage], nbytes: int) -> dict[int, PoolPlan]:
+    """Each process's pool, `nbytes` in all, split by the processes' MoE
+    layers. The stages of a process share its pool, and each gets the place of
+    its first expert in it."""
+    size, records, E = _record_bytes(c, header), header["records"], c.moe.experts
+    every = c.moe_layers
+    held = {}
+    for st in stages:
+        held.setdefault(st.process, []).extend(every.index(i) for i in st.layers if c.is_moe_layer(i))
+    pools = {}
+    for process, layers in held.items():
+        if not layers:
+            continue
+        slots = min(nbytes // size * len(layers) // len(every), len(layers) * E)
+        if slots < c.moe.top_k:
+            raise ValueError(
+                f"process {process} gets room for {slots} of the experts of its {len(layers)} MoE layers, and a token needs {c.moe.top_k} "
+                f"at once. The pool needs at least {-(-c.moe.top_k * len(every) // len(layers)) * size} bytes in this placement"
+            )
+        first, last = min(layers), max(layers)
+        start = header["data_offset"] + records["offset"] + first * E * records["stride"]
+        pieces = [(name, piece["offset"], piece["nbytes"]) for name, piece in records["pieces"].items()]
+        pools[process] = PoolPlan(first * E, (last + 1 - first) * E, slots, start, records["stride"], pieces)
+    for st in stages:
+        mine = [every.index(i) for i in st.layers if c.is_moe_layer(i)]
+        if mine:
+            st.first_record = mine[0] * E - pools[st.process].first
+    return pools
+
+
+def slot_limit(header: dict) -> int:
+    """The slots that a kernel is made for: as many as a pool can have, whose
+    pieces' buffers stay below 2 GiB. So pools of all sizes share a kernel."""
+    records = header["records"]
+    return min(records["count"], ((1 << 31) - 1) // max(piece["nbytes"] for piece in records["pieces"].values()))
+
+
+def _bind_pools(stages: list[Stage], plan: BufferPlan, bufs: dict):
+    """The slots and the control page of its process's pool among the buffers of each stage that has experts."""
+    for st in stages:
+        if st.first_record is not None:
+            pool = bufs["pool", st.process]
+            for (name, *_), buf in zip(plan.pools[st.process].pieces, pool.buffers, strict=True):
+                bufs[st.index, name] = buf
+            bufs[st.index, "pool"] = pool.control.at(0, 128)
+
+
 def _validate_qwen3(c, header):
     """Check the writer's layouts as well as the kernel's logical shapes."""
     tensors = header["tensors"]
@@ -684,9 +784,11 @@ def _qwen3_buffers(
     rows=None,
     workers=4,
     profile=False,
+    expert_pool=None,
 ) -> BufferPlan:
     """Pack the read-only stacks separately from each stage's K and V, and
-    Qwen3-MoE's experts' w1 and w3 apart from the other stacks."""
+    Qwen3-MoE's experts' w1 and w3 apart from the other stacks. With
+    `expert_pool` bytes, all experts are in pools."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(stages[-2].process if tensor_parallel else last)
@@ -740,12 +842,15 @@ def _qwen3_buffers(
     plan.pack("embedding", [tensor(k) for k in embed], [first])
     plan.pack("classifier", [tensor(k) for k in head], [last])
 
+    if expert_pool is not None:
+        plan.pools = expert_pools(c, header, stages, expert_pool)
+    names = [k for k in q.kernel_args(c).stacks if expert_pool is None or k not in EXPERTS]
     for st in stages:
         i, procs = st.index, [st.process]
-        experts = [k for k in q.kernel_args(c).stacks if k in MOE_EXPERTS]
+        experts = [k for k in names if k in MOE_EXPERTS]
         if experts:
             plan.pack((i, "experts"), [tensor(k, st) for k in experts], procs)
-        stacks = [tensor(k, st) for k in q.kernel_args(c).stacks if k not in MOE_EXPERTS]
+        stacks = [tensor(k, st) for k in names if k not in MOE_EXPERTS]
         plan.pack((i, "weights"), stacks, procs, stream_stage=i if streamed else None)
         positions = kv.kv_plan(c, max_pos, st.layers)[2]
         cache_bytes = c.kv_heads * positions * c.head_dim * 2
@@ -787,9 +892,11 @@ def plan_qwen3(
     rows=None,
     workers=4,
     profile=False,
+    expert_pool=None,
 ):
     """The layer split balances equal-cost FULL layers plus the two resident
-    endpoints.
+    endpoints. `expert_pool` bytes hold a Qwen3-MoE's experts, instead of all
+    of them.
 
     Streamed weights keep endpoints and scratch resident. Prefer resident KV when it
     fits, unless explicitly streaming KV with the weights. Space cuts
@@ -813,6 +920,7 @@ def plan_qwen3(
         prefill_workers=workers if rows is not None else None,
         profile_prefill=profile,
         profile_decode=profile_decode,
+        expert_pool=expert_pool,
         offline=True,
         target=target,
     )
@@ -840,6 +948,10 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
 
     stack_bytes = {k: bundle.part_nbytes(header, k, q.entries_per_layer(c, k)) for k in q.kernel_args(c).stacks}
     per_layer = sum(stack_bytes.values()) + c.kv_heads * c.head_dim * max_pos * 4
+    pool = placement.expert_pool
+    if pool is not None:
+        every = sum(stack_bytes[k] for k in EXPERTS)
+        per_layer += min(pool // c.layers, every) - every
     # Writable mappings need a cache flush at retirement. Keep the short
     # context path free of that cost even when it needs more weight stages.
     cache_modes = (False, True) if streamed and not placement.streamed_kv else (placement.streamed_kv,)
@@ -857,26 +969,27 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
             bounds = accumulate(sizes, initial=0)
         ranges = [range(a, b) for a, b in pairwise(bounds)]
         parts = _gang_stages(ranges) if tp else _stages(ranges, streamed)
-        plan = _qwen3_buffers(
-            c,
-            header,
-            max_pos,
-            max_tokens,
-            parts,
-            streamed,
-            arch=placement.arch,
-            streamed_kv=stream_cache,
-            tensor_parallel=tp,
-            overlap=overlap,
-            rows=rows,
-            workers=workers,
-            profile=profile,
-        )
-        if placement.profile_decode:
-            size = prod(prof.shape(max_tokens, q.gang_workers(c))) * 8
-            for st in parts:
-                plan.add((st.index, "times"), size, [st.process])
         try:
+            plan = _qwen3_buffers(
+                c,
+                header,
+                max_pos,
+                max_tokens,
+                parts,
+                streamed,
+                arch=placement.arch,
+                streamed_kv=stream_cache,
+                tensor_parallel=tp,
+                overlap=overlap,
+                rows=rows,
+                workers=workers,
+                profile=profile,
+                expert_pool=pool,
+            )
+            if placement.profile_decode:
+                size = prod(prof.shape(max_tokens, q.gang_workers(c))) * 8
+                for st in parts:
+                    plan.add((st.index, "times"), size, [st.process])
             plan.check()
         except ValueError as error:
             failure = str(error)
@@ -885,12 +998,12 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
     message = f"no {c.family} placement fits at {max_pos} positions (processes={processes}, streamed={streamed}): {failure}"
     if tp and processes != "auto":
         message += _larger_pairs(_plan_qwen3, c, header, max_pos, max_tokens, placement)
-    if c.is_moe:
+    if c.is_moe and pool is None:
         experts = sum(n for k, n in stack_bytes.items() if k.startswith("moe.w"))
         message += (
             f". Every expert stays resident: {experts * c.layers / 1e9:.1f} GB in {c.layers} layers, at most "
             f"{min(c.layers, q.expert_layers(header['tensors']['moe.w13']['shape'], c))} layers a process, on up to {limit} processes. "
-            "Experts read from storage are not supported yet"
+            "With --expert-pool, memory holds only some of them"
         )
     raise ValueError(message)
 
@@ -932,6 +1045,7 @@ def open_qwen3(
     target = determine_target("hexagon", return_object=True)
     kernels, indices = [], {}
     prefills, batch_indices = [], {}
+    pool_slots = slot_limit(header) if plan.pools else None
     for st in stages:
         key = (st.first, st.last)
         if key not in indices:
@@ -945,8 +1059,9 @@ def open_qwen3(
                 tensor_parallel=tensor_parallel,
                 profile=profile_decode,
                 streamed_kv=hexagon_arch(target) == "v79" and plan.buffers[st.index, "kv_k"].streamed,
+                slots=pool_slots,
             )
-            kernels.append(q.lower_stage(func, target, c))
+            kernels.append(q.lower_stage(func, target, c, pool_slots is not None))
         st.kernel = indices[key]
         if rows:
             # Decode takes a runtime layer count. Prefill has fixed layer
@@ -983,9 +1098,10 @@ def open_qwen3(
         if min(session.worker_capacities) < required:
             raise ValueError(f"{c.family} needs {required} workers on every process")
         bufs = plan.allocate(session, path, device_path)
+        _bind_pools(stages, plan, bufs)
         if overlap:
             stages[0].prefill_control = bufs["prefill_control"]
-        args = q.kernel_args(c)
+        args = q.kernel_args(c, pool_slots is not None)
         keys = q.GANG_ARGS if tensor_parallel else args.buffers
         if profile_decode:
             keys = (*keys, "times")
@@ -1002,10 +1118,14 @@ def open_qwen3(
             for name, buf, param in zip(keys, st.decode, params[: len(keys)], strict=True):
                 if name in args.layer and buf.nbytes != len(st.layers) * param.nbytes:
                     raise ValueError(f"invalid {name} buffer for {len(st.layers)} layers")
+                if pool_slots is not None and name in EXPERTS and buf.nbytes != plan.pools[st.process].slots * param.nbytes:
+                    raise ValueError(f"invalid {name} buffer for a pool of {plan.pools[st.process].slots} slots")
             if tensor_parallel:
                 st.control = bufs["control"]
                 st.decode.append(st.rank)
             st.decode.append(len(st.layers))
+            if pool_slots is not None:
+                st.decode.append(st.first_record)
             if rows:
                 st.prefill = [local(k) for k in (*q.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "batch_x")]
                 st.prefill += [bufs["hid"] if tensor_parallel else bufs[st.process, "hid"]]
@@ -1053,13 +1173,17 @@ def _moe_rows(c: Config) -> dict:
     }
 
 
-def lfm2_moe_stage_bytes(c: Config, header: dict, max_pos: int, layers: range, members: int = 1) -> int:
+def lfm2_moe_stage_bytes(c: Config, header: dict, max_pos: int, layers: range, members: int = 1, expert_pool: int | None = None) -> int:
     """The bytes a stage of LFM2-MoE's `layers` maps that grow with the model
     and the context: its slices of the stacks (decode_moe_q4.stage_ranges),
     the embedding in the first stage, the head and its logits in the last,
     and its fp32 KV cache and the RoPE tables where it attends. Each of two
-    `members` maps half of the projections, the embedding, the head and the KV."""
+    `members` maps half of the projections, the embedding, the head and the KV.
+    With `expert_pool` bytes for all experts, the stage maps its share of them."""
     parts = {name: bundle.part_nbytes(header, name, count) for name, (_, count) in moe.stage_ranges(c, layers).items() if count}
+    if expert_pool is not None:
+        every = sum(parts.pop(name, 0) for name in EXPERTS)
+        parts["pool"] = min(expert_pool * sum(map(c.is_moe_layer, layers)) // len(c.moe_layers), every)
     split = projection_args(moe.PROJECTIONS)
     total = sum(n // members if name in split else n for name, n in parts.items())
     if layers.start == 0:
@@ -1107,6 +1231,7 @@ def _lfm2_moe_buffers(
     arch: str,
     rows: int | None = None,
     profile: tuple | None = None,
+    expert_pool: int | None = None,
 ) -> BufferPlan:
     """Each stage's slices in two packs below 2 GiB, the experts' w1 and w3
     (MOE_EXPERTS) and the rest, which streamed weights map only in the
@@ -1119,7 +1244,9 @@ def _lfm2_moe_buffers(
     every process, and each process's scratch, which its stages share, as
     they run in turn (prefill_moe_w8a8.prefill_shapes). With `profile`, the
     prefill's (workers, adaptive), each stage's phase profile beside its
-    process's scratch (prefill_moe_w8a8.profile_shape)."""
+    process's scratch (prefill_moe_w8a8.profile_shape).
+
+    With `expert_pool` bytes, all experts are in pools."""
     plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(last)
@@ -1145,15 +1272,20 @@ def _lfm2_moe_buffers(
         plan.add(key, size, [last])
     plan.pack("embedding", [tensor(k, k) for k in ("embed", "embed.scale")], [first])
     plan.pack("classifier", [tensor(k, k) for k in ("head", "head.scale", "final_norm")], [last])
+    if expert_pool is not None:
+        plan.pools = expert_pools(c, header, stages, expert_pool)
 
     for st in stages:
         i, procs = st.index, [st.process]
-        args = moe.stage_shapes(c, shapes, st.layers, max_pos, max_tokens)
+        slots = slot_limit(header) if st.first_record is not None else None
+        args = moe.stage_shapes(c, shapes, st.layers, max_pos, max_tokens, slots=slots)
         if not all(map(c.is_attention, st.layers)):
             # The chat checkpoint copies every conv state to process 0.
             plan.temporary[0] += _arg_nbytes(args["conv_state"])
         packs = {"experts": [], "weights": []}
         for name, (start, count) in moe.stage_ranges(c, st.layers).items():
+            if st.first_record is not None and name in EXPERTS:
+                continue
             if count:
                 packs["experts" if name in MOE_EXPERTS else "weights"].append(tensor((i, name), name, start, count))
             else:
@@ -1349,6 +1481,7 @@ def plan_lfm2_moe(
     domains=None,
     tensor_parallel=False,
     prefill_rows=None,
+    expert_pool=None,
 ):
     """LFM2-MoE's stages and buffers, chosen before any Session.
 
@@ -1359,7 +1492,7 @@ def plan_lfm2_moe(
     resident KV, endpoints and scratch. `prefill_rows` adds the W8A8
     prefill's buffers ("auto": the adaptive kernel's 1024 rows), None prompts
     through forced decode. Tensor parallel takes the fewest process pairs that
-    fit, cut alike.
+    fit, cut alike. `expert_pool` bytes hold the experts, instead of all of them.
     """
     placement = normalize_placement(
         c,
@@ -1371,6 +1504,7 @@ def plan_lfm2_moe(
         streamed=streamed,
         tensor_parallel=tensor_parallel,
         prefill_rows=prefill_rows,
+        expert_pool=expert_pool,
         offline=True,
         target=target,
     )
@@ -1403,8 +1537,15 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
     else:
         # The most stages: of a process each, or of a pair.
         limit = MAX_PAIRS if placement.tensor_parallel else Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
-        cost = cache(partial(lfm2_moe_stage_bytes, c, header, max_pos, members=members))
-        for count in range(1, min(c.layers, limit) + 1) if processes == "auto" else [processes // members]:
+        cost = cache(partial(lfm2_moe_stage_bytes, c, header, max_pos, members=members, expert_pool=placement.expert_pool))
+        fewest = 1
+        if placement.expert_pool is not None:
+            # A stage's layers are unrolled, and more of them take the compiler
+            # far longer. So a pool does not lower the number of processes that
+            # resident experts would need.
+            resident = lfm2_moe_stage_bytes(c, header, max_pos, range(c.layers))
+            fewest = min(c.layers, limit, -(-resident // BufferPlan.for_target(1, placement.arch).budget))
+        for count in range(fewest, min(c.layers, limit) + 1) if processes == "auto" else [processes // members]:
             empty = BufferPlan.for_target(count, placement.arch)
             cuts = ([range(a, b) for a, b in pairwise((0, *cut, c.layers))] for cut in combinations(range(1, c.layers), count - 1))
             # Report why the best cut of the most processes tried fails.
@@ -1435,7 +1576,9 @@ def _checked_moe_buffers(c, header, max_pos, max_tokens, stages, placement: Plac
     if placement.tensor_parallel:
         buffers = _lfm2_moe_gang_buffers(c, header, max_pos, max_tokens, stages, **options)
     else:
-        buffers = _lfm2_moe_buffers(c, header, max_pos, max_tokens, stages, placement.streamed, **options)
+        buffers = _lfm2_moe_buffers(
+            c, header, max_pos, max_tokens, stages, placement.streamed, expert_pool=placement.expert_pool, **options
+        )
     buffers.check()
     return buffers
 
@@ -1495,12 +1638,20 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
     for st in stages:
         # A stage kernel unrolls its layers: the same kinds in the same order,
         # and the same ends, make the same kernel.
+        slots = slot_limit(header) if st.first_record is not None else None
         key = (st.first, st.last, tuple((c.is_attention(i), c.is_moe_layer(i)) for i in st.layers))
         if key not in indices:
             indices[key] = len(kernels)
-            kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers, tensor_parallel=placement.tensor_parallel), []))
+            options = {"tensor_parallel": placement.tensor_parallel, "slots": slots}
+            kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers, **options), []))
         st.kernel = indices[key]
     lowered = lower_kernels(kernels, target)
+    for i in {st.kernel for st in stages if st.first_record is not None}:
+        # Register one slot. The binding checks the pool's.
+        params = lowered[i][2]
+        for name in EXPERTS:
+            k = moe.POOL_ARGS.index(name)
+            params[k] = replace(params[k], shape=[1, *params[k].shape[1:]])
     if placement.rows:
         prefills, taken = _lfm2_moe_prefills(c, shapes, stages, max_pos, max_tokens, placement, target)
         if taken != placement:
@@ -1521,26 +1672,32 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
         bufs = plan.allocate(session, path, device_path)
         if placement.tensor_parallel:
             _load_halves(session, c, header, stages, bufs, path, device_path)
-        _bind_lfm2_moe(session, stages, bufs, prefill=(c, shapes, placement.rows, max_pos, max_tokens) if placement.rows else None)
+        _bind_pools(stages, plan, bufs)
+        prefill = (c, shapes, placement.rows, max_pos, max_tokens) if placement.rows else None
+        _bind_lfm2_moe(session, stages, bufs, prefill=prefill, pools=plan.pools)
     except BaseException:
         session.close()
         raise
     return session, stages, bufs, placement
 
 
-def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None):
+def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None, pools=None):
     """Each stage's arguments by name: its own buffer where it has one, else
     its pair's, else the shared one, and with `prefill` (c, shapes, rows, max_pos,
     max_tokens), its prefill's, the scratch a view of its process's or, in a
     gang, of the shared one, and the stage's phase profile if the plan has
-    one. Each must be its kernel parameter's size exactly."""
+    one. Each must be its kernel parameter's size exactly, the experts' in a
+    pool of `pools` that of its slots."""
     decodes = len({st.kernel for st in stages})
 
     def check(st, kernel, names, args):
         params = session.kernels[kernel].plans[: len(names)]
         for name, buf, param in zip(names, args, params, strict=True):
-            if buf.nbytes != param.nbytes:
-                raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {param.nbytes}")
+            nbytes = param.nbytes
+            if st.first_record is not None and name in EXPERTS:
+                nbytes *= pools[st.process].slots
+            if buf.nbytes != nbytes:
+                raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {nbytes}")
 
     for st in stages:
 
@@ -1551,7 +1708,7 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
                     return bufs[k]
             return bufs[key]
 
-        names = moe.BUFFER_ARGS if st.rank is None else moe.GANG_ARGS
+        names = moe.GANG_ARGS if st.rank is not None else moe.BUFFER_ARGS if st.first_record is None else moe.POOL_ARGS
         st.decode = [arg(k) for k in names]
         st.kv = [arg("kv_k"), arg("kv_v")]
         st.conv_state = arg("conv_state")
@@ -1559,6 +1716,8 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
         if st.rank is not None:
             st.control = bufs["control"]
             st.decode.append(st.rank)
+        if st.first_record is not None:
+            st.decode.append(st.first_record)
         if prefill:
             c, shapes, rows, max_pos, max_tokens = prefill
             tp = st.rank is not None

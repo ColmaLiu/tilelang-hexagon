@@ -196,7 +196,7 @@ def test_bench_stream_decode_preserves_untimed_depth(monkeypatch, capsys):
 
     import bench
 
-    decoder = Mock(qwen3=False, moe=False, fp16=True, prefill_rows=256, w8a8=False, stages=[], profile_decode=False)
+    decoder = Mock(qwen3=False, moe=False, fp16=True, prefill_rows=256, w8a8=False, stages=[], pools=[], profile_decode=False)
     decoder.c.bos, decoder.c.vocab = 1, 2048
     decoder._stream_decode.return_value = iter([[3], [4]])
     decoder.last_run_seconds.return_value = 0.25

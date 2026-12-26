@@ -11,6 +11,7 @@ import torch
 
 from tilelang.engine.lower import extrac_params
 from tilelang.hexagon.runtime import session as runtime
+from tilelang.hexagon.runtime.pool import _CONTROL_LINES, PoolStats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 from engine.model import windows  # noqa: E402
@@ -30,6 +31,21 @@ def model(tmp_path_factory):
     path = tmp_path_factory.mktemp("qwen") / "tiny.bundle"
     bundle.write(path, c.to_dict(), *build_tensors(c, w, q))
     return str(path)
+
+
+class HostPool:
+    """A record pool's buffers and arguments. SimSession counts and reads."""
+
+    def __init__(self, session, path, records, pieces, slots, process, start, stride):
+        self.path, self.records, self.pieces, self.slots = path, records, tuple(pieces), slots
+        self.process, self.start, self.stride = process, start, stride
+        # Pool allocates the control buffer first, too.
+        self.control = session.buffer(128 * _CONTROL_LINES + 8 * slots, [process])
+        self.buffers = tuple(session.buffer(nbytes * slots, [process]) for _, nbytes in pieces)
+        self.counts = [0] * 6
+
+    def stats(self):
+        return PoolStats(*self.counts)
 
 
 class HostSession(runtime.Session):
@@ -69,6 +85,13 @@ class HostSession(runtime.Session):
         with open(path, "rb") as f:
             f.seek(start)
             return f.readinto(memoryview(self.storage[bid])[offset : offset + nbytes])
+
+    def _load_strided(self, bid, offset, nbytes, path, start, piece, stride):
+        return sum(self._load(bid, offset + i * piece, piece, path, start + i * stride) for i in range(nbytes // piece))
+
+    def pool(self, path, records, pieces, slots, *, process=0, start=0, stride=None):
+        self.pools = [*getattr(self, "pools", []), HostPool(self, path, records, pieces, slots, process, start, stride)]
+        return self.pools[-1]
 
     def pipeline(self, calls, steps, *, dynamic=False, on_event=None, control=None):
         _, groups, _ = self._pipeline_plan(calls)
@@ -941,7 +964,7 @@ def test_qwen3_cli(model, monkeypatch, tmp_path, capsys):
     import generate
     import ppl
 
-    decoder = Mock(prefill_rows=None, stages=[], qwen3=True, moe=False, profile_decode=False, profile_prefill=False)
+    decoder = Mock(prefill_rows=None, stages=[], pools=[], qwen3=True, moe=False, profile_decode=False, profile_prefill=False)
     decoder.c.bos, decoder.c.vocab = None, 1409
     decoder.last_run_seconds.return_value = 0.25
     make = Mock(return_value=decoder)
@@ -1018,7 +1041,7 @@ def test_qwen3_prefill_summary(monkeypatch, capsys):
     for key, cycles in (("epilogue", 800000), ("I/O wait", 400000)):
         counts[..., -1, COUNTERS.index(key)] = cycles
     counts[..., -2, COUNTERS.index("FP32 chunks")] = 10
-    d = Mock(qwen3=True, moe=False, w8a8=True, prefill_workers=2, prefill_rows=512, profile_prefill=True)
+    d = Mock(qwen3=True, moe=False, w8a8=True, prefill_workers=2, prefill_rows=512, profile_prefill=True, pools=[])
     d.c.bos, d.c.vocab, d.c.attention_layers = None, 1409, range(3)
     d.stages = [Mock(layers=range(2)), Mock(layers=range(2, 3))]
     d.last_run_seconds.side_effect = [0.030, 0.032, 0.040]

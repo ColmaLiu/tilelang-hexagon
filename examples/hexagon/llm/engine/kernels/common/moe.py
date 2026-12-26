@@ -38,6 +38,19 @@ Two cDSPs can share each expert (``members``). Both route the same bits, so
 the routes agree. Worker w of either runs its half of slot w's rows, and the
 two meet once more, to exchange the halves of the hidden vectors.
 
+The stacks can also be a record pool's slots (tilelang/hexagon/runtime/pool.py),
+with one record an expert, when memory cannot hold them all (``pool``):
+
+- after routing, worker 0 requests the layer's experts and all workers meet
+  (``request``). Each then waits for its own experts only.
+- the wait for an expert comes just before its first block's DMA. A worker
+  that owns two therefore runs the first one until its last blocks submit
+  the second's. The dense stream's blocks are in flight already and arrive
+  during any wait.
+- a request ends the use of the last one's slots. By then each worker has
+  drained its experts' stream and met the others, at the grid sync before
+  ``combine``.
+
 Two rules make the routed expert index correct:
 - clamp it into [0, E) with T.max/T.min. DMA lowering proves every copy's
   region in bounds, and it cannot see that a routed index is.
@@ -180,6 +193,20 @@ def _publish_hidden(h, hidden, base, start, width: int):
     T.dma_copy(h[:, start : start + width], hidden[:, base + start : base + start + width])
 
 
+@T.macro
+def _request(control, sel, ids, first, w, top_k: int):
+    if w == 0:
+        for k in T.unroll(top_k):
+            ids[k] = first + sel[k]
+        T.evaluate(T.call_extern("int32", "tl_pool_request", control.access_ptr("rw"), ids.access_ptr("r"), top_k))
+    T.sync_grid()
+
+
+@T.macro
+def _wait(control, got, k):
+    got[k] = T.call_extern("int32", "tl_pool_wait", control.access_ptr("rw"), k)
+
+
 class Experts:
     """A stage's MoE layers in the bundle's layout, and the routing and expert
     state of one worker. Build it in the kernel body: it allocates that state.
@@ -195,16 +222,24 @@ class Experts:
     fewer entries than all of those layers' experts, when a kernel's layer
     count is only known at run time.
 
+    With `pool`, (its control buffer, the record of the first expert of layer
+    0), the stacks are the slots of a record pool, any number from top_k on.
+    ``request`` then follows ``route``.
+
     With `members` 2, the stacks hold one cDSP's half of w1's, w3's and w2's
     rows, those of `rank`. F and D are still the whole sizes.
     """
 
-    def __init__(self, w13, w13_s, w2, w2_s, router, bias, top_k: int, members: int = 1, rank=0):
+    def __init__(self, w13, w13_s, w2, w2_s, router, bias, top_k: int, members: int = 1, rank=0, pool=None):
         L, E, D = (int(n) for n in router.shape)
         stacked, s13, rows13, cols13 = (int(n) for n in w13.shape)
         stacked2, S, rows2, cols2 = (int(n) for n in w2.shape)
         F = rows13 // 2 * members
-        if (bias is not None and tuple(int(n) for n in bias.shape) != (L, E)) or stacked != stacked2 or not E <= stacked <= L * E:
+        if (
+            (bias is not None and tuple(int(n) for n in bias.shape) != (L, E))
+            or stacked != stacked2
+            or not (E <= stacked <= L * E or pool is not None and stacked >= top_k)
+        ):
             raise ValueError(
                 f"router {router.shape}, bias {None if bias is None else bias.shape}, w13 {w13.shape} and w2 {w2.shape} "
                 f"must stack the same experts, at most {L}x{E}"
@@ -217,7 +252,7 @@ class Experts:
         self.router, self.bias = router, bias
         self.E, self.D, self.F, self.top_k = E, D, F, top_k
         self.L, self.entries = L, stacked
-        self.members, self.rank = members, rank
+        self.members, self.rank, self.pool = members, rank, pool
         # The layer's router, in VTCM all the workers share.
         self.rv = T.alloc_global((E, D), "float32", scope="global.vtcm")
         self.logit = T.alloc_fragment((1, E), "float32")
@@ -230,6 +265,9 @@ class Experts:
         # written at its rank and read at a worker's slot.
         self.sel = T.alloc_local((top_k,), "int32")
         self.wts = T.alloc_local((top_k,), "float32")
+        if pool is not None:
+            self.ids = T.alloc_local((top_k,), "int32")
+            self.got = T.alloc_local((top_k,), "int32")
         self.acc = T.alloc_fragment((1, BLOCK), "float32")
         self.gate = T.alloc_fragment((1, BLOCK), "float32")
         # DMA moves the halves of h between the cDSPs.
@@ -244,7 +282,10 @@ class Experts:
 
     def index(self, layer: int, slot):
         """The stacked index of the expert in selection slot `slot` of the
-        stack's layer `layer`, clamped so that DMA lowering can bound it."""
+        stack's layer `layer`, clamped so that DMA lowering can bound it. In a
+        pool, the slot that the wait for the expert returned."""
+        if self.pool is not None:
+            return T.max(0, T.min(self.got[slot], self.entries - 1))
         e = layer * self.E + T.max(0, T.min(self.sel[slot], self.E - 1))
         return e if self.entries == self.L * self.E else T.min(e, self.entries - 1)
 
@@ -257,7 +298,8 @@ class Experts:
         phases = []
         for slot in slots:
             e = self.index(layer, slot)
-            phases.append(Phase(self.p13, e, 2 * F // BLOCK, lambda b: b % 2 * F + b // 2 * BLOCK))
+            ready = None if self.pool is None else lambda slot=slot: _wait(self.pool[0], self.got, slot)
+            phases.append(Phase(self.p13, e, 2 * F // BLOCK, lambda b: b % 2 * F + b // 2 * BLOCK, ready=ready))
             phases.append(Phase.rows(self.p2, e, 0, D // BLOCK))
         st = Stream(phases, DEPTH, rings=self.rings)
         self.streams.append(st)
@@ -309,6 +351,12 @@ class Experts:
             self.E,
             self.top_k,
         )
+
+    def request(self, layer: int, w):
+        """Ask the pool for the experts that ``route`` selected in layer
+        `layer`, then meet, so that every worker may wait for them."""
+        control, first = self.pool
+        _request(control, self.sel, self.ids, first + layer * self.E, w, self.top_k)
 
     def run(self, st: Stream, slot, xq, sa, part, clock=None, gang=None, at=0):
         """The expert of `st` (``stream``), its `at`-th, in slot `slot`, on the int16 FFN input (xq, sa):
