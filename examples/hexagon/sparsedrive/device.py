@@ -11,10 +11,10 @@ from .resident import Program, Executor, bundle, metadata
 class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
 
-    def __init__(self, weights, workers, *, optimized=False, sampler=None, fused=False):
+    def __init__(self, weights, workers, *, optimized=False, sampler=None, fused=False, quantization=None):
         if workers not in (4, 6):
             raise ValueError("Expected four or six workers")
-        p = self.program = Program(weights, workers, optimized=optimized, sampler=sampler, fused=fused)
+        p = self.program = Program(weights, workers, optimized=optimized, sampler=sampler, fused=fused, quantization=quantization)
         self.graphs = {name: [Perception(p).build(name, warm) for warm in (False, True)] for name in ("det", "map")}
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
 
@@ -50,8 +50,8 @@ class Heads:
 
     def pack(self, image):
         if isinstance(image, np.ndarray):
-            if image.dtype != np.float16 or image.shape != (89760, 256) or not image.flags.c_contiguous:
-                raise ValueError("Expected packed FP16 features")
+            if image.dtype != np.dtype(self.program.image.dtype) or image.shape != (89760, 256) or not image.flags.c_contiguous:
+                raise ValueError("Expected the configured packed feature dtype and shape")
             self.ex.bind(self.program.image).write(image)
         elif self.encoder is not None and image.nbytes == self.program.image.size:
             self.ex.buffers["image"] = image

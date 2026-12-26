@@ -250,7 +250,8 @@ class Perception(Layers):
         r = points.rows
         aggregate = Tensor(r, 256)
         if self.p.sampler is not None:
-            self.call((self.p.sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, 0, r)
+            extra = (self.p.quant,) if self.p.quant else ()
+            self.call((self.p.sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, 0, r, *extra)
         else:
             for start, count in stripes(r, 300 if r == 900 else (18 if self.p.workers == 6 else 16)):
                 self.call((query_sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, start, count, 8, 0)

@@ -54,7 +54,7 @@ def workspace(calls, retained):
 class Program:
     """Bind prepared tensors without modifying weights or their layout."""
 
-    def __init__(self, prepared, workers, *, optimized=False, sampler=None, fused=False):
+    def __init__(self, prepared, workers, *, optimized=False, sampler=None, fused=False, quantization=None):
         self.params = prepared["modules"] | prepared["frame_graph"]
         self.constants = {}
         self.workers = workers
@@ -65,7 +65,22 @@ class Program:
         self.kernels = {}
         self.state = {}
         self.exports = {}
-        self.image = self.reserve(89760, 256, "image", "e")
+        self.quant = None
+        if quantization is not None:
+            q = np.asarray(quantization)
+            if (
+                sampler is None
+                or q.dtype != np.float32
+                or q.shape != (2, 4)
+                or not np.isfinite(q).all()
+                or not np.all(q[0] > 0)
+                or np.any(q[1] < 0)
+                or np.any(q[1] > 255)
+                or not np.all(q[1] == np.rint(q[1]))
+            ):
+                raise ValueError("Expected a byte sampler and per-level scales and zero points")
+            self.quant = self.constant("pyramid_quantization", np.ascontiguousarray(q))
+        self.image = self.reserve(89760, 256, "image", "B" if self.quant else "e")
         self.pose = self.reserve(1, 32, "input")
         self.camera = self.reserve(6, 16, "input")
         if self.optimized:
