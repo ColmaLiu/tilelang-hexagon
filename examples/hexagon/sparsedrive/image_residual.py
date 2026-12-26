@@ -5,13 +5,12 @@ from pathlib import Path
 import numpy as np
 
 from .image_hmx import HMX, direct_data
-from .image import image_graph, LEVELS
-from .image_conv import pack_weights, quant_range
+from .image import image_graph, LEVELS, read_layer
 
 DEPTH = (3, 4, 6, 3)
 
 
-def geometry(level, direct=False):
+def geometry(level):
     if level not in range(2, 6):
         raise ValueError("Expected C2 to C5")
     h, w = LEVELS[level - 2]
@@ -19,7 +18,7 @@ def geometry(level, direct=False):
     inputs = n if level == 2 else 2 * n
     projection = (inputs + 16) * 5 * n
     block = n * (17 * n + 16 * 6)
-    return h, w, n, inputs, projection, block + (16 * n + 2048 if direct else 0)
+    return h, w, n, inputs, projection, block + 16 * n + 2048
 
 
 def native(features):
@@ -56,47 +55,43 @@ def fixed_point(codes, scale, bias, skip):
     raise ValueError("No safe requantization shift")
 
 
-def layer_data(l, weights, quant, direct=False):
+def layer_data(l, weights, quant):
     sx, zx = quant[l.source]
-    with np.load(Path(weights) / f"{l.name}.npz") as f:
-        w, b = f["weight"], f["bias"]
-    if direct and (not l.add or 0 < round(8192 * quant[l.add][0] / quant[l.name][0]) < 32768):
+    w, b = read_layer(weights, l)
+    if not l.add or 0 < round(8192 * quant[l.add][0] / quant[l.name][0]) < 32768:
         return direct_data(w, b, quant[l.source], quant[l.name], quant.get(l.add))
-    panels, affine = pack_weights(w, b, (sx, zx), None if l.name.startswith("p") else quant.get(l.name))
-    if l.name.startswith("p"):
-        return panels.tobytes() + affine.tobytes()
+    # The skip scale does not fit a halfword. Fall back to an INT32 sum.
     sy, zy = quant[l.name]
     if zx or (l.relu and zy):
         raise ValueError("Expected unsigned post-ReLU inputs")
-    ss, zs = quant[l.add] if l.add else (0, 0)
+    ss, zs = quant[l.add]
     skip = ss / sy
     sw = abs(w).max((1, 2, 3)) / 127
     sw[sw == 0] = 1
-    codes = np.rint(w.reshape(l.outputs, -1) / sw[:, None])
-    params = fixed_point(codes, affine[0], affine[1] - skip * zs, skip)
-    return panels.tobytes() + params.tobytes() + (bytes(l.outputs * 4 + 2048) if direct else b"")
+    flat = w.transpose(0, 2, 3, 1).reshape(l.outputs, -1)
+    codes = np.rint(flat / sw[:, None]).astype(np.int8)
+    panels = codes.reshape(l.outputs // 64, 2, 32, -1, 8, 4).transpose(0, 3, 1, 4, 2, 5)
+    params = fixed_point(codes, sw * np.float32(sx / sy), b / np.float32(sy) + np.float32(zy) - skip * zs, skip)
+    return panels.tobytes() + params.tobytes() + bytes(l.outputs * 4 + 2048)
 
 
-def parameters(weights, ranges, level=4, direct=False):
+def parameters(weights, quant, level):
     """Filter panels followed by their per-channel fixed point coefficients."""
-    _, _, n, _, projection, block = geometry(level, direct)
-    quant = {key: quant_range(*bounds) for key, bounds in ranges.items()}
-    data = [layer_data(l, weights, quant, direct) for l in image_graph() if l.name.startswith(f"c{level}")]
+    _, _, n, _, projection, block = geometry(level)
+    data = [layer_data(l, weights, quant) for l in image_graph() if l.name.startswith(f"c{level}")]
     # Block zero uses a separate projection with fewer input columns.
     blocks = bytes(n * (4 * n + 16)) + b"".join(data[2:])
     return np.frombuffer(b"".join(data[:2]), np.uint8).reshape(projection), np.frombuffer(blocks, np.uint8).reshape(DEPTH[level - 2], block)
 
 
-def residual(level, direct=False, *, cameras=1):
-    if cameras != 1 and (not direct or level != 5 or cameras != 3):
-        raise ValueError("Only direct C5 can share filters across three views")
-
+def residual(level):
     from tilelang.hexagon import language as T
     from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
     from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
-    source = Path(__file__).with_suffix(".h").read_text() + (HMX if direct else "")
-    h, w, n, c, projection, block_size = geometry(level, direct)
+    cameras = 3 if level == 5 else 1
+    source = Path(__file__).with_suffix(".h").read_text() + HMX
+    h, w, n, c, projection, block_size = geometry(level)
     depth = DEPTH[level - 2]
     workers = 2 if level == 5 else 4
     down = int(level > 2)
@@ -107,7 +102,7 @@ def residual(level, direct=False, *, cameras=1):
     src_per_view, tiles_per_view = src_tiles, tiles
     src_tiles *= cameras
     tiles *= cameras
-    prefetch = direct and level < 5
+    prefetch = level < 5
     # Deep activations must start on a 2048-byte tile boundary.
     inputs = (projection + 2047) // 2048 * 2048
     page = max(inputs + src_tiles * 64 * c, block_size)
@@ -139,28 +134,13 @@ def residual(level, direct=False, *, cameras=1):
     def project(dst, idx, x, xoff, weights, offset, width, inner, add, scratch):
         # Expanded layers have space for a full precision fallback if the
         # host cannot encode a signed shortcut ratio in a halfword.
-        if direct:
-            if add:
-                if weights[offset + width * (inner + 20)] == 0 and weights[offset + width * (inner + 20) + 1] == 0:
-                    # For grouped C5, split the INT32 fallback in two.
-                    # Filters are contiguous, coefficients retain the full pitch.
-                    for part in T.serial(parts):
-                        product(x, xoff, weights, offset + part * chunk * inner, chunk, inner, scratch)
-                        put(dst, idx * parts + part, scratch, weights, offset + width * inner + part * chunk * 4, chunk, add, width)
-                else:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_hmx_output",
-                            T.address_of(dst[idx * 64 * width]),
-                            T.address_of(x[xoff]),
-                            T.address_of(weights[offset]),
-                            width,
-                            inner,
-                            add,
-                            scratch.access_ptr("w"),
-                        )
-                    )
+        if add:
+            if weights[offset + width * (inner + 20)] == 0 and weights[offset + width * (inner + 20) + 1] == 0:
+                # For grouped C5, split the INT32 fallback in two.
+                # Filters are contiguous, coefficients retain the full pitch.
+                for part in T.serial(parts):
+                    product(x, xoff, weights, offset + part * chunk * inner, chunk, inner, scratch)
+                    put(dst, idx * parts + part, scratch, weights, offset + width * inner + part * chunk * 4, chunk, add, width)
             else:
                 T.evaluate(
                     T.call_extern(
@@ -176,8 +156,19 @@ def residual(level, direct=False, *, cameras=1):
                     )
                 )
         else:
-            product(x, xoff, weights, offset, width, inner, scratch)
-            put(dst, idx, scratch, weights, offset + width * inner, width, add, width)
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "sd_hmx_output",
+                    T.address_of(dst[idx * 64 * width]),
+                    T.address_of(x[xoff]),
+                    T.address_of(weights[offset]),
+                    width,
+                    inner,
+                    add,
+                    scratch.access_ptr("w"),
+                )
+            )
 
     @T.prim_func
     def stage(
@@ -195,7 +186,7 @@ def residual(level, direct=False, *, cameras=1):
             weights = T.alloc_global((storage,), "uint8", scope="global.vtcm")
             window = T.alloc_shared((64 * k,), "uint8", align=2048)
             b = T.alloc_shared((64 * n,), "uint8", align=2048)
-            acc = T.alloc_shared((64, 32 if direct else n), "int32")
+            acc = T.alloc_shared((64, 32), "int32")
             wide = T.alloc_shared((64, chunk), "int32", align=2048)
             if worker == 0:
                 T.dma_copy(X, weights[inputs : inputs + src_tiles * 64 * c])

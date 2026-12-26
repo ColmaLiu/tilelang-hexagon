@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from runpy import run_path
 
 import numpy as np
 
@@ -13,6 +14,10 @@ STARTS = (0, 11264, 14080, 14784)
 PIXELS = 14960
 CHANNELS = 256
 ARENA_SHAPE = (len(CAMERAS) * PIXELS, CHANNELS)
+
+
+def configuration(upstream):
+    return run_path(str(Path(upstream) / "projects/configs/sparsedrive_small_stage2.py"))
 
 
 def quant_range(low, high):
@@ -96,6 +101,17 @@ def image_graph():
         yield Conv(f"p{i + 2}", lateral, f"img_neck.fpn_convs.{i}.conv", h, w, 256, 256, 3)
 
 
+def read_layer(directory, layer):
+    with np.load(Path(directory) / f"{layer.name}.npz") as f:
+        if set(f.files) != {"weight", "bias"}:
+            raise ValueError(f"Expected weights and bias for {layer.name}")
+        w, b = f["weight"], f["bias"]
+    shape = (layer.outputs, layer.channels, layer.size, layer.size)
+    if w.shape != shape or b.shape != (layer.outputs,) or w.dtype != np.float32 or b.dtype != np.float32:
+        raise ValueError(f"Expected FP32 {shape} filter and {layer.outputs} biases for {layer.name}")
+    return w, b
+
+
 def fold(weight, gamma, beta, mean, var):
     """Absorb inference BatchNorm (epsilon 1e-5) into a bias-free convolution."""
     scale = gamma / np.sqrt(var + np.float32(1e-5))
@@ -131,13 +147,3 @@ def convert(checkpoint, destination):
     extra = [k for k in state if k.startswith(("img_neck.", "img_backbone.")) and not k.endswith(".num_batches_tracked")]
     if extra:
         raise ValueError(f"Unexpected encoder parameters: {extra}")
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("destination", type=Path)
-    args = parser.parse_args()
-    convert(args.checkpoint, args.destination)

@@ -13,8 +13,20 @@ from sparsedrive.geometry import embed_rows
 from sparsedrive.projection import rows_kernel
 from sparsedrive.dense import anchor_embedding, tiles
 from sparsedrive.sampler import fused_sampler
-from sparsedrive.resident import Executor, Program, Tensor, bundle, metadata, workspace
+from sparsedrive.resident import Executor, Program, Tensor, metadata, workspace
 from tilelang.hexagon.runtime.session import Session, lower_kernels
+
+
+def bundle(times, limit=18):
+    """Partition by single-call measurements, leaving margin for input-dependent work."""
+    ends = []
+    elapsed = 0
+    for i, ms in enumerate(times):
+        if elapsed and elapsed + ms > limit:
+            ends.append(i)
+            elapsed = 0
+        elapsed += ms
+    return ends + [len(times)]
 
 
 def test_lifetime():
@@ -154,7 +166,7 @@ def test_sampling_interface(rows, points):
     g = Perception(p)
     xyz, logits, bias = Tensor(rows, points * 3), Tensor(rows + 6, points * 32), Tensor(1, points * 32)
     out = g.sample(xyz, logits, bias)
-    assert g.calls == [("", (fused_sampler, rows), (p.image, xyz, logits, p.camera, out, 0, rows, bias))]
+    assert g.calls == [("", (fused_sampler, rows), (p.image, xyz, logits, p.camera, out, bias))]
     assert out.rows == rows and out.cols == 256 and out.dtype == "f"
 
 

@@ -17,6 +17,14 @@ class Result:
     stages: dict
 
 
+def check_metadata(meta):
+    item = meta["img_metas"][0]
+    for name in ("timestamp", "projection_mat", "gt_ego_fut_cmd", "T_global", "T_global_inv"):
+        value = item[name] if name.startswith("T_global") else meta[name]
+        if not np.isfinite(np.asarray(value)).all():
+            raise ValueError(f"Nonfinite {name}")
+
+
 class Runner:
     """Commit a generation only after decoding and any requested checks succeed.
 
@@ -48,12 +56,14 @@ class Runner:
         meta = {k: v for k, v in inputs.items() if k != "img"}
         b.begin()
         try:
+            if hasattr(b, "prepare"):
+                b.prepare(meta)
             if pyramid is None:
                 pyramid = call("encoder", b.encode, inputs["img"])
             packed = call("packed", b.pack, pyramid)
             if hasattr(b, "run_batch"):
                 t = perf_counter_ns()
-                stages.update(b.run_batch(packed, meta))
+                stages.update(b.run_batch(packed))
                 times["batch"] = (perf_counter_ns() - t) * 1e-6
                 times["device"] = b.device_ms
                 decoded = stages["decoded"]
@@ -91,6 +101,8 @@ QUEUE = (
 
 class FloatHeads:
     """Use the upstream modules under torch.inference_mode(), batch size one."""
+
+    prepare = staticmethod(check_metadata)
 
     def __init__(self, model):
         self.model = model
@@ -167,7 +179,11 @@ def leaves(name, value):
 
 
 def compare_golden(stages, state, golden, *, exact=True):
-    """Check each returned stage including its auxiliary outputs and all retained state."""
+    """Compare FloatHeads arrays against the saved upstream stages and retained state."""
+    expected_stages = {"packed", "det", "map", "joint", "decoded"}
+    difference = expected_stages ^ (set(stages) - {"encoder"})
+    if difference:
+        raise ValueError(f"Unexpected or missing stages: {difference}")
     summary = {}
     for stage, value in {**stages, "after": state}.items():
         if stage == "encoder":
@@ -180,7 +196,11 @@ def compare_golden(stages, state, golden, *, exact=True):
                 if name in golden:
                     raise ValueError(f"Missing {name}")
                 continue
+            if name not in golden:
+                raise ValueError(f"Missing reference for {name}")
             ref = golden[name]
+            if not np.isfinite(ref).all():
+                raise ValueError(f"Nonfinite reference for {name}")
             actual.add(name)
             if got.shape != ref.shape or got.dtype != ref.dtype or not np.isfinite(got).all():
                 raise ValueError(f"Invalid {name} {got.shape} {got.dtype}")
@@ -190,6 +210,7 @@ def compare_golden(stages, state, golden, *, exact=True):
             if exact:
                 raise AssertionError(f"Mismatch in {name}")
             if got.dtype.kind == "f":
+                ref = ref.astype(np.float64)
                 diff = np.linalg.norm(got - ref)
                 worst = max(worst, float(diff / max(np.linalg.norm(ref), 1e-12)))
             else:
@@ -197,7 +218,7 @@ def compare_golden(stages, state, golden, *, exact=True):
         expected = {k for k in golden.keys() if k.startswith(stage + ".")}
         # Hooks also save intermediate tensors inside these stages.
         expected = {k for k in expected if k.split(".")[1] not in {"initial", "merged", "history", "ego", "motion_modes", "plan_modes"}}
-        if actual != expected:
+        if not actual or actual != expected:
             raise ValueError(f"Incomplete {stage} comparison: {actual ^ expected}")
         summary[stage] = dict(arrays=count, max_relative_l2=worst, integer_changes=integer_changes)
     return summary

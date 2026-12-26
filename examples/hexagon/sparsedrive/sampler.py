@@ -8,11 +8,11 @@ SOURCE = Path(__file__).with_suffix(".h").read_text()
 
 
 def fused_sampler(rows=900, workers=4, *, byte=False):
-    """Sample rows [first, first + count) from an aligned DMA-only pyramid.
+    """Sample all rows from an aligned DMA-only pyramid.
 
     The packed image uses six consecutive P2..P5 pyramids, 256 channels per
     pixel. Use FP32 logits for the queries followed by the six cameras.
-    Append their FP32 bias after count, before the optional (2,4) array
+    Append their FP32 bias after the output, before the optional (2,4) array
     of per-level scales and zero points for unsigned byte features.
     The image must be visible in DDR before invoking this kernel.
     The byte path keeps the four corners in their original format and
@@ -49,7 +49,7 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
         T.dma_copy(src[top : top + height, left : left + width * 256], dst[index, :, :])
 
     @T.macro
-    def run(image, xyz, weight, proj, out, first, count, quant, bias):
+    def run(image, xyz, weight, proj, out, quant, bias):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(SOURCE)
             T.annotate_dma_only(image)
@@ -83,8 +83,7 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                     points.access_ptr("r"),
                     taps.access_ptr("w"),
                     weight.access_ptr("r"),
-                    first,
-                    count,
+                    rows,
                     p,
                     worker,
                     workers,
@@ -98,15 +97,14 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                     points.access_ptr("w"),
                     xyz.access_ptr("r"),
                     proj.access_ptr("r"),
-                    first,
-                    count,
+                    rows,
                     p,
                     n,
                     worker,
                     workers,
                 )
             )
-            T.evaluate(T.call_extern("void", "sd_init", T.address_of(partial[worker, 0, 0]), count))
+            T.evaluate(T.call_extern("void", "sd_init", T.address_of(partial[worker, 0, 0]), rows))
             T.sync_grid()
             T.evaluate(T.call_extern("void", "sd_assign", jobs.access_ptr("w"), points.access_ptr("r"), n, worker, workers))
             for t in T.serial(jobs[1023]):
@@ -173,8 +171,6 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                     "sd_combine",
                     out.access_ptr("w"),
                     partial.access_ptr("r"),
-                    first,
-                    count,
                     rows,
                     worker,
                     workers,
@@ -190,12 +186,10 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
             logits: T.Tensor((rows + 6, p * 32), "float32"),
             proj: T.Tensor((6, 4, 4), "float32"),
             out: T.Tensor((rows, 256), "float32"),
-            first: T.int32,
-            count: T.int32,
             bias: T.Tensor((p * 32,), "float32"),
             quant: T.Tensor((2, 4), "float32"),
         ):
-            run(image, xyz, logits, proj, out, first, count, quant, bias)
+            run(image, xyz, logits, proj, out, quant, bias)
 
         return bytes_with_logits
 
@@ -206,11 +200,9 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
         logits: T.Tensor((rows + 6, p * 32), "float32"),
         proj: T.Tensor((6, 4, 4), "float32"),
         out: T.Tensor((rows, 256), "float32"),
-        first: T.int32,
-        count: T.int32,
         bias: T.Tensor((p * 32,), "float32"),
     ):
-        run(image, xyz, logits, proj, out, first, count, proj, bias)
+        run(image, xyz, logits, proj, out, proj, bias)
 
     return with_logits
 

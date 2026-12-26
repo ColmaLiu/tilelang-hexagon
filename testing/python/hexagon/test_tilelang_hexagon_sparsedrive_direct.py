@@ -42,7 +42,7 @@ def test_rgb_padding_and_shortcut():
         direct_coefficients(np.full(64, 1 / 512), np.zeros(64), 4.0)
 
 
-def hmx_reference(x, weights, quant, *, byte=True):
+def hmx_reference(x, weights, quant):
     import torch
     from torch.nn import functional as F
 
@@ -55,15 +55,8 @@ def hmx_reference(x, weights, quant, *, byte=True):
     for i, l in enumerate(layers):
         with np.load(weights / f"{l.name}.npz") as data:
             w, b = data["weight"], data["bias"]
-        pixels = l.name == "stem" and "pixel_rgb" in quant
+        pixels = l.name == "stem"
         sx, zx = quant["pixel_rgb"] if pixels else quant[l.source]
-        if l.name.startswith("p") and not byte:
-            sw = abs(w).max((1, 2, 3)) / 127
-            codes = np.rint(w / sw[:, None, None, None])
-            result = F.conv2d(f[l.source] - zx, torch.from_numpy(codes).double(), padding=1)
-            y = result * torch.from_numpy(sw * np.float32(sx)).view(1, -1, 1, 1) + torch.from_numpy(b).view(1, -1, 1, 1)
-            yield l.name, y.permute(0, 2, 3, 1).numpy().astype("f")
-            continue
         sy, zy = quant["pool" if l.name == "stem" else l.name]
         ss, zs = quant[l.add] if l.add else (0, 0)
         ratio = ss / sy
@@ -108,50 +101,10 @@ def hmx_reference(x, weights, quant, *, byte=True):
 
 
 @pytest.mark.skipif(
-    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS", "TL_SD_RANGES")),
-    reason="requires an authorized device, golden frame, folded weights and endpoint calibration",
-)
-@pytest.mark.parametrize("byte", [True, False])
-def test_direct_device(byte):
-    from tilelang.hexagon.runtime.session import Session
-    from sparsedrive.image_packed import PackedEncoder, packed_kernels
-    from sparsedrive.image_stem8 import pack_rgb8
-
-    weights = Path(os.environ["TL_SD_WEIGHTS"])
-    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
-    if "rgb" not in ranges and "pixel_rgb" not in ranges:
-        pytest.skip("calibrate with --endpoints")
-    options = dict(direct=True, byte=byte, rgb8=True)
-    results = {}
-    with Session(packed_kernels(**options)) as session:
-        encoder = PackedEncoder(session, weights, ranges, **options)
-        with np.load(os.environ["TL_SD_GOLDEN"]) as g:
-            image = pack_rgb8(g["input.img"], encoder.q)[:1]
-        encoder.rgb.write(image)
-        for name, op in encoder.stages(0):
-            session.pipeline([op], 1)
-            assert 0 < session.last_run_seconds() < 0.040
-            if name == "stem":
-                results["pool"] = unpack(np.frombuffer(op[2][2].read(), np.uint8), 64, 176, 64)
-            elif name.startswith("c"):
-                i = int(name[1]) - 2
-                results[name] = unpack(np.frombuffer(op[2][3].read(), np.uint8), *LEVELS[i], 256 << i)
-            else:
-                results[name] = np.frombuffer(op[2][5].read(), np.uint8 if byte else "<f2").reshape(1, *LEVELS[int(name[1]) - 2], 256)
-    for name, reference in hmx_reference(image, weights, encoder.q, byte=byte):
-        got = results.pop(name)
-        if name.startswith("p") and not byte:
-            assert np.linalg.norm(got.astype("f") - reference) / np.linalg.norm(reference) < 0.002
-        else:
-            np.testing.assert_array_equal(got, reference, err_msg=name)
-    assert not results
-
-
-@pytest.mark.skipif(
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1"
     or os.getenv("TL_SD_DUAL") != "1"
-    or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS", "TL_SD_RANGES")),
-    reason="requires a dual cDSP board, a golden frame, folded weights and endpoint calibration",
+    or not all(os.getenv(k) for k in ("TL_SD_FRAMES", "TL_SD_WEIGHTS")),
+    reason="requires a dual cDSP board, a golden frame, fitted weights and pixel calibration",
 )
 def test_dual_dma_device():
     """Read both halves on both domains, then reuse the arena without a cache join."""
@@ -161,9 +114,7 @@ def test_dual_dma_device():
     from sparsedrive.image_packed import PackedEncoder, packed_kernels
     from sparsedrive.image_stem8 import pack_rgb8
 
-    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
-    if "rgb" not in ranges and "pixel_rgb" not in ranges:
-        pytest.skip("calibrate with --endpoints")
+    ranges = json.loads((Path(os.environ["TL_SD_WEIGHTS"]) / "byte_ranges.json").read_text())
     rows, channels = ARENA_SHAPE
     tile = rows // 48
     assert tile * 48 == rows
@@ -180,17 +131,17 @@ def test_dual_dma_device():
                 T.dma_copy(data, Y[start : start + tile, :])
                 T.dma_wait(0)
 
-    options = dict(direct=True, byte=True, rgb8=True)
-    with Session([*packed_kernels(**options), (reader, [1])], processes=2, domains=[3, 4]) as session:
-        encoder = PackedEncoder(session, os.environ["TL_SD_WEIGHTS"], ranges, dual=True, **options)
-        with np.load(os.environ["TL_SD_GOLDEN"]) as g:
-            rgb = pack_rgb8(g["input.img"], encoder.q)
+    with Session([*packed_kernels(), (reader, [1])], processes=2, domains=[3, 4]) as session:
+        encoder = PackedEncoder(session, os.environ["TL_SD_WEIGHTS"], ranges, dual=True)
+        with np.load(Path(os.environ["TL_SD_FRAMES"]) / "000.npz") as g:
+            rgb = pack_rgb8(g["input.img"])
         copies = [session.buffer(rows * channels, processes=[r]) for r in range(2)]
         consumers = [(session.kernels[-1], r, (encoder.arena, dst)) for r, dst in enumerate(copies)]
 
         def read_both(views):
             encoder.rgb.write(np.ascontiguousarray(views))
-            encoder.run(dma_consumers=True)
+            session.pipeline([op for i in range(3) for _, op in encoder.stages(i)], 1)
+            assert 0 < session.last_run_seconds() < 0.040
             session.pipeline([consumers], 1)
             assert 0 < session.last_run_seconds() < 0.040
             a, b = (np.frombuffer(dst.read(), np.uint8).reshape(6, -1) for dst in copies)
@@ -209,7 +160,7 @@ def test_byte_pyramid_dma_lowering(level):
     from sparsedrive.image_pyramid import pyramid
 
     outputs = [5] if level == 2 else [4, 5]
-    source = lower_kernels([(pyramid(level, direct=True, byte=True), outputs)])[0][1]
+    source = lower_kernels([(pyramid(level), outputs)])[0][1]
     transfers = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
     assert any("Y_w[" in line for line in transfers)
     assert any("L_w[" in line for line in transfers) == (level == 3)
@@ -222,22 +173,18 @@ def test_rgb8_input_order():
 
     image = np.zeros((1, 6, 3, 256, 704), np.float32)
     image[0, 3, :, 255, 703] = [-100, -0.5, 100]
-    packed = pack_rgb8(image, {"rgb": (0.25, 100)})
+    packed = pack_rgb8(image)
     assert packed.shape == (6, 256, 704, 3)
     assert packed.flags.c_contiguous and packed.dtype == np.uint8
-    np.testing.assert_array_equal(packed[3, -1, -1], [0, 98, 255])
-    assert np.all(packed[0] == 100)
+    np.testing.assert_array_equal(packed[3, -1, -1], [0, 88, 255])
+    assert np.all(packed[0] == [124, 116, 104])
 
 
 def test_grouped_residual_lowering():
     from tilelang.hexagon.runtime.session import lower_kernels
     from sparsedrive.image_residual import residual
 
-    with pytest.raises(ValueError):
-        residual(4, direct=True, cameras=3)
-    with pytest.raises(ValueError):
-        residual(5, cameras=3)
-    programs = [(residual(4, direct=True), [3]), (residual(5, direct=True, cameras=3), [3])]
+    programs = [(residual(4), [3]), (residual(5), [3])]
     c4, c5 = lower_kernels(programs)
     for _, source, _, _ in (c4, c5):
         # The direct helper also needs HMX enabled on all issuing workers.
@@ -250,8 +197,8 @@ def test_grouped_residual_lowering():
 
 
 @pytest.mark.skipif(
-    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS", "TL_SD_RANGES")),
-    reason="requires a device, input frame, folded weights and endpoint calibration",
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_FRAMES", "TL_SD_WEIGHTS")),
+    reason="requires a device, input frame, fitted weights and pixel calibration",
 )
 def test_grouped_device():
     from tilelang.hexagon.runtime.session import Session
@@ -259,24 +206,36 @@ def test_grouped_device():
     from sparsedrive.image_stem8 import pack_rgb8
 
     weights = Path(os.environ["TL_SD_WEIGHTS"])
-    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
-    options = dict(direct=True, byte=True, rgb8=True)
-    with Session(packed_kernels(batch_c5=True, **options)) as session:
-        encoder = PackedEncoder(session, weights, ranges, **options)
-        with np.load(os.environ["TL_SD_GOLDEN"]) as g:
-            rgb = pack_rgb8(g["input.img"], encoder.q)
+    ranges = json.loads((weights / "byte_ranges.json").read_text())
+    with Session(packed_kernels()) as session:
+        encoder = PackedEncoder(session, weights, ranges)
+        with np.load(Path(os.environ["TL_SD_FRAMES"]) / "000.npz") as g:
+            rgb = pack_rgb8(g["input.img"])
 
         def read(images):
             encoder.rgb.write(np.ascontiguousarray(images))
-            encoder.run(dma_consumers=True)
+            session.pipeline([op for i in range(6) for _, op in encoder.stages(i)], 1)
+            assert 0 < session.last_run_seconds() < 0.040
             return np.frombuffer(encoder.arena.read(), np.uint8).reshape(6, -1, 256)
 
+        # Capture the pooled view before a later camera reuses the scratch space.
+        encoder.rgb.write(rgb)
+        _, stem = encoder.stages(0)[0]
+        session.pipeline([stem], 1)
+        pool = np.frombuffer(stem[2][2].read(), np.uint8)
+        stages = {"pool": unpack(pool, 64, 176, 64)}
         original = read(rgb)
+        for i, (h, w) in enumerate(LEVELS):
+            raw = np.frombuffer(encoder.backbone[i + 2].read(), np.uint8)
+            stages[f"c{i + 2}"] = unpack(raw, h, w, 256 << i)[:1].copy()
         # Move every camera to a different slot, including across group boundaries.
         np.testing.assert_array_equal(read(rgb[::-1]), original[::-1])
 
     for name, reference in hmx_reference(rgb[:1], weights, encoder.q):
-        if name.startswith("p") and len(name) == 2:
+        if name in stages:
+            np.testing.assert_array_equal(stages.pop(name), reference, err_msg=name)
+        elif name.startswith("p") and len(name) == 2:
             start = STARTS[int(name[1]) - 2]
             values = reference.reshape(-1, 256)
             np.testing.assert_array_equal(original[0, start : start + len(values)], values, err_msg=name)
+    assert not stages

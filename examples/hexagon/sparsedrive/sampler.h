@@ -78,9 +78,8 @@ sd_screen(const float *pt, const float *m, float guard, float *out) {
 
 template <bool Split = false>
 static inline void sd_visible(int32_t *data, const float *xyz,
-                              const float *proj, int first, int count, int p,
-                              int n, int id, int workers) {
-  auto base = xyz + first * p * 3;
+                              const float *proj, int count, int p, int n,
+                              int id, int workers) {
   // Twelve half-cameras give three ranges to each of four workers.
   // Split only between complete input vectors to keep the lane order.
   int size = count * p;
@@ -117,7 +116,7 @@ static inline void sd_visible(int32_t *data, const float *xyz,
       }
     };
     auto exact = [&](int j) {
-      auto pt = base + j * 3;
+      auto pt = xyz + j * 3;
       auto dot = [&](int k) {
         return m[k] * pt[0] + m[k + 1] * pt[1] + m[k + 2] * pt[2] + m[k + 3];
       };
@@ -133,7 +132,7 @@ static inline void sd_visible(int32_t *data, const float *xyz,
     int j = start;
     for (; j + 32 <= end; j += 32) {
       alignas(128) float tmp[96];
-      auto keep = sd_screen(base + j * 3, m, guard, tmp);
+      auto keep = sd_screen(xyz + j * 3, m, guard, tmp);
 
       // Whole groups are common for map lines. The visibility test has
       // three outcomes, so even a full mask can contain uncertain lanes.
@@ -433,7 +432,7 @@ sd_pack_terms(HVX_Vector *dst, const HVX_Vector *src, int p) {
 
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_factors_for_samples(void *dest, const void *memory, void *scratch,
-                       const float *logits, int first, int count, int p, int id,
+                       const float *logits, int count, int p, int id,
                        int workers) {
   auto table = static_cast<const HVX_Vector *>(memory);
   auto q = static_cast<HVX_Vector *>(scratch);
@@ -442,7 +441,7 @@ sd_factors_for_samples(void *dest, const void *memory, void *scratch,
   for (int c = id; c < 6; c += workers)
     sd_pack_terms(dst + c * stride, table + (2 + c) * p, p);
   for (int r = id; r < count; r += workers) {
-    auto row = reinterpret_cast<const HVX_Vector *>(logits) + (r + first) * p;
+    auto row = reinterpret_cast<const HVX_Vector *>(logits) + r * p;
     auto peak = tl_hvx_splat_f(-3e38f);
     for (int j = 0; j < p; ++j) {
       q[j] = tl_hvx_add_sf(row[j], table[j]);
@@ -609,10 +608,9 @@ sd_apply(float *partial, const void *tile, const void *scratch, int entry,
 }
 
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_combine(float *output, const float *part, int first, int count, int rows,
-           int id, int workers) {
-  for (int r = id; r < count; r += workers) {
-    auto dst = reinterpret_cast<HVX_Vector *>(output) + (first + r) * 8;
+sd_combine(float *output, const float *part, int rows, int id, int workers) {
+  for (int r = id; r < rows; r += workers) {
+    auto dst = reinterpret_cast<HVX_Vector *>(output) + r * 8;
     auto src = reinterpret_cast<const HVX_Vector *>(part) + r * 8;
     for (int k = 0; k < 8; k += 2) {
       auto a = src[k], b = src[k + 1];

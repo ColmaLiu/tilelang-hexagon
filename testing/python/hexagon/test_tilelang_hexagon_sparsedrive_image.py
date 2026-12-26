@@ -51,8 +51,8 @@ def test_layout():
     assert start == 14960
 
 
-@pytest.mark.skipif(not os.getenv("TL_SD_GOLDEN"), reason="requires a reference frame NPZ")
+@pytest.mark.skipif(not os.getenv("TL_SD_GOLDEN"), reason="requires a reference frame directory")
 def test_golden_layout():
-    path = os.environ["TL_SD_GOLDEN"]
+    path = Path(os.environ["TL_SD_GOLDEN"]) / "000.npz"
     with np.load(path, allow_pickle=False) as g:
         np.testing.assert_array_equal(golden_arena(path), g["packed.0"][0].astype(np.float16))

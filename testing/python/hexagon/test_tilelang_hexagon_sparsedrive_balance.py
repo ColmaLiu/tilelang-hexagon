@@ -1,4 +1,4 @@
-"""Offline equalization and channel bias correction for the direct byte encoder."""
+"""Offline equalization and rounding for the direct byte encoder."""
 
 from pathlib import Path
 import sys
@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.image_calibrate import balance, correct_bias, equalize  # noqa: E402
+from sparsedrive.image_calibrate import balance, equalize  # noqa: E402
 
 
 def test_shared_lateral_scale():
@@ -30,60 +30,24 @@ def test_shared_lateral_scale():
     np.testing.assert_allclose(y, weight @ (x + other))
 
 
-def test_bias_after_quantization():
-    weight = np.array([[127, 0.4], [-0.7, 127]], dtype="f").reshape(2, 2, 1, 1) / 256
-    mean = np.array([3.0, 5.0])
-    bias = np.array([1.0, 2.0])
-    expected = weight.reshape(2, 2) @ mean + bias
-    rounded = np.rint(weight.reshape(2, 2) * 256) / 256
-    for add, error in [(True, 1 / 64), (False, -1 / 32)]:
-        result = correct_bias(weight, bias, mean, 1, 1, add)
-        np.testing.assert_allclose(rounded @ mean + result + error, expected)
-
-
 def test_reject_incomplete_calibration(tmp_path):
     peaks = {"pool": np.ones(64), "rgb": np.ones(3)}
-    with pytest.raises(ValueError, match="endpoints"):
-        balance(tmp_path, tmp_path, {"pool": (0.0, 1.0)}, peaks, peaks)
+    with pytest.raises(ValueError, match="all activations"):
+        balance(tmp_path, tmp_path, {"pool": (0.0, 1.0)}, peaks, {})
 
 
 def test_calibration_statistics(monkeypatch):
     import torch
     from sparsedrive import image_calibrate
 
-    def features(_, rgb, *, endpoints):
-        assert endpoints
+    def features(_, rgb):
         yield "rgb", rgb
 
     monkeypatch.setattr(image_calibrate, "activations", features)
     values = torch.tensor([[[[1.0, -3.0]], [[2.0, 6.0]]]])
-    channels = {}
-    ranges = image_calibrate.calibrate(None, [values, values * 2], endpoints=True, channels=channels)
+    ranges, peaks = image_calibrate.calibrate(None, [values, values * 2])
     assert ranges == {"rgb": (-6, 12)}
-    np.testing.assert_array_equal(channels["means"]["rgb"], [-1.5, 6.0])
-    np.testing.assert_array_equal(channels["peaks"]["rgb"], [6, 12])
-    assert image_calibrate.calibrate(None, [values, values * 2], endpoints=True) == ranges
-
-
-def test_fp16_stem_calibration(tmp_path, monkeypatch):
-    from sparsedrive import image_calibrate
-
-    stem = next(iter(image_calibrate.image_graph()))
-    monkeypatch.setattr(image_calibrate, "image_graph", lambda: [stem])
-    weight = np.arange(12, dtype="f").reshape(4, 3, 1, 1)
-    bias = np.ones(4, dtype="f")
-    np.savez(tmp_path / "stem.npz", weight=weight, bias=bias)
-    ranges = {name: [0, 16] for name in ("rgb", "pool", "c2_1_a", "l2", "l3", "l4", "l5")}
-    peaks = {name: np.array([1, 2, 4, 16], dtype="f") for name in ranges}
-    peaks["rgb"] = np.ones(3, dtype="f")
-    out = tmp_path / "balanced"
-    bounds = balance(tmp_path, out, ranges, peaks, peaks, fp16_stem=True)
-    assert bounds["pool"] == ranges["pool"]
-    assert bounds["l2"] != ranges["l2"] and bounds["c2_1_a"] != ranges["c2_1_a"]
-    with np.load(out / "stem.npz") as actual:
-        np.testing.assert_array_equal(actual["weight"], weight)
-        np.testing.assert_array_equal(actual["bias"], bias)
-    assert equalize(ranges, peaks)[0]["pool"] != ranges["pool"]
+    np.testing.assert_array_equal(peaks["rgb"], [6, 12])
 
 
 def test_output_aware_rounding():
@@ -146,3 +110,40 @@ def test_fit_layer_padding_and_bias():
     truth = F.conv2d(inputs, weight, bias, stride=2, padding=1)
     result = F.conv2d(inputs, torch.from_numpy(fitted), torch.from_numpy(offset), stride=2, padding=1)
     torch.testing.assert_close(result.mean((0, 2, 3)), truth.mean((0, 2, 3)), atol=1e-6, rtol=1e-6)
+
+
+def test_training_split(tmp_path):
+    from sparsedrive.image_calibrate import TRAIN, training_views
+
+    assert len(TRAIN) == 8 and set(TRAIN).isdisjoint({"0103", "0916"})
+    with pytest.raises(ValueError, match="48"):
+        list(training_views(tmp_path))
+    (tmp_path / "cal_0103_0.raw").touch()
+    with pytest.raises(ValueError, match="Unexpected"):
+        list(training_views(tmp_path))
+
+
+def test_static_zero_points():
+    from sparsedrive.image import quant_range
+    from sparsedrive.image_calibrate import calibrate
+
+    assert quant_range(-1, 2) == (3 / 255, 85)
+    assert quant_range(0, 3) == (3 / 255, 0)
+    with pytest.raises(ValueError):
+        quant_range(0, 0)
+    with pytest.raises(ValueError):
+        calibrate(None, [])
+
+
+def test_clip_histogram():
+    from sparsedrive.image_calibrate import clip_histogram
+
+    # A rare large response can otherwise set the scale for a whole layer.
+    counts = np.zeros(4096)
+    counts[:512] = 1e6
+    counts[-1] = 1
+    low, high = clip_histogram(counts, 0.0, 8.0)
+    assert low == 0 and 2 <= high < 3
+    counts[:] = 1.0
+    _, high = clip_histogram(counts, 0.0, 8.0)
+    assert high > 7.9
