@@ -124,8 +124,10 @@ class Layers(Schedule):
 
         mask = self.p.constant(("mask", n), np.where(np.arange(align(n, 64)) < n, 0, -1.0e30).astype("f"))
         out = Tensor(m, 256)
-        after, bias = params("after", 256)
-        if post is not None:
+        after = self.packed_weight(module, "after_weight", 256)
+        if post is None:
+            bias = self.p.weight(module, "after_bias")
+        else:
             bias = self.p.constant(
                 (module, "merge"),
                 np.stack(

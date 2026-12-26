@@ -13,8 +13,20 @@ from sparsedrive.geometry import embed_rows
 from sparsedrive.projection import rows_kernel
 from sparsedrive.dense import anchor_embedding, tiles
 from sparsedrive.sampler import fused_sampler
-from sparsedrive.resident import Executor, Program, Tensor, bundle, metadata, workspace
+from sparsedrive.resident import Executor, Program, Tensor, metadata, workspace
 from tilelang.hexagon.runtime.session import Session, lower_kernels
+
+
+def bundle(times, limit=18):
+    """Partition by single-call measurements, leaving margin for input-dependent work."""
+    ends = []
+    elapsed = 0
+    for i, ms in enumerate(times):
+        if elapsed and elapsed + ms > limit:
+            ends.append(i)
+            elapsed = 0
+        elapsed += ms
+    return ends + [len(times)]
 
 
 def test_lifetime():

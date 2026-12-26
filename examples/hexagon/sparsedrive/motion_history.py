@@ -11,8 +11,10 @@ from .projection import SOURCE as LINEAR
 ROOT = Path(__file__).parent
 HISTORY = LINEAR + SOURCE + "".join((ROOT / f"{name}.h").read_text() for name in ("ffn", "heads", "perception", "motion", "motion_history"))
 # SdOrder starts with the past slot count, multi-slot row count and local row count.
-INDEX = 5504
 PADDED = 928
+# SdOrder stores the slot offsets after the 32-word header and row IDs.
+BEGIN = 32 + PADDED
+INDEX = 5504
 
 
 def update_queue(workers):
@@ -178,7 +180,7 @@ def prepare_slots(workers):
             for i in T.serial(T.ceildiv(901, 32 * workers)):
                 base = (i * workers + wk) * 32
                 if base < index[2]:
-                    count = index[960 + T.min(base + 32, index[2])] - index[960 + base]
+                    count = index[BEGIN + T.min(base + 32, index[2])] - index[BEGIN + base]
                     for j in T.serial(4):
                         if j * 32 < count:
                             offset = base * 4 + j * 32
@@ -304,7 +306,7 @@ def attend_history(workers):
                                 0,
                             )
                         )
-                        count = index[960 + T.min(base + 32, index[2])] - index[960 + base]
+                        count = index[BEGIN + T.min(base + 32, index[2])] - index[BEGIN + base]
                         for j in T.serial(4):
                             if j * 32 < count:
                                 offset = base * 4 + j * 32

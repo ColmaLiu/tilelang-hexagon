@@ -6,6 +6,7 @@ from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import Decoding, unpack
 from .motion import Motion
+from .runner import check_metadata
 from .perception import Perception
 from .resident import Program, Executor, Tensor, metadata
 
@@ -182,6 +183,7 @@ class Heads:
 
     def prepare(self, meta):
         p = self.program
+        check_metadata(meta)
         pose, self.pending = metadata(meta, self.prev)
         camera = np.asarray(meta["projection_mat"])
         if camera.dtype != np.float32 or camera.shape != (1, 6, 4, 4):
@@ -189,22 +191,20 @@ class Heads:
         self.ex.bind(p.pose).write(pose)
         self.ex.bind(p.camera).write(np.ascontiguousarray(camera))
 
-    def run_batch(self, packed, meta):
+    def run_batch(self, packed):
         if packed is not self.program.image:
             raise ValueError("Unexpected image buffer")
-        self.prepare(meta)
         self.submit(self.items())
         stages = {name: self.graph(name).results for name in self.graphs}
         stages["decoded"] = self.unpack(stages["decoded"])
         return stages
-
-    def decode(self, meta, det, lines, joint):
-        return self.unpack(self.stage("decoded"))
 
     def unpack(self, result):
         return unpack({k: self.ex.read(v) for k, v in result.items()}, min(self.length + 1, 4))
 
     def state(self):
         """Read the pending frame during a check, or the committed frame after the swap."""
+        if self.pending is None and self.prev is None:
+            return {}
         index = 1 if self.pending is not None else 0
         return {key: self.ex.read(pair[index]) for key, pair in self.program.state.items()}

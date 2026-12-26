@@ -221,18 +221,6 @@ class Executor:
         return times
 
 
-def bundle(times, limit=18):
-    """Partition by single-call measurements, leaving margin for input-dependent work."""
-    ends = []
-    elapsed = 0
-    for i, ms in enumerate(times):
-        if elapsed and elapsed + ms > limit:
-            ends.append(i)
-            elapsed = 0
-        elapsed += ms
-    return ends + [len(times)]
-
-
 def metadata(inputs, previous):
     item = inputs["img_metas"][0]
     t = np.asarray(inputs["timestamp"]).item()
@@ -245,4 +233,6 @@ def metadata(inputs, previous):
         valid = abs(delta) <= 2
         data[16:20] = delta, delta if valid and delta else 0.5, valid, 1
     data[20:23] = np.asarray(inputs["gt_ego_fut_cmd"]).reshape(3)
+    if not np.isfinite(data).all():
+        raise ValueError("Frame metadata exceeded FP32 range")
     return data, (t, item["T_global"].copy())

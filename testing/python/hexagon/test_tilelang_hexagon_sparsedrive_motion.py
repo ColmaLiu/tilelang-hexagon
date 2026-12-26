@@ -88,7 +88,7 @@ def frozen(b, g, frame):
         scores[key] = float(np.linalg.norm(x - y) / np.linalg.norm(y))
         assert scores[key] < 0.05 and x @ y > 0.999 * np.linalg.norm(x) * np.linalg.norm(y), scores
         load(t, y)
-    actual = b.decode(None, None, None, None)
+    actual = b.unpack(b.stage("decoded"))
     for k, v in actual.items():
         ref = g["decoded." + k]
         assert v.dtype == ref.dtype and v.shape == ref.shape, k

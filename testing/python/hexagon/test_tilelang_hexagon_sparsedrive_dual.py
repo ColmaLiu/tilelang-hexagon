@@ -136,6 +136,8 @@ def test_current_state():
     b.pending = object()
     b.rollback()
     assert b.state()["tracks"] == 2
+    b.reset()
+    assert b.state() == {}
 
 
 def test_publish_after_state_swap():
@@ -284,3 +286,20 @@ def test_fp16_stem_device(dual):
                 reference = expected[f"{i:03}.{name}"]
                 assert actual.shape == reference.shape and actual.dtype == reference.dtype
                 assert actual.tobytes() == reference.tobytes(), name
+
+
+@pytest.mark.parametrize("field", ["timestamp", "T_global", "T_global_inv", "gt_ego_fut_cmd", "projection_mat"])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_bad_metadata_before_upload(field, value):
+    b = Heads.__new__(Heads)
+    b.program, b.ex, b.encoder = Mock(), Mock(), Mock()
+    b.reset()
+    pose = dict(T_global=np.eye(4), T_global_inv=np.eye(4))
+    frame = dict(
+        img=object(), timestamp=np.zeros(1), projection_mat=np.zeros((1, 6, 4, 4), "f"), gt_ego_fut_cmd=np.eye(3)[0], img_metas=[pose]
+    )
+    (pose if field in pose else frame)[field].flat[0] = value
+    with pytest.raises(ValueError, match=field):
+        Runner(b).run(frame)
+    assert not b.ex.mock_calls and not b.encoder.mock_calls
+    assert b.pending is None and b.prev is None
