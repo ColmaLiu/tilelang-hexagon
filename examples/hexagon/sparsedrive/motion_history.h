@@ -162,8 +162,62 @@ sd_query(half *dst, const float *x, const float *pos, const int32_t *index,
     }
 }
 
-static inline void sd_reduce_slots(float *q, const float *k, const float *v,
-                                   const int32_t *index, int base) {
+// Interleave two score vectors while summing their low and high halves.
+// Two such stages leave slots 0,1,2,3 repeated eight times in a register.
+TL_HEXAGON_IEEE_ARITHMETIC static inline HVX_Vector sd_dot_pair(HVX_Vector a,
+                                                                HVX_Vector b) {
+  auto p = Q6_W_vshuff_VVR(b, a, -4);
+  return tl_hvx_add_sf(Q6_V_lo_W(p), Q6_V_hi_W(p));
+}
+
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_short_vector(float *q, const float *k, const float *v, int len) {
+  for (int h = 0; h < 512; h += 64) {
+    auto x = tl_hvx_load<true>(q + h);
+    auto y = tl_hvx_load<true>(q + h + 32);
+    HVX_Vector dot[4];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < 4; t++) {
+      if (t < len) {
+        auto p = k + t * 512 + h;
+        dot[t] = tl_hvx_add_sf(tl_hvx_mul_sf(x, tl_hvx_load<true>(p)),
+                               tl_hvx_mul_sf(y, tl_hvx_load<true>(p + 32)));
+      } else {
+        dot[t] = tl_hvx_splat_f(-1.e30f);
+      }
+    }
+    auto a =
+        sd_dot_pair(sd_dot_pair(dot[0], dot[2]), sd_dot_pair(dot[1], dot[3]));
+    for (int r = 64; r >= 16; r /= 2)
+      a = tl_hvx_add_sf(a, Q6_V_vror_VR(a, r));
+    auto peak = Q6_Vsf_vmax_VsfVsf(a, Q6_V_vror_VR(a, 8));
+    peak = Q6_Vsf_vmax_VsfVsf(peak, Q6_V_vror_VR(peak, 4));
+    auto e = tl_hvx_exp_vsf(
+        tl_hvx_mul_sf(tl_hvx_sub_sf(a, peak), tl_hvx_splat_f(.125f)));
+    auto sum = tl_hvx_add_sf(e, Q6_V_vror_VR(e, 8));
+    sum = tl_hvx_add_sf(sum, Q6_V_vror_VR(sum, 4));
+    auto p = tl_hvx_mul_sf(e, tl_hvx_recip_vsf(sum));
+    auto split = Q6_W_vdeal_VVR(p, p, -4);
+    auto even = Q6_W_vdeal_VVR(Q6_V_lo_W(split), Q6_V_lo_W(split), -4);
+    auto odd = Q6_W_vdeal_VVR(Q6_V_hi_W(split), Q6_V_hi_W(split), -4);
+    HVX_Vector prob[4] = {Q6_V_lo_W(even), Q6_V_lo_W(odd), Q6_V_hi_W(even),
+                          Q6_V_hi_W(odd)};
+    for (int j = 0; j < 64; j += 32) {
+      auto z = Q6_V_vzero();
+#pragma clang loop unroll(full)
+      for (int t = 0; t < 4; t++)
+        if (t < len)
+          z = tl_hvx_add_sf(
+              z,
+              tl_hvx_mul_sf(prob[t], tl_hvx_load<true>(v + t * 512 + h + j)));
+      tl_hvx_store<true>(q + h + j, z);
+    }
+  }
+}
+
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_reduce_slots(float *q, const float *k, const float *v, const int32_t *index,
+                int base) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
   for (int i = 0; i < 32 && base + i < 901; i++) {
     int start = order->begin[base + i];
@@ -171,7 +225,7 @@ static inline void sd_reduce_slots(float *q, const float *k, const float *v,
     int off = (start - order->begin[base]) * 512;
     auto *z = q + i * 512;
     if (len > 1)
-      sd_short(z, z, k + off, v + off, len, len);
+      sd_short_vector(z, k + off, v + off, len);
     else
       __builtin_memcpy(z, v + off, 2048);
   }
