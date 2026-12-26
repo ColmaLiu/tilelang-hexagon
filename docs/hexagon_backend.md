@@ -951,6 +951,35 @@ buffers but not write them. All kinds of calls can use pools, also next to
 streamed buffers. A Session whose kernels do not call the helpers has none of
 this code, and a package cannot contain a pool yet.
 
+**Scans.** A kernel that goes through nearly all records once, in order, says
+so with `tl_pool_request_scan` and `tl_pool_prefetch_scan`, which take the
+same arguments. With ordinary requests, a scan of more records than slots
+replaces everything, and the next scan finds nothing. For a scan request:
+
+- What it reads is replaced first, the last record read before the others. A
+  full pool passes the records that it lacks through a few slots.
+- A record that it finds keeps its place in the order. An ordinary request
+  that finds the record later makes it the most recently used one, as always.
+- Records that it still has to come to are replaced only when there is no
+  other choice, the last of them first.
+- At most eight reads at a time replace other records. Empty slots are filled
+  without a limit.
+
+The shares of experts found in memory, simulated with the agent's policy on
+the recorded routes of 24 real prompts, 64 decoded tokens after each, on two
+processes with a pool each:
+
+| Model | Slots for | Prompts, ordinary | Prompts, scans | Decode, ordinary | Decode, scans |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LFM2-8B-A1B | 25 % | 3.1 % | 22.0 % | 60.3 % | 60.4 % |
+| | 50 % | 16.4 % | 47.3 % | 83.7 % | 83.8 % |
+| | 75 % | 43.5 % | 72.6 % | 95.1 % | 95.5 % |
+| Qwen3-30B-A3B | 25 % | 5.4 % | 27.3 % | 80.4 % | 80.5 % |
+| | 50 % | 24.6 % | 55.2 % | 94.3 % | 93.7 % |
+| | 75 % | 70.4 % | 79.1 % | 99.1 % | 98.1 % |
+
+An agent whose kernels make no scan has none of this.
+
 **Failures.** A wait always returns the index of a slot, so kernels need no
 error paths. When a record cannot be read, a wait reaches its time limit or
 the helpers are misused, the remaining waits return at once, the kernel runs

@@ -33,6 +33,7 @@ SANITIZERS = {
     "thread": ["-fsanitize=thread"],
 }
 RANDOM, IN_ORDER, BY_WORKER, PREFETCH, NO_WAIT, TOO_MANY, WRONG_INDEX, NO_REQUEST, WRONG_RECORD, HINTS_ONLY, SAME_ID = range(11)
+SCAN, SCAN_AND_HINT, SCAN_WITHOUT_RELEASES = range(11, 14)
 EIO, SHORT, INTERRUPTED, SLOW, END, CACHE = 1, 2, 3, 4, 5, 100
 WAIT_LIMIT_MS, CANCEL_MS = 1500, 300  # shorter than on a device
 
@@ -40,7 +41,7 @@ WAIT_LIMIT_MS, CANCEL_MS = 1500, 300  # shorter than on a device
 # ---- the policy ----------------------------------------------------------------
 def test_slots_follow_a_model(tmp_path):
     source = (HERE / "session_pool_policy_host.c").read_text()
-    text = pool.agent_source("unused", dynamic=0, recycle=0)
+    text = pool.agent_source("unused", dynamic=0, recycle=0, scans=True)
     text = text[: text.index("static uint32_t* tl_pool_page(int fd)")]  # the FastRPC calls
     (tmp_path / "policy.c").write_text(source.replace("// GENERATED_POOL", text))
     command = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O1", "-g", "-pthread", *SANITIZERS["address"]]
@@ -63,12 +64,14 @@ KERNELS = [("ask", "tl_pool_wait(", _pool_params()), ("fault", "", _fault_params
 
 @pytest.fixture(scope="module")
 def built(native_agent, tmp_path_factory):
-    """Builds the agent with the fake DSP, standalone or embedded."""
+    """Builds the agent with the fake DSP, standalone or embedded, for kernels with or without scans."""
     root = tmp_path_factory.mktemp("pool-agent")
-    contracts = [(name, source, fastrpc._plan(params, [])) for name, source, params in KERNELS]
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(fastrpc, "PD_SETUP", "")
-        (root / "agent.c").write_text(session.gen_agent("pool_test", contracts))
+        for scans in (False, True):
+            call = "tl_pool_request_scan(" if scans else ""
+            contracts = [(name, source + call, fastrpc._plan(params, [])) for name, source, params in KERNELS]
+            (root / f"agent-{scans}.c").write_text(session.gen_agent("pool_test", contracts))
     for name in ("AEEStdErr.h", "remote.h", "rpcmem.h", "dsp_capabilities_utils.h"):
         text = (native_agent.parent / name).read_text()
         (root / name).write_text("#pragma once\n" + text)
@@ -92,8 +95,8 @@ extern "C" {{
     )
     templates = Path(client.template_dir()).parents[2]
 
-    def build(sanitizer="", embedded=False):
-        executable = root / f"agent-{sanitizer}-{embedded}"
+    def build(sanitizer="", embedded=False, scans=False):
+        executable = root / f"agent-{sanitizer}-{embedded}-{scans}"
         if executable.exists():
             return executable
         flags = ["-O1", "-g", "-pthread", "-Wall", "-Wextra", *SANITIZERS[sanitizer], "-I", str(root)]
@@ -101,7 +104,7 @@ extern "C" {{
         steps = [
             ["cc", "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE", "-D__ANDROID__", *flags]
             + ["-U_FORTIFY_SOURCE", "-Dopen=test_open", "-Dpread=test_pread", f"-DTL_POOL_CANCEL_MS={CANCEL_MS}", "-DTL_POOL_STOP_MS=1000"]
-            + ["-c", str(root / "agent.c"), "-o", f"{executable}.o"],
+            + ["-c", str(root / f"agent-{scans}.c"), "-o", f"{executable}.o"],
             ["c++", "-std=c++17", *flags, "-Wno-attributes", f"-DTL_POOL_LIMIT_MS={WAIT_LIMIT_MS}", "-I", str(templates)]
             + [str(HERE / "session_pool_host.cc"), f"{executable}.o", "-o", str(executable)],
         ]
@@ -194,8 +197,8 @@ def agent(built, request):
         pytest.skip("ThreadSanitizer needs setarch -R")
     opened = []
 
-    def start(processes=1, *, embedded=False, **variables):
-        a = Agent(built(request.param, embedded), processes, sanitizer=request.param, embedded=embedded, **variables)
+    def start(processes=1, *, embedded=False, scans=False, **variables):
+        a = Agent(built(request.param, embedded, scans), processes, sanitizer=request.param, embedded=embedded, **variables)
         opened.append(a)
         return a
 
@@ -277,6 +280,54 @@ def test_hints(agent, records):
     ask(*p.args(HINTS_ONLY, 200, 1, 6))
     ask(*p.args(RANDOM, 10, 4, 6))
     assert _checked(p) >= 10
+
+
+@pytest.mark.parametrize("slots", [1, 2, 5, 30])
+@pytest.mark.parametrize("mode", [SCAN, SCAN_AND_HINT])
+def test_scans(agent, records, mode, slots):
+    """Requests that go through all records, ten at a time, by workers that share each."""
+    a = agent(scans=True)
+    p = a.pool(records, slots=slots)
+    ask = a.session.kernels[0]
+    a.fault(p, SLOW, us=300)  # slower than the kernel, as on a device
+
+    def scan():
+        before = p.pool.stats()
+        a.session.pipeline([(ask, 0, p.args(mode, 10, 4, 0))], RECORDS // 10)
+        assert _checked(p) == 4 * RECORDS
+        after = p.pool.stats()
+        assert after.hits + after.misses == before.hits + before.misses + RECORDS
+        return after.hits - before.hits
+
+    scan()
+    again = scan()
+    assert slots < 30 or mode == SCAN_AND_HINT or again >= slots - 10
+    # Ordinary requests in between, also in the same call.
+    for seed in range(4):
+        ask(*p.args(IN_ORDER, 40, 1, seed))
+        ask(*p.args(PREFETCH, 1, 4, seed))
+        a.session.pipeline([(ask, 0, p.args(mode, 10, 4, 0)), (ask, 0, p.args(IN_ORDER, 5, 2, seed))], 4)
+        ask(*p.args(NO_WAIT, 10, 2, seed))
+        assert _checked(p) >= 40 + 1 + 4 * (4 * 10 + 5)
+        scan()
+
+
+def test_scans_fail_as_other_requests(agent, records):
+    a = agent(scans=True)
+    p = a.pool(records)
+    ask = a.session.kernels[0]
+    with pytest.raises(PoolError, match="more than the 8 slots at once and releases none"):
+        ask(*p.args(SCAN_WITHOUT_RELEASES, 200, 4, 3))
+    p.pool.clear()
+    a.fault(p, EIO, after=6)
+    with pytest.raises(PoolError, match="Input/output error"):
+        ask(*p.args(SCAN, 40, 4, 0))
+    a.fault(p, 0)
+    p.out.write(bytes(8))
+    ask(*p.args(SCAN, 40, 4, 0))
+    assert _checked(p) == 160
+    ask(*p.args(SCAN_WITHOUT_RELEASES, 8, 4, 3))
+    assert _checked(p) >= 8
 
 
 def test_reads_continue_and_share_large_records(agent, tmp_path):
@@ -538,7 +589,16 @@ def test_sources_without_a_pool_have_no_trace_of_it():
     plans = fastrpc._plan([KernelParam("int32", [32])], [])
     for source, has in [("int k(int* a) { return tl_poolish(a); }", False), ("int k(int* a) { return tl_pool_wait(a, 0); }", True)]:
         for generate in (session.gen_agent, session.gen_dsp):
-            assert ("tl_pool_" in generate("x", [("k", source, plans)]).replace(source, "")) == has
+            text = generate("x", [("k", source, plans)]).replace(source, "")
+            assert ("tl_pool_" in text) == has and "TL_POOL_SCAN" not in text and "pool_scan.h" not in text
+
+
+def test_only_scans_bring_their_policy():
+    plans = fastrpc._plan([KernelParam("int32", [32])], [])
+    source = "int k(int* a) { return tl_pool_request_scan(a, a, 1) + tl_pool_wait(a, 0); }"
+    agent = session.gen_agent("x", [("k", source, plans)])
+    assert "tl_lru_scanned" in agent and "TL_POOL_HINT_SCAN" in agent and "#if TL_POOL_SCANS" not in agent
+    assert "pool_scan.h" in session.gen_dsp("x", [("k", source, plans)])
 
 
 def test_packages_refuse_pools():

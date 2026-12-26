@@ -34,7 +34,7 @@ static uint64_t HAP_perf_get_qtimer_count() {
 }
 static void qurt_sleep(int us) { usleep((useconds_t)us); }
 static int qurt_mem_cache_clean(qurt_addr_t, uint32_t, int, int);
-#include <tl_templates/hexagon/pool.h>
+#include <tl_templates/hexagon/pool_scan.h>
 
 #include "pool_test.h" // the interface and constants of the generated agent
 
@@ -249,6 +249,9 @@ enum mode {
   WRONG_RECORD,
   HINTS_ONLY,
   SAME_ID,
+  SCAN,
+  SCAN_AND_HINT,
+  SCAN_WITHOUT_RELEASES,
 };
 
 static int pieces_of(const arguments &a) {
@@ -283,6 +286,12 @@ static void kernel_pool(const arguments &a, int p, int step) {
     id = (int32_t)(random() % records);
   if (a.mode == SAME_ID)
     std::fill(ids.begin(), ids.end(), ids[0]);
+  const bool walk = a.mode == SCAN || a.mode == SCAN_AND_HINT;
+  std::vector<int32_t> next = ids;
+  for (int i = 0; walk && i < a.n; ++i) {
+    ids[(size_t)i] = (int32_t)((uint32_t)(a.n * step + i) % records);
+    next[(size_t)i] = (int32_t)((uint32_t)(a.n * (step + 1) + i) % records);
+  }
   if (a.mode == WRONG_RECORD)
     ids[ids.size() / 2] = (int32_t)records;
   std::atomic<int> wrong{0}, checked{0};
@@ -308,8 +317,12 @@ static void kernel_pool(const arguments &a, int p, int step) {
       return;
     if (w == 0 && a.mode == PREFETCH && step % 2)
       usleep(2000);
-    if (w == 0 && a.mode != NO_REQUEST)
+    if (w == 0 && (walk || a.mode == SCAN_WITHOUT_RELEASES))
+      tl_pool_request_scan(a.control, ids.data(), a.n);
+    else if (w == 0 && a.mode != NO_REQUEST)
       tl_pool_request(a.control, ids.data(), a.n);
+    if (w == 0 && a.mode == SCAN_AND_HINT)
+      tl_pool_prefetch_scan(a.control, next.data(), a.n);
     pthread_barrier_wait(&barrier);
     switch (a.mode) {
     case RELEASE_IN_ORDER:
@@ -332,6 +345,16 @@ static void kernel_pool(const arguments &a, int p, int step) {
       }
       break;
     }
+    case SCAN:
+    case SCAN_AND_HINT:
+      // As a prefill's kernel: all use a record, meet, and one releases it.
+      for (int i = 0; i < a.n; ++i) {
+        check(i);
+        pthread_barrier_wait(&barrier);
+        if (w == 0)
+          tl_pool_release(a.control, i);
+      }
+      break;
     case NO_WAIT:
       break;
     case WRONG_INDEX:

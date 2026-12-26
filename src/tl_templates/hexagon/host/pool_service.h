@@ -7,6 +7,10 @@
 // One mutex guards all state. A service thread polls the kernels' lines while a
 // call runs in a process that has a pool, assigns slots and writes the answers.
 // Reader threads fill the slots. All of them block between calls.
+#if TL_POOL_SCANS
+// The parts for scans (pool_scan.h) are here only when a kernel makes one:
+// pool.py keeps or drops what depends on TL_POOL_SCANS.
+#endif
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -34,6 +38,9 @@ struct tl_slot {
   uint32_t pins;        // ids of the current request that use it
   uint32_t generation;  // counts the records read into it, never zero in use
   uint32_t hint;        // the last hint that named its record
+#if TL_POOL_SCANS
+  uint32_t scan; // the last scan that named it, until the scan got the slot
+#endif
   int state;
   // While READING:
   struct tl_pool *pool;
@@ -75,6 +82,22 @@ static void tl_lru_oldest(struct tl_lru *l, int32_t s) {
   l->oldest = s;
 }
 
+#if TL_POOL_SCANS
+// What a scan read is the first to be replaced, before what earlier scans read:
+// the next scan needs this record later than those. Empty slots still go first.
+static void tl_lru_scanned(struct tl_lru *l, int32_t s) {
+  struct tl_slot *x = &l->slot[s];
+  int32_t at = l->oldest;
+  while (at >= 0 && (at == s || l->slot[at].record < 0))
+    at = l->slot[at].newer;
+  tl_lru_unlink(l, s);
+  x->newer = at;
+  x->older = at < 0 ? l->newest : l->slot[at].older;
+  *(x->newer < 0 ? &l->newest : &l->slot[x->newer].older) = s;
+  *(x->older < 0 ? &l->oldest : &l->slot[x->older].newer) = s;
+}
+
+#endif
 // The record leaves the slot, which becomes the first to be used again.
 static void tl_lru_drop(struct tl_lru *l, int32_t s) {
   struct tl_slot *x = &l->slot[s];
@@ -82,6 +105,9 @@ static void tl_lru_drop(struct tl_lru *l, int32_t s) {
     l->slot_of[x->record] = -1;
   x->record = -1;
   x->hint = 0;
+#if TL_POOL_SCANS
+  x->scan = 0;
+#endif
   x->state = TL_SLOT_EMPTY;
   tl_lru_oldest(l, s);
 }
@@ -101,6 +127,9 @@ static void tl_lru_assign(struct tl_lru *l, int32_t s, int32_t record) {
     l->slot_of[x->record] = -1;
   x->record = record;
   x->hint = 0;
+#if TL_POOL_SCANS
+  x->scan = 0;
+#endif
   l->slot_of[record] = s;
   tl_lru_newest(l, s);
 }
@@ -121,6 +150,21 @@ static void tl_lru_expect(struct tl_lru *l, const int32_t *ids, uint32_t n,
   }
 }
 
+#if TL_POOL_SCANS
+// The same for a scan, whose resident records keep their place.
+static void tl_lru_expect_scan(struct tl_lru *l, const int32_t *ids, uint32_t n,
+                               uint32_t scan, uint32_t hint) {
+  for (uint32_t i = 0; i < n; ++i) {
+    int32_t s =
+        ids[i] < 0 || (uint32_t)ids[i] >= l->records ? -1 : l->slot_of[ids[i]];
+    if (s >= 0 && scan)
+      l->slot[s].scan = scan;
+    if (s >= 0 && hint)
+      l->slot[s].hint = hint;
+  }
+}
+
+#endif
 static void tl_lru_free(struct tl_lru *l) {
   free(l->slot_of);
   free(l->slot);
@@ -181,6 +225,9 @@ struct tl_pool {
   uint32_t hint_ticket, hint_n, hint_at;
   int32_t hint_ids[TL_POOL_MAX_IDS];
 
+#if TL_POOL_SCANS
+  int scan, hint_scan; // whether these two are scans
+#endif
   int failed; // in this call
   uint32_t waited_seen;
   uint64_t requests, hits, misses, hinted, bytes_read, waited;
@@ -359,6 +406,40 @@ static void tl_pool_answer(struct tl_pool *p) {
     ++p->first_open;
 }
 
+#if TL_POOL_SCANS
+static int tl_pool_marked(const struct tl_pool *p, unsigned index,
+                          uint32_t ticket) {
+  return tl_pool_load(tl_pool_line(p, index) + (ticket & 1)) == ticket;
+}
+
+// A slot for a scan. Not that of a record which the scan still has to come to,
+// unless there is no other. Then the one that it needs last.
+static int32_t tl_pool_scan_victim(const struct tl_pool *p) {
+  const struct tl_lru *l = &p->lru;
+  for (int32_t s = l->oldest; s >= 0; s = l->slot[s].newer) {
+    const struct tl_slot *x = &l->slot[s];
+    if (!x->pins && x->state != TL_SLOT_READING && x->scan != p->ticket)
+      return s;
+  }
+  for (uint32_t i = p->n; i-- > p->assigned;) {
+    int32_t s = l->slot_of[p->ids[i]];
+    if (s >= 0 && !l->slot[s].pins && l->slot[s].state != TL_SLOT_READING)
+      return s;
+  }
+  return tl_lru_victim(l); // one that was released before it got its slot
+}
+
+// Whether enough reads of a scan are under way. More of them would only
+// replace records that the next scan or a decode can still find.
+static int tl_pool_scan_waits(const struct tl_pool *p) {
+  int reads = 0;
+  for (uint32_t i = p->released; i < p->assigned; ++i)
+    reads +=
+        p->slots[i] >= 0 && p->lru.slot[p->slots[i]].state == TL_SLOT_READING;
+  return reads >= TL_POOL_SCAN_READS;
+}
+
+#endif
 static void tl_pool_take_request(struct tl_pool *p, uint32_t ticket) {
   const uint32_t *count = tl_pool_line(p, TL_POOL_REQUEST_COUNT);
   const uint32_t *ids = tl_pool_line(p, TL_POOL_REQUEST_IDS);
@@ -380,12 +461,19 @@ static void tl_pool_take_request(struct tl_pool *p, uint32_t ticket) {
   p->base = count[1];
   p->assigned = p->released = p->first_open = 0;
   p->stalled = 0;
+#if TL_POOL_SCANS
+  p->scan = tl_pool_marked(p, TL_POOL_SCAN, ticket);
+#endif
   ++p->requests;
   tl_pool_store(&p->ticket, ticket);
   tl_pool_store(tl_pool_line(p, TL_POOL_STATE), ticket);
   if (bad)
     tl_pool_fail(p, "a kernel asked for record %d, the pool has %u", wrong,
                  p->lru.records);
+#if TL_POOL_SCANS
+  else if (p->scan)
+    tl_lru_expect_scan(&p->lru, p->ids, n, ticket, 0);
+#endif
   else
     tl_lru_expect(&p->lru, p->ids, n, 0);
 }
@@ -401,7 +489,15 @@ static void tl_pool_take_hint(struct tl_pool *p, uint32_t ticket) {
   p->hint_at = p->failed ? n : 0;
   tl_pool_store(&p->hint_ticket, ticket);
   tl_pool_store(tl_pool_line(p, TL_POOL_STATE) + 1, ticket);
+#if TL_POOL_SCANS
+  p->hint_scan = tl_pool_marked(p, TL_POOL_HINT_SCAN, ticket);
+  if (p->hint_scan)
+    tl_lru_expect_scan(&p->lru, p->hint_ids, n, 0, ticket);
+  else
+    tl_lru_expect(&p->lru, p->hint_ids, n, ticket);
+#else
   tl_lru_expect(&p->lru, p->hint_ids, n, ticket);
+#endif
   pthread_cond_broadcast(&g_pools.work);
 }
 
@@ -411,15 +507,33 @@ static void tl_pool_assign(struct tl_pool *p) {
   while (!p->failed && p->assigned < p->n) {
     int32_t record = p->ids[p->assigned], s = p->lru.slot_of[record];
     if (s < 0) {
+#if TL_POOL_SCANS
+      s = p->scan ? tl_pool_scan_victim(p) : tl_lru_victim(&p->lru);
+#else
       s = tl_lru_victim(&p->lru);
+#endif
       p->stalled = s < 0;
       if (p->stalled)
         return;
+#if TL_POOL_SCANS
+      if (p->scan && p->lru.slot[s].record >= 0 && tl_pool_scan_waits(p))
+        return; // the end of a read brings us back
+#endif
       tl_pool_start_read(p, s, record, 1);
+#if TL_POOL_SCANS
+      if (p->scan)
+        tl_lru_scanned(&p->lru, s);
+#endif
       ++p->misses;
     } else {
       struct tl_slot *x = &p->lru.slot[s];
+#if TL_POOL_SCANS
+      x->scan = 0; // the pin protects it now, and nothing after the release
+      if (!p->scan)
+        tl_lru_newest(&p->lru, s);
+#else
       tl_lru_newest(&p->lru, s);
+#endif
       if (x->state == TL_SLOT_READY) {
         ++p->hits;
       } else {
@@ -482,6 +596,13 @@ static struct tl_slot *tl_pool_start_hint(void) {
           p->lru.slot_of[record] >= 0)
         continue;
       int32_t s = tl_lru_victim(&p->lru);
+#if TL_POOL_SCANS
+      // What this hint named has kept its place, which can be the first.
+      while (p->hint_scan && s >= 0 &&
+             (p->lru.slot[s].pins || p->lru.slot[s].state == TL_SLOT_READING ||
+              p->lru.slot[s].hint == p->hint_ticket))
+        s = p->lru.slot[s].newer;
+#endif
       if (s < 0 || p->lru.slot[s].hint == p->hint_ticket) {
         // Nothing to evict but what this hint asked for.
         p->hint_at = p->hint_n;
@@ -490,6 +611,10 @@ static struct tl_slot *tl_pool_start_hint(void) {
       ++p->hinted;
       tl_pool_start_read(p, s, record, 0);
       p->lru.slot[s].hint = p->hint_ticket;
+#if TL_POOL_SCANS
+      if (p->hint_scan)
+        tl_lru_scanned(&p->lru, s);
+#endif
       return g_pools.hinted.head;
     }
   }

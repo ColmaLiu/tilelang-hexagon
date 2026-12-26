@@ -287,7 +287,7 @@ def _kernel_args(plans) -> str:
     return ", ".join(pl.scalar_expr(f"(intptr_t)a[{j}]") if pl.is_scalar else f"({pl.ctype}*)a[{j}]" for j, pl in enumerate(plans))
 
 
-def _skel_headers(iface: str, pools: bool = False) -> str:
+def _skel_headers(iface: str, pools: bool = False, scans: bool = False) -> str:
     return (
         "#include <AEEStdErr.h>\n#include <HAP_mem.h>\n#include <HAP_perf.h>\n#include <qurt.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <type_traits>\n"
         f'#include "{iface}.h"\n\n'
@@ -296,6 +296,7 @@ def _skel_headers(iface: str, pools: bool = False) -> str:
         + "#include <tl_templates/hexagon/schedule.h>\n"
         + "#include <tl_templates/hexagon/stream_access.h>\n"
         + ("#include <tl_templates/hexagon/pool.h>\n" if pools else "")
+        + ("#include <tl_templates/hexagon/pool_scan.h>\n" if scans else "")
     )
 
 
@@ -303,9 +304,10 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
     """The session dispatcher, with indexed kernel entries. For separate kernel
     units, `external` supplies the generated resource preamble by index."""
     pools = pool.used_by(source for _, source, _ in kernels)
+    scans = pool.scanned_by(source for _, source, _ in kernels)
     parts = [
         "// Auto-generated FastRPC skel of a tilelang Hexagon session.\n",
-        _skel_headers(iface, pools),
+        _skel_headers(iface, pools, scans),
     ]
     if external:
         parts.insert(0, "#define TL_HEXAGON_SEPARATE_KERNELS 1\n")
@@ -587,7 +589,8 @@ def gen_agent(iface: str, kernels=()) -> str:
     client in its own process through ``tl_agent_serve`` (session_client.c)."""
     pool_agent = pool_serve = pool_owns = pool_close = ""
     if pool.used_by(source for _, source, _ in kernels):
-        pool_agent = pool.agent_source(iface, dynamic=_DYNAMIC, recycle=_RECYCLE_IOVA)
+        scans = pool.scanned_by(source for _, source, _ in kernels)
+        pool_agent = pool.agent_source(iface, dynamic=_DYNAMIC, recycle=_RECYCLE_IOVA, scans=scans)
         pool_serve = "  int served = tl_pool_serve(cli, op);\n  if (served >= 0) return served;\n"
         pool_owns = "    if (tl_pool_owns(id)) return 1;\n"
         pool_close = "  if (tl_pool_close()) result = 1;\n"
@@ -1530,6 +1533,7 @@ def write_project(workdir: str, kernels: Sequence[tuple[str, str, list]], *, iso
     external = {}
     units = {}
     pools = pool.used_by(source for _, source, _ in kernels)
+    scans = pool.scanned_by(source for _, source, _ in kernels)
     if isolate_imports and len(kernels) > 1:
         for i, (name, source, plans) in enumerate(kernels):
             preamble, imported, _ = source.partition("\n// TL_HEXAGON_IMPORTED_SOURCE\n")
@@ -1543,7 +1547,7 @@ def write_project(workdir: str, kernels: Sequence[tuple[str, str, list]], *, iso
                 declarations = preamble.splitlines()
                 changed = " || ".join(f"!defined({flag})" if f"#define {flag} 1" in declarations else f"defined({flag})" for flag in flags)
                 units[f"{iface}_kernel_{i}.cc"] = (
-                    f"#define TL_HEXAGON_SEPARATE_KERNELS 1\n{_skel_headers(iface, pools)}\n#define {name} tl_session_kernel_{i}\n{source}\n#undef {name}\n"
+                    f"#define TL_HEXAGON_SEPARATE_KERNELS 1\n{_skel_headers(iface, pools, scans)}\n#define {name} tl_session_kernel_{i}\n{source}\n#undef {name}\n"
                     f'#if {changed}\n#error "Imported source changed the generated Hexagon resource requirements"\n#endif\n'
                     f'extern "C" __attribute__((visibility("hidden"))) int tl_session_external_{i}(void** a) {{\n'
                     f"  (void)a; return tl_session_kernel_{i}({_kernel_args(plans)});\n}}\n"

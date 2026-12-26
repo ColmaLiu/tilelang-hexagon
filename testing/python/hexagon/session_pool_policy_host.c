@@ -1,6 +1,6 @@
 // The slots of a pool against a slow model of their rules, over random
-// requests, releases, hints and orders in which reads end. No threads: this
-// program plays the kernel, the service and the readers in turn.
+// requests, scans, releases, hints and orders in which reads end. No threads:
+// this program plays the kernel, the service and the readers in turn.
 #define _DEFAULT_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -55,13 +55,15 @@ enum { RECORDS = 60, MAX_SLOTS = 40, JOBS = 4 };
 static unsigned seed, step_index;
 static unsigned below(unsigned n) { return (unsigned)rand() % n; }
 
-// The model: a time stamp for each resident record, and lists of ids.
+// The model: a time stamp for each resident record, and lists of ids. The
+// lowest one is replaced first. What a scan read gets one below all others.
 static struct {
-  int resident, reading, started, wanted, pins;
+  int resident, reading, started, wanted, pins, needed;
   int64_t used;
   uint32_t hint;
 } model[RECORDS];
 static int64_t now;
+static int model_scan, hint_scan;
 static uint32_t slots, model_n, model_assigned, model_released, hint_n, hint_at,
     hint_number;
 static int model_ids[TL_POOL_MAX_IDS], hint_ids[TL_POOL_MAX_IDS];
@@ -73,15 +75,34 @@ static int model_count(void) {
     n += model[r].resident;
   return n;
 }
+static int model_free(int r) {
+  return model[r].resident && !model[r].reading && !model[r].pins;
+}
 // Makes room for a record. 0 when everything is in use.
 static int model_room(uint32_t not_this_hint) {
+  const int scan = not_this_hint ? hint_scan : model_scan;
   int oldest = -1;
   if (model_count() < (int)slots)
     return 1;
   for (int r = 0; r < RECORDS; ++r)
-    if (model[r].resident && !model[r].reading && !model[r].pins &&
+    if (model_free(r) &&
+        !(scan &&
+          (not_this_hint ? model[r].hint == not_this_hint : model[r].needed)) &&
         (oldest < 0 || model[r].used < model[oldest].used))
       oldest = r;
+  if (scan && !not_this_hint) {
+    int reads = 0;
+    for (uint32_t i = model_released; i < model_assigned; ++i)
+      reads += model[model_ids[i]].reading;
+    if (reads >= TL_POOL_SCAN_READS)
+      return 0;
+    for (uint32_t i = model_n; oldest < 0 && i-- > model_assigned;)
+      if (model_free(model_ids[i]))
+        oldest = model_ids[i];
+    for (int r = 0, any = oldest < 0; any && r < RECORDS; ++r)
+      if (model_free(r) && (oldest < 0 || model[r].used < model[oldest].used))
+        oldest = r;
+  }
   if (oldest < 0 || (not_this_hint && model[oldest].hint == not_this_hint))
     return 0;
   memset(&model[oldest], 0, sizeof(model[oldest]));
@@ -101,9 +122,16 @@ static void model_release(uint32_t count) {
     model_assigned = model_released;
 }
 static void model_expect(const int *ids, uint32_t n, uint32_t hint) {
+  const int scan = hint ? hint_scan : model_scan;
+  for (int r = 0; r < RECORDS; ++r)
+    if (!hint)
+      model[r].needed = 0;
   for (uint32_t i = n; i-- > 0;)
     if (model[ids[i]].resident) {
-      model[ids[i]].used = ++now;
+      if (!scan)
+        model[ids[i]].used = ++now;
+      else if (!hint)
+        model[ids[i]].needed = 1;
       if (hint)
         model[ids[i]].hint = hint;
     }
@@ -115,6 +143,7 @@ static void model_assign(void) {
       if (!model_room(0))
         return;
       model[r].resident = model[r].reading = 1;
+      model[r].used = -++now;
       ++misses;
     } else if (model[r].reading) {
       ++misses;
@@ -123,7 +152,9 @@ static void model_assign(void) {
     }
     if (model[r].reading)
       model[r].wanted = 1;
-    model[r].used = ++now;
+    if (!model_scan)
+      model[r].used = ++now;
+    model[r].needed = 0;
     ++model[r].pins;
   }
 }
@@ -142,7 +173,7 @@ static void compare(void) {
     CHECK(x->newer == before);
     if (x->record < 0) {
       CHECK(x->state == TL_SLOT_EMPTY && !x->pins);
-      used = 0; // only empty slots may follow
+      used = INT64_MIN; // only empty slots may follow
       continue;
     }
     CHECK(l->slot_of[x->record] == s && model[x->record].resident);
@@ -170,7 +201,11 @@ static void compare(void) {
 }
 
 static void post(unsigned ids_line, unsigned count_line, unsigned line,
-                 uint32_t value, const int *ids, uint32_t n, uint32_t sum) {
+                 uint32_t value, const int *ids, uint32_t n, uint32_t sum,
+                 int scan) {
+  if (scan)
+    tl_pool_line(pool, line == TL_POOL_HINT ? TL_POOL_HINT_SCAN
+                                            : TL_POOL_SCAN)[value & 1] = value;
   memcpy(tl_pool_line(pool, ids_line), ids, 4 * n);
   tl_pool_line(pool, count_line)[0] = n;
   tl_pool_line(pool, count_line)[1] = sum;
@@ -208,7 +243,7 @@ static void start_job(void) {
     CHECK(model_room(hint_number));
     model[r].resident = model[r].reading = 1;
     model[r].hint = hint_number;
-    model[r].used = ++now;
+    model[r].used = hint_scan ? -++now : ++now;
     ++hinted;
     CHECK(pool->lru.slot[s].generation == generation[s] + 1);
   }
@@ -248,12 +283,13 @@ static void run(void) {
   ticket = hint_ticket = base = count = 0;
   model_n = model_assigned = model_released = hint_n = hint_at = 0;
   hint_number = 0;
+  model_scan = hint_scan = 0;
   CHECK(!tl_lru_init(&pool->lru, RECORDS, slots));
   pool->used = pool->active = 1;
   pool->parts = 1 + below(3);
   pool->control = control;
   memset(control, 0, 128 * 64);
-  const int longest = below(2) ? 8 : 60;
+  const int longest = below(2) ? 8 : 60, scans = (int)below(3);
   for (step_index = 0; step_index < 400; ++step_index) {
     unsigned what = below(10);
     int ids[TL_POOL_MAX_IDS];
@@ -264,9 +300,11 @@ static void run(void) {
         ids[i] = (int)(near ? below(12) : below(RECORDS));
       base += count;
       count = n;
+      const int scan = below(2) < (unsigned)scans;
       post(TL_POOL_REQUEST_IDS, TL_POOL_REQUEST_COUNT, TL_POOL_REQUEST,
-           ++ticket, ids, n, base);
+           ++ticket, ids, n, base, scan);
       model_release(model_n);
+      model_scan = scan;
       model_n = n;
       model_assigned = model_released = 0;
       memcpy(model_ids, ids, sizeof(ids));
@@ -285,7 +323,7 @@ static void run(void) {
       for (uint32_t i = 0; i < n; ++i)
         ids[i] = (int)below(RECORDS);
       post(TL_POOL_HINT_IDS, TL_POOL_HINT_COUNT, TL_POOL_HINT, ++hint_ticket,
-           ids, n, 0);
+           ids, n, 0, (hint_scan = below(2) < (unsigned)scans));
       hint_n = n;
       hint_at = 0;
       hint_number = hint_ticket;
@@ -305,8 +343,13 @@ static void run(void) {
   }
   // Without another request everything asked for arrives, as ids are released.
   while (model_released < model_n) {
-    while (running < JOBS && g_pools.wanted.head)
+    // A hint's unfinished read can hold the slot that the next id needs.
+    int before = -1;
+    while (before < running && running < JOBS &&
+           (g_pools.wanted.head || g_pools.hinted.head)) {
+      before = running;
       start_job();
+    }
     if (running)
       end_job(0);
     else {
@@ -324,6 +367,73 @@ static void run(void) {
   tl_lru_free(&pool->lru);
 }
 
+// The kernel's part of a request whose ids it uses and releases one by one,
+// faster than they are read. Returns the hits.
+static uint64_t walk(const int *ids, uint32_t n, int scan) {
+  const uint64_t before = pool->hits;
+  base += count;
+  count = n;
+  post(TL_POOL_REQUEST_IDS, TL_POOL_REQUEST_COUNT, TL_POOL_REQUEST, ++ticket,
+       ids, n, base, scan);
+  for (uint32_t i = 0; i < n; ++i) {
+    struct tl_pool_job job;
+    const uint32_t *reply = tl_pool_line(pool, TL_POOL_REPLIES) + 4 * i;
+    tl_pool_step(pool);
+    while (reply[0] != ticket) {
+      CHECK(tl_pool_next_job(&job));
+      tl_pool_finish_job(&job, 0, 0, 0);
+      tl_pool_step(pool);
+    }
+    CHECK(pool->lru.slot[reply[1]].record == ids[i]);
+    *tl_pool_line(pool, TL_POOL_RELEASE) = base + i + 1;
+  }
+  tl_pool_step(pool);
+  return pool->hits - before;
+}
+
+// All records in order, ten a request.
+static uint64_t walk_all(int scan) {
+  uint64_t found = 0;
+  for (int first = 0; first < RECORDS; first += 10) {
+    int ids[10];
+    for (int i = 0; i < 10; ++i)
+      ids[i] = first + i;
+    found += walk(ids, 10, scan);
+  }
+  return found;
+}
+
+// Scans of all records with a pool of two thirds of them. What a decode used
+// stays, and so does most of what the scan read first.
+static void scans_keep_records(void) {
+  static struct tl_pool empty;
+  const int used[] = {50, 7, 33};
+  seed = step_index = 0;
+  slots = 40;
+  pool = &g_pools.pool[0];
+  *pool = empty;
+  ticket = base = count = 0;
+  CHECK(!tl_lru_init(&pool->lru, RECORDS, slots));
+  pool->used = pool->active = pool->parts = 1;
+  pool->control = control;
+  memset(control, 0, 128 * 64);
+  CHECK(walk_all(1) == 0);
+  for (int k = 0; k < 3; ++k) {
+    ++step_index;
+    // Its reads and the record in use take turns in the other slots.
+    CHECK(walk_all(1) >= slots - TL_POOL_SCAN_READS - 1);
+    walk(used, 3, 0);
+    CHECK(walk(used, 3, 0) == 3);
+    walk_all(1);
+    for (int i = 0; i < 3; ++i)
+      CHECK(pool->lru.slot_of[used[i]] >= 0);
+  }
+  // As ordinary requests they would leave nothing for each other.
+  walk_all(0);
+  CHECK(walk_all(0) == 0);
+  tl_lru_free(&pool->lru);
+}
+
 int main(int argc, char **argv) {
   const unsigned runs = argc > 1 ? (unsigned)atoi(argv[1]) : 1000;
   control = (uint32_t *)calloc(TL_POOL_LOCAL, 128);
@@ -334,6 +444,7 @@ int main(int argc, char **argv) {
     found += hits;
     ahead += hinted;
   }
+  scans_keep_records();
   free(control);
   (void)tl_pool_serve;
   (void)tl_pool_close;
