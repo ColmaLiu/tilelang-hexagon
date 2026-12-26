@@ -1,0 +1,180 @@
+"""Dependency order and first-frame results across both board cDSPs."""
+
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
+from sparsedrive.device import Heads
+from sparsedrive.motion import Motion
+from sparsedrive.resident import Executor, Program, Schedule, Tensor
+from sparsedrive.runner import Runner
+from tilelang.hexagon.runtime.session import Session
+
+
+@pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_image_groups(dual, batched):
+    b = Heads.__new__(Heads)
+    b.dual = dual
+    counts = (4, 4, 17) if batched else (9, 9, 9)
+    cameras = range(3 if dual else 6)
+
+    def stages(camera):
+        return [("stage", (camera, i)) for i in range(counts[camera % 3])]
+
+    b.encoder = SimpleNamespace(batch_c5=batched, stages=stages)
+    groups = list(b.image_groups())
+    assert [len(group) for group in groups] == ([25 if dual else 50] if batched else [9] * len(cameras))
+    assert [op for group in groups for op in group] == [op for camera in cameras for _, op in stages(camera)]
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_batch(dual):
+    b = Heads.__new__(Heads)
+    b.dual = dual
+    b.encoder = None
+    b.control = None
+    b.reset()
+    session = Mock()
+    session.Independent.side_effect = lambda a, b: (a, b)
+    session.Publish.side_effect = lambda x: x
+    b.ex = Mock(session=session, kernels={"op": 1}, buffers={"outputs": "shared"})
+    b.ex.completed.return_value = "published"
+    b.ex.bind.side_effect = lambda x: x.pool
+    b.peer_workspace = Mock()
+    b.peer_workspace.at.return_value = "private"
+    b.graphs = {}
+    for name, count in (("det", 6), ("map", 6), ("joint", 2), ("decoded", 1)):
+        g = Schedule(SimpleNamespace(kernels={}))
+        for i in range(count):
+            if i:
+                g.split()
+            for _ in range(2 if name == "det" else 1):
+                g.call("op", 0, Tensor(1, 32), Tensor(1, 32, pool="old"))
+        b.graphs[name] = [g.finish()]
+
+    b.joint_parts = [b.graph("joint")] * 2
+    labels, items = zip(*b.items())
+    det = [(1, 0, ("work", "old"))] * 2
+    if dual:
+        assert labels[:4] == ("perception",) * 3 + ("join",)
+        assert items[:3] == ((det * 2, [(1, 1, ("private", "old"))] * 2),) * 3
+        assert items[3] == "shared"
+        assert labels[4:] == ("joint", "publish", "decoded")
+        assert items[4] == (det, [(1, 1, ("private", "old"))] * 2)
+        assert items[5] == "published"
+    else:
+        assert labels[:12] == ("det",) * 6 + ("map",) * 6
+        assert items[:6] == (det,) * 6
+        assert items[6:12] == (det[:1],) * 6
+        assert labels[-3:] == ("joint", "joint", "decoded")
+
+    b.begin()
+    session.pipeline_batch.return_value = SimpleNamespace(item_ns=[1000000] * len(items), board_wall_ns=25000000)
+    b.submit(b.items())
+    session.pipeline_batch.assert_called_once_with(items, call_limit_ms=40, control=None)
+    assert b.times["joint"] == ([1] if dual else [1, 1]) and b.device_ms == 25
+
+    b.program = SimpleNamespace(image=object())
+    b.pack = lambda _: b.program.image
+    b.prepare = lambda meta: setattr(b, "pending", 1)
+    session.pipeline_batch.side_effect = RuntimeError("incomplete")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        Runner(b).run({}, pyramid=object())
+    assert b.prev is None and b.pending is None and b.length == 0
+    b.ex.advance.assert_not_called()
+
+
+def test_current_state():
+    b = Heads.__new__(Heads)
+    b.reset()
+    b.program = SimpleNamespace(state={"tracks": ("old", "new")})
+    buffers = {"old": 1, "new": 2}
+
+    def advance():
+        buffers["old"], buffers["new"] = buffers["new"], buffers["old"]
+
+    b.ex = SimpleNamespace(read=buffers.get, advance=advance)
+    b.pending = object()
+    assert b.state()["tracks"] == 2
+    b.commit()
+    assert b.state()["tracks"] == 2
+    b.pending = object()
+    b.rollback()
+    assert b.state()["tracks"] == 2
+
+
+def test_publish_after_state_swap():
+    p = Program({"modules": {}, "frame_graph": {}}, 4)
+    p.history("tracks", 1, 32)
+    p.reserve(1, 64, "outputs")
+    p.constant("dummy", np.ones(32, "f"))
+    session = Mock(kernels=[])
+
+    def allocate(size, **kwargs):
+        buf = Mock(nbytes=size)
+        buf.at.side_effect = lambda offset, n: Mock(offset=offset, nbytes=n)
+        return buf
+
+    session.buffer.side_effect = allocate
+    ex = Executor(p, [SimpleNamespace(work_size=0)], session)
+    assert ex.shared.nbytes == 512
+    assert ex.buffers["outputs"].offset == 128
+    for start, old in [(128, 0), (0, 384), (128, 0)]:
+        view = ex.completed()
+        assert (view.offset, view.nbytes) == (start, 384)
+        assert ex.buffers["old"].offset == old
+        ex.advance()
+
+
+@pytest.mark.parametrize("start,end", [(-64, 128), (0, 450), (32, 901), (448, 448), (896, 902)])
+def test_motion_boundaries(start, end):
+    with pytest.raises(ValueError, match="motion row"):
+        Motion(None).build(start, end)
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1"
+    or os.getenv("DSP_ARCH") != "v73"
+    or not os.getenv("TL_SD_PREPARED")
+    or not os.getenv("TL_SD_GOLDEN"),
+    reason="requires dual cDSPs, prepared weights and golden captures",
+)
+def test_dual_device():
+    import torch
+
+    weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
+    b = Heads(weights, 4)
+    with Session(b.program.lower(), processes=2, domains=[3, 4]) as session:
+        runner = Runner(b.bind(session))
+        for i in (0, 1):
+            with np.load(Path(os.environ["TL_SD_GOLDEN"]) / f"{i:03}.npz") as g:
+                inputs = {k: g["input." + k] for k in ("timestamp", "gt_ego_fut_cmd", "projection_mat")}
+                inputs["img_metas"] = [{k: g["input.img_metas.0." + k] for k in ("T_global", "T_global_inv")}]
+
+                def compare_joint(stages, state):
+                    # The current outputs and next state have been published.
+                    # Replay on a single domain against the same previous state.
+                    expected = {k: b.ex.read(t) for k, t in stages["joint"].items()}
+                    actual = b.stage("joint")
+                    for k, t in actual.items():
+                        np.testing.assert_array_equal(b.ex.read(t).view("B"), expected[k].view("B"), err_msg=k)
+                    for k, value in b.state().items():
+                        np.testing.assert_array_equal(value.view("B"), state[k].view("B"), err_msg=k)
+
+                out = runner.run(inputs, pyramid=g["packed.0"][0].astype("e"), check=compare_joint if i else None).outputs
+                delta = out["final_planning"] - g["decoded.final_planning"]
+                assert np.linalg.norm(delta, axis=1).max() < 0.1
+                if not i:
+                    for key in ("map.prediction.5", "det.prediction.5"):
+                        ref = g[key].ravel()
+                        val = b.ex.read(b.program.exports[key]).ravel()
+                        assert np.linalg.norm(val - ref) < 0.05 * np.linalg.norm(ref)
+                assert len(b.times["perception"]) == 3
+                assert max(b.times["perception"]) < 40
