@@ -61,22 +61,41 @@ static inline void sd_window(float *dst, const float *src, int r, int stride) {
 
 // The priors use 64 frequencies per coordinate. Reduce modulo pi before
 // evaluating paired sine and cosine series on [-pi/2, pi/2].
+template <bool Reciprocal = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_wave(float *out, const float *wave, float z) {
   for (int j = 0; j < 128; j += 64) {
-    auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(tl_hvx_load<true>(wave + j + 32),
-                                              tl_hvx_load<true>(wave + j), -4));
-    auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), tl_hvx_recip_vsf(frequency));
+    HVX_Vector inv;
+    if constexpr (Reciprocal) {
+      inv = tl_hvx_load<true>(wave + j / 2);
+    } else {
+      auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(
+          tl_hvx_load<true>(wave + j + 32), tl_hvx_load<true>(wave + j), -4));
+      inv = tl_hvx_recip_vsf(frequency);
+#if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
+      // Large angles amplify a one-ulp reciprocal error. Correct it in
+      // IEEE arithmetic before subtracting the nearly equal multiple of pi.
+      auto residual = Q6_Vsf_vsub_VsfVsf(tl_hvx_splat_f(1.f),
+                                         Q6_Vsf_vmpy_VsfVsf(frequency, inv));
+      inv = Q6_Vsf_vadd_VsfVsf(inv, Q6_Vsf_vmpy_VsfVsf(inv, residual));
+#endif
+    }
+    auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), inv);
     auto x = tl_hvx_mul_sf(a, tl_hvx_splat_f(0.3183098861837907f));
     auto bias = tl_hvx_splat_f(0x1.8p23f);
     auto index = Q6_Vw_vsub_VwVw(Q6_Vsf_vadd_VsfVsf(x, bias), bias);
     auto sign = Q6_Vw_vasl_VwR(index, 31);
     auto n = Q6_Vsf_equals_Vw(index);
-    auto r = tl_hvx_sub_sf(a, tl_hvx_mul_sf(n, tl_hvx_splat_f(3.140625f)));
+    auto hi = tl_hvx_mul_sf(n, tl_hvx_splat_f(3.140625f));
+#if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
+    auto r = Q6_Vsf_vsub_VsfVsf(a, hi);
+#else
+    auto r = tl_hvx_sub_sf(a, hi);
+#endif
     r = tl_hvx_sub_sf(r,
                       tl_hvx_mul_sf(n, tl_hvx_splat_f(.00096765358979323846f)));
     auto t = tl_hvx_mul_sf(r, r);
-    auto step = [&](HVX_Vector v, float c) {
+    auto step = [&](HVX_Vector v, float c) TL_HEXAGON_IEEE_ARITHMETIC {
       return tl_hvx_add_sf(tl_hvx_mul_sf(t, v), tl_hvx_splat_f(c));
     };
     auto s = step(tl_hvx_splat_f(-1.f / 39916800), 1.f / 362880);
@@ -122,10 +141,10 @@ static inline void sd_modes(float *out, int r, const float *prior,
 }
 
 static inline void sd_short(float *out, const float *q, const float *k,
-                            const float *v, int length) {
+                            const float *v, int length, int end = 4) {
   for (int h = 0; h < 8; h++) {
     float score[4], peak = -1.e30f;
-    for (int i = 4 - length; i < 4; i++) {
+    for (int i = end - length; i < end; i++) {
       auto off = i * 512 + h * 64;
       float val = sd_sum(tl_hvx_add_sf(
                       tl_hvx_mul_sf(tl_hvx_load<true>(q + h * 64),
@@ -138,13 +157,13 @@ static inline void sd_short(float *out, const float *q, const float *k,
         peak = val;
     }
     float sum = 0;
-    for (int i = 4 - length; i < 4; i++) {
+    for (int i = end - length; i < end; i++) {
       score[i] = expf(score[i] - peak);
       sum += score[i];
     }
     for (int j = h * 64; j < h * 64 + 64; j += 32) {
       auto t = Q6_V_vzero();
-      for (int i = 4 - length; i < 4; i++)
+      for (int i = end - length; i < end; i++)
         t = tl_hvx_add_sf(t, tl_hvx_mul_sf(tl_hvx_splat_f(score[i] / sum),
                                            tl_hvx_load<true>(v + i * 512 + j)));
       tl_hvx_store<true>(out + j, t);
@@ -218,7 +237,13 @@ static inline void sd_joint(float *y, const float *a, const float *b,
       break;
     }
     case Append:
-      __builtin_memcpy(out, r == rows - 1 ? b : a + r * n, n * 4);
+      if (n == 256) {
+        auto src = r == rows - 1 ? b : a + r * 256;
+        for (int j = 0; j < 256; j += 32)
+          tl_hvx_store<true>(out + j, tl_hvx_load<true>(src + j));
+      } else {
+        __builtin_memcpy(out, r == rows - 1 ? b : a + r * n, n * 4);
+      }
       break;
     case Save:
       __builtin_memcpy(out, r == rows - 1 ? b + 900 * n : a + r * n, n * 4);
