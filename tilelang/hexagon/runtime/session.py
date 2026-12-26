@@ -798,6 +798,67 @@ static void* run_stage(void* arg) {{
   return 0;
 }}
 
+// Multi-domain pipelines can make thousands of short calls per session.
+// FastRPC mirrors each calling thread on the DSP. Reuse one caller per
+// process and retire all callers before unmapping or closing the Session.
+struct resident_caller {{
+  pthread_t thread;
+  struct stage* job;
+  int started;
+}};
+static struct resident_caller callers[MAX_PROCESSES];
+static pthread_mutex_t caller_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t caller_changed = PTHREAD_COND_INITIALIZER;
+static int caller_stop;
+
+static void* serve_caller(void* arg) {{
+  struct resident_caller* c = arg;
+  pthread_mutex_lock(&caller_lock);
+  for (;;) {{
+    while (!c->job && !caller_stop) pthread_cond_wait(&caller_changed, &caller_lock);
+    if (!c->job) break;
+    struct stage* job = c->job;
+    pthread_mutex_unlock(&caller_lock);
+    run_stage(job);
+    pthread_mutex_lock(&caller_lock);
+    c->job = NULL;
+    pthread_cond_broadcast(&caller_changed);
+  }}
+  pthread_mutex_unlock(&caller_lock);
+  return NULL;
+}}
+
+// The launch gate stays locked until every caller is ready, including on a
+// partial launch. The agent submits one pipeline at a time.
+static int submit_caller(struct stage* job) {{
+  struct resident_caller* c = callers + job->process;
+  pthread_mutex_lock(&caller_lock);
+  if (!c->started)
+    c->started = pthread_create(&c->thread, NULL, serve_caller, c) == 0;
+  int ready = c->started && !c->job;
+  if (ready) {{
+    c->job = job;
+    pthread_cond_broadcast(&caller_changed);
+  }}
+  pthread_mutex_unlock(&caller_lock);
+  return ready;
+}}
+
+static void drain_caller(int process) {{
+  pthread_mutex_lock(&caller_lock);
+  while (callers[process].job) pthread_cond_wait(&caller_changed, &caller_lock);
+  pthread_mutex_unlock(&caller_lock);
+}}
+
+static void stop_callers(void) {{
+  pthread_mutex_lock(&caller_lock);
+  caller_stop = 1;
+  pthread_cond_broadcast(&caller_changed);
+  pthread_mutex_unlock(&caller_lock);
+  for (int p = 0; p < g_processes; ++p)
+    if (callers[p].started && pthread_join(callers[p].thread, NULL)) _exit(124);
+}}
+
 // Wait for RPC completion before joining caller threads. Never cancel a
 // thread that still owns a FastRPC request or free its schedule underneath it.
 static int wait_callers(struct launch_gate* gate, struct timespec start, int ms) {{
@@ -897,12 +958,15 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     gate.count = count;
     gate.cli = cli;
     int direct = service_needed && count == 1;
+    int resident = g_multiple_domains && !direct;
     st[0].gate = &gate;
     int servicing = service_needed && ok && pthread_create(&service, NULL, dynamic ? run_dynamic : run_iova, st) == 0;
     if (service_needed && !servicing) ok = 0;
     for (; ok && started < count; ++started) {{
       st[started].gate = &gate;
-      if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
+      if (resident) {{
+        if (!submit_caller(&st[started])) break;
+      }} else if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
     }}
     gate.run = ok && started == count;
     gate.remaining = started + servicing;
@@ -911,7 +975,10 @@ static int launch_pipeline(int cli, struct stage* st, int count, int ok) {{
     if (guarded && gate.run && !direct) guard_callers(st);
     pthread_mutex_unlock(&gate.mutex);
     if (direct && gate.run) run_stage(st);
-    for (int i = 0; i < started; ++i) if (pthread_join(threads[i], 0)) _exit(124);
+    for (int i = 0; i < started; ++i) {{
+      if (resident) drain_caller(st[i].process);
+      else if (pthread_join(threads[i], 0)) _exit(124);
+    }}
     if (servicing && pthread_join(service, 0)) _exit(124);
   }}
   if (guarded) pthread_cond_destroy(&gate.done);
@@ -1366,6 +1433,7 @@ int main(int argc, char** argv) {{
   while (opened < g_processes && !open_process(opened)) ++opened;
   if (opened == g_processes && (g_processes == 1 || g_multiple_domains || open_turn() == 0))
     result = serve_session(port, connect_timeout_ms);
+  stop_callers();
   for (int i = 0; i < MAX_BUFFERS; ++i)
     if (free_buffer(i)) result = 1;
   if (g_inputs) rpcmem_free(g_inputs);
