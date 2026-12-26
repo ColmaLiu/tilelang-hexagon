@@ -3,9 +3,9 @@
 
 // Six destinations share a detection's class and heading. Only two rows
 // of trigonometric features are live before packing them into HMX tiles.
-static inline void sd_mode_tiles(half *dst, const float *prior,
-                                 const float *inv, const float *cls,
-                                 const float *box, int base, int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_mode_tiles(half *dst, const float *prior, const float *inv, const float *cls,
+              const float *box, int base, int rows) {
   const float *p = prior;
   float co = 1, si = 0;
   alignas(128) float wave[2][256];

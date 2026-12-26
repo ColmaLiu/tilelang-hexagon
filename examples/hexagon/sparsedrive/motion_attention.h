@@ -81,7 +81,8 @@ static inline void sd_motion_heads(half *dst, const half *src) {
   }
 }
 
-template <int D> static inline void sd_motion_softmax(half *scores) {
+template <int D>
+TL_HEXAGON_IEEE_ARITHMETIC static inline void sd_motion_softmax(half *scores) {
   auto *a = reinterpret_cast<HVX_Vector *>(scores);
   const int tail = D == 64 ? 19 : 10;
   auto scale = tl_hvx_splat_f(D == 64 ? .125f : .1767766952966369f);
@@ -96,6 +97,7 @@ template <int D> static inline void sd_motion_softmax(half *scores) {
         v[t][j] = z;
       }
     }
+#pragma clang loop unroll(full)
     for (int t = 0; t < 2; t++) {
       auto peak = v[t][0];
       if constexpr (D == 64)
@@ -107,7 +109,10 @@ template <int D> static inline void sd_motion_softmax(half *scores) {
         v[t][j] = tl_hvx_exp_vsf(tl_hvx_sub_sf(v[t][j], peak));
         sum = tl_hvx_add_sf(sum, v[t][j]);
       }
-      auto inv = tl_hvx_recip_vsf(sd_horizontal(sum));
+      // Keep both rows in HVX across the reduction and reciprocal.
+      for (int r = 64; r >= 4; r /= 2)
+        sum = tl_hvx_add_sf(sum, Q6_V_vror_VR(sum, r));
+      auto inv = tl_hvx_recip_vsf(sum);
       for (int j = 0; j < D / 32; j++)
         v[t][j] = tl_hvx_mul_sf(v[t][j], inv);
     }

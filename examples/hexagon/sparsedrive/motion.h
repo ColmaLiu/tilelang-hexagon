@@ -72,6 +72,13 @@ sd_wave(float *out, const float *wave, float z) {
       auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(
           tl_hvx_load<true>(wave + j + 32), tl_hvx_load<true>(wave + j), -4));
       inv = tl_hvx_recip_vsf(frequency);
+#if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
+      // Large angles amplify a one-ulp reciprocal error. Correct it in
+      // IEEE arithmetic before subtracting the nearly equal multiple of pi.
+      auto residual = Q6_Vsf_vsub_VsfVsf(tl_hvx_splat_f(1.f),
+                                         Q6_Vsf_vmpy_VsfVsf(frequency, inv));
+      inv = Q6_Vsf_vadd_VsfVsf(inv, Q6_Vsf_vmpy_VsfVsf(inv, residual));
+#endif
     }
     auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), inv);
     auto x = tl_hvx_mul_sf(a, tl_hvx_splat_f(0.3183098861837907f));
@@ -79,11 +86,16 @@ sd_wave(float *out, const float *wave, float z) {
     auto index = Q6_Vw_vsub_VwVw(Q6_Vsf_vadd_VsfVsf(x, bias), bias);
     auto sign = Q6_Vw_vasl_VwR(index, 31);
     auto n = Q6_Vsf_equals_Vw(index);
-    auto r = tl_hvx_sub_sf(a, tl_hvx_mul_sf(n, tl_hvx_splat_f(3.140625f)));
+    auto hi = tl_hvx_mul_sf(n, tl_hvx_splat_f(3.140625f));
+#if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
+    auto r = Q6_Vsf_vsub_VsfVsf(a, hi);
+#else
+    auto r = tl_hvx_sub_sf(a, hi);
+#endif
     r = tl_hvx_sub_sf(r,
                       tl_hvx_mul_sf(n, tl_hvx_splat_f(.00096765358979323846f)));
     auto t = tl_hvx_mul_sf(r, r);
-    auto step = [&](HVX_Vector v, float c) {
+    auto step = [&](HVX_Vector v, float c) TL_HEXAGON_IEEE_ARITHMETIC {
       return tl_hvx_add_sf(tl_hvx_mul_sf(t, v), tl_hvx_splat_f(c));
     };
     auto s = step(tl_hvx_splat_f(-1.f / 39916800), 1.f / 362880);
