@@ -4,7 +4,7 @@ import numpy as np
 
 from .attention_fused import detection_attention
 from .refinement import predict_branch, box_branches
-from .dense import dense, feed_forward, tiles, anchor_part, camera_projection
+from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
 from .line_attention import line_attention
 from .geometry import embed_rows, point_projection
 from .projection import rows_kernel
@@ -90,8 +90,9 @@ class Layers(Schedule):
         if a.cols == 40:
             return self.embedding(a)
         out = output or Tensor(a.rows, 256)
-        branches = [("pos", 0, 3, 128), ("size", 3, 3, 32), ("yaw", 6, 2, 32), ("vel", 8, 3, 64)]
-        for branch, start, d, n in branches:
+        # Motion also uses these four packed weight and affine pairs independently.
+        inputs = []
+        for branch, n in (("pos", 128), ("size", 32), ("yaw", 32), ("vel", 64)):
             prefix = f"head.det_head.anchor_encoder.{branch}_fc."
             key = ("chain", prefix)
             if key not in self.p.constants:
@@ -104,8 +105,8 @@ class Layers(Schedule):
                     affine.extend([np.asarray(mod["bias"])[:n], np.asarray(norm["gamma"]), np.asarray(norm["beta"])])
                 self.p.constant(key, np.concatenate(panels))
                 self.p.constant(("params", prefix), np.stack(affine))
-            kernel = (anchor_part, n, {0: 0, 3: 128, 6: 160, 8: 192}[start])
-            self.call(kernel, 0, out, a, self.p.constants[key][0], self.p.constants["params", prefix][0], a.rows, start, d)
+            inputs.extend((self.p.constants[key][0], self.p.constants["params", prefix][0]))
+        self.call((anchor_embedding,), 0, out, a, *inputs, a.rows)
         return out
 
     def decoupled(self, module, x, pos, key, key_pos, cold, post=None):

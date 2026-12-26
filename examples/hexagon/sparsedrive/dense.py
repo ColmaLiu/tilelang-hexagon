@@ -275,75 +275,85 @@ def feed_forward(k, workers):
     return block
 
 
-def anchor_part(width, offset, workers):
-    """Write one embedding branch into the final aligned feature rows."""
-    if offset < 0 or offset % 32 or offset + width > 256:
-        raise ValueError("Invalid anchor feature offset")
-    if width not in (32, 64, 128):
-        raise ValueError("Unexpected anchor branch")
+def anchor_embedding(workers):
+    """Encode center, size, orientation and velocity for the same rows in one launch."""
+    if workers not in (4, 6):
+        raise ValueError("Expected four or six workers")
     source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
-    m = 64
+    m = 32
+
+    @T.macro
+    def field(x, out, w, params, scale, base, rows, start, size, width, offset):
+        a = T.alloc_shared((m, width), "float16")
+        z = T.alloc_shared((m, width), "float16")
+        T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
+        T.evaluate(
+            T.call_extern(
+                "void", f"sd_anchor_input<{width}>", a.access_ptr("w"), scale.access_ptr("w"), x.access_ptr("r"), base, rows, m, start, size
+            )
+        )
+        for layer in T.serial(4):
+            b = T.make_tensor_from_addr(T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn")
+            T.annotate_layout({b: make_hmx_weight_layout(b, True)})
+            T.gemm(a, b, z, transpose_B=True, clear_accum=True)
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    f"sd_anchor_layer<{width},{offset},256>",
+                    a.access_ptr("w"),
+                    out.access_ptr("w"),
+                    z.access_ptr("r"),
+                    scale.access_ptr("r"),
+                    params.access_ptr("r"),
+                    base,
+                    rows,
+                    m,
+                    layer,
+                    layer == 3,
+                )
+            )
 
     @T.prim_func
-    def branch(
+    def embed(
         out: T.Tensor((1,), "float32"),
         x: T.Tensor((1,), "float32"),
-        weight: T.Tensor((4 * width * width,), "float16"),
-        params: T.Tensor((12, width), "float32"),
+        wp: T.Tensor((4 * 128 * 128,), "float16"),
+        pp: T.Tensor((12, 128), "float32"),
+        ws: T.Tensor((4 * 32 * 32,), "float16"),
+        ps: T.Tensor((12, 32), "float32"),
+        wy: T.Tensor((4 * 32 * 32,), "float16"),
+        py: T.Tensor((12, 32), "float32"),
+        wv: T.Tensor((4 * 64 * 64,), "float16"),
+        pv: T.Tensor((12, 64), "float32"),
         rows: T.int32,
-        start: T.int32,
-        size: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.import_source(source)
-            T.annotate_dma_only(weight)
-            w = T.alloc_global((4 * width * width,), "float16", scope="global.vtcm")
-            a = T.alloc_shared((m, width), "float16")
-            z = T.alloc_shared((m, width), "float16")
+            T.annotate_dma_only(wp, ws, wy, wv)
+            pos = T.alloc_global((4 * 128 * 128,), "float16", scope="global.vtcm")
+            size = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
+            yaw = T.alloc_global((4 * 32 * 32,), "float16", scope="global.vtcm")
+            vel = T.alloc_global((4 * 64 * 64,), "float16", scope="global.vtcm")
             scale = T.alloc_shared((m, 32), "float32")
-            T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
+            # Share the four independent transfers and one barrier across all fields.
             if wk == 0:
-                T.dma_copy(weight, w)
+                T.dma_copy(wp, pos)
+            if wk == 1:
+                T.dma_copy(ws, size)
+            if wk == 2:
+                T.dma_copy(wy, yaw)
+            if wk == 3:
+                T.dma_copy(wv, vel)
             T.dma_wait()
             T.sync_grid()
             for i in T.serial(T.ceildiv(rows, m * workers)):
                 base = (i * workers + wk) * m
                 if base < rows:
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            f"sd_anchor_input<{width}>",
-                            a.access_ptr("w"),
-                            scale.access_ptr("w"),
-                            x.access_ptr("r"),
-                            base,
-                            rows,
-                            m,
-                            start,
-                            size,
-                        )
-                    )
-                    for layer in T.serial(4):
-                        b = T.make_tensor_from_addr(
-                            T.address_of(w[layer * width * width]), (width, width), "float16", storage_scope="shared.dyn"
-                        )
-                        T.annotate_layout({b: make_hmx_weight_layout(b, True)})
-                        T.gemm(a, b, z, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_anchor_layer<{width},{offset},256>",
-                                a.access_ptr("w"),
-                                out.access_ptr("w"),
-                                z.access_ptr("r"),
-                                scale.access_ptr("r"),
-                                params.access_ptr("r"),
-                                base,
-                                rows,
-                                m,
-                                layer,
-                                layer == 3,
-                            )
-                        )
+                    # Input fields occupy 3, 3, 2 and 3 floats in each box.
+                    # Store directly into the disjoint channel ranges of the embedding.
+                    field(x, out, pos, pp, scale, base, rows, 0, 3, 128, 0)
+                    field(x, out, size, ps, scale, base, rows, 3, 3, 32, 128)
+                    field(x, out, yaw, py, scale, base, rows, 6, 2, 32, 160)
+                    field(x, out, vel, pv, scale, base, rows, 8, 3, 64, 192)
 
-    return branch
+    return embed
