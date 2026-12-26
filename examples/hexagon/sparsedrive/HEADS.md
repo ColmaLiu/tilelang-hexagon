@@ -63,3 +63,17 @@ This guard cannot interrupt a running DSP call.
 unpacking and the state swap. It excludes input preprocessing, setup and
 optional checks. Enable `intermediates=True` in `Heads` for all refinement
 outputs during golden comparisons.
+
+## Golden tests
+
+Run the opt-in device suites separately. The image tests take one frame
+file in `TL_SD_GOLDEN`. For the heads, point it at the directory containing
+`000.npz` through `003.npz`. The tests below use the prepared checkpoint
+above and the four upstream captures. On the dual board include the
+two-process test.
+
+```bash
+export TL_HEXAGON_DEVICE_TEST=1
+export TL_SD_GOLDEN="$FRAME_DIRECTORY"
+python -m pytest -q testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{perception,motion,motion_fast,dual}.py
+```
