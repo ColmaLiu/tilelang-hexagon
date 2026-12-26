@@ -55,7 +55,8 @@ def hmx_reference(x, weights, quant, *, byte=True):
     for i, l in enumerate(layers):
         with np.load(weights / f"{l.name}.npz") as data:
             w, b = data["weight"], data["bias"]
-        sx, zx = quant[l.source]
+        pixels = l.name == "stem" and "pixel_rgb" in quant
+        sx, zx = quant["pixel_rgb"] if pixels else quant[l.source]
         if l.name.startswith("p") and not byte:
             sw = abs(w).max((1, 2, 3)) / 127
             codes = np.rint(w / sw[:, None, None, None])
@@ -71,7 +72,13 @@ def hmx_reference(x, weights, quant, *, byte=True):
         scale = np.maximum(sw * (sx / sy), 2.0**-18)
         corr = codes.sum((1, 2, 3)) * zx
         offset = b.astype("d") / sy + zy - ratio * zs - corr * scale
-        acc = F.conv2d(f[l.source] - zx, torch.from_numpy(codes).double(), stride=l.stride, padding=l.size // 2).long() + column(corr)
+        source, pad = f[l.source] - zx, l.size // 2
+        if pixels:
+            # Normalized zero corresponds to the RGB means in pixel coordinates.
+            fill = column([124, 116, 104])
+            source = F.pad(source - fill, (pad,) * 4) + fill
+            pad = 0
+        acc = F.conv2d(source, torch.from_numpy(codes).double(), stride=l.stride, padding=pad).long() + column(corr)
         e = np.floor(np.log2(scale)).astype(np.int64)
         if l.add:
             shift = np.maximum(0, -e - 6)
@@ -112,7 +119,7 @@ def test_direct_device(byte):
 
     weights = Path(os.environ["TL_SD_WEIGHTS"])
     ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
-    if "rgb" not in ranges:
+    if "rgb" not in ranges and "pixel_rgb" not in ranges:
         pytest.skip("calibrate with --endpoints")
     options = dict(direct=True, byte=byte, rgb8=True)
     results = {}
@@ -155,7 +162,7 @@ def test_dual_dma_device():
     from sparsedrive.image_stem8 import pack_rgb8
 
     ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
-    if "rgb" not in ranges:
+    if "rgb" not in ranges and "pixel_rgb" not in ranges:
         pytest.skip("calibrate with --endpoints")
     rows, channels = ARENA_SHAPE
     tile = rows // 48

@@ -8,7 +8,7 @@ import numpy as np
 from tilelang.hexagon.runtime.sequence import Copy
 from .fused_stem import fused_stem
 from .image_encoder import pack_rgb
-from .image_stem8 import pack_rgb8, stem8, stem_parameters
+from .image_stem8 import pack_rgb8, stem8, stem_padding, stem_parameters
 from .image import LEVELS, PIXELS, STARTS, ARENA_SHAPE, level_view
 from .image_conv import pack_weights, quant_range
 from .image_pyramid import lateral_size, pyramid, pyramid_parameters
@@ -29,6 +29,8 @@ class PackedEncoder:
     def __init__(self, session, weights, ranges, *, start=0, dual=False, direct=False, byte=False, rgb8=False, exact_stem=False):
         if exact_stem and not rgb8:
             raise ValueError("The integer stem reference requires rgb8")
+        if "pixel_rgb" in ranges and (not rgb8 or exact_stem or "rgb" in ranges or tuple(ranges["pixel_rgb"]) != (0, 255)):
+            raise ValueError("Pixel RGB requires a direct byte stem with the full pixel range")
         self.rgb8 = rgb8
         self.exact_stem = exact_stem
         self.rgb_bytes = 256 * 704 * 3 * (1 if rgb8 else 2)
@@ -99,7 +101,7 @@ class PackedEncoder:
         rgb = self.rgb.at(camera * self.rgb_bytes, self.rgb_bytes)
         x = scratch[0].at(0, 64 * 176 * 64)
         if self.rgb8:
-            yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, self.q["rgb"][1], int(self.exact_stem)))
+            yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, stem_padding(self.q), int(self.exact_stem)))
         else:
             yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, 1.0 / self.q["pool"][0]))
         for level in range(2, 5):

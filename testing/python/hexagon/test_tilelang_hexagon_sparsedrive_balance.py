@@ -84,3 +84,65 @@ def test_fp16_stem_calibration(tmp_path, monkeypatch):
         np.testing.assert_array_equal(actual["weight"], weight)
         np.testing.assert_array_equal(actual["bias"], bias)
     assert equalize(ranges, peaks)[0]["pool"] != ranges["pool"]
+
+
+def test_output_aware_rounding():
+    import torch
+    from sparsedrive.image_fit import fit_codes
+
+    rng = torch.Generator().manual_seed(41)
+    # Correlated patches, spanning two update blocks. Include a zero-gain output.
+    inputs = torch.randn(512, 12, generator=rng) @ torch.randn(12, 128, generator=rng)
+    weights = torch.randn(16, 128, generator=rng) / 128
+    weights[0].zero_()
+    weights[1] *= 1e-4
+    inputs -= inputs.mean(0)
+    cov = inputs.T @ inputs / len(inputs)
+    floor = 2.0**-18
+    codes, step = fit_codes(weights, cov, floor)
+    again, scales = fit_codes(weights, cov, floor)
+    assert torch.equal(codes, again) and torch.equal(step, scales)
+    assert codes.dtype == torch.int8 and codes.min() >= -127 and codes.max() <= 127
+    assert (step >= floor).all() and not codes[0].any()
+    original = (weights.abs().amax(1) / 127).clamp_min(floor)
+    baseline = (weights / original[:, None]).round() * original[:, None]
+    fitted = codes * step[:, None]
+
+    def loss(w):
+        return ((w - weights) @ inputs.T).square().sum(1)
+
+    assert torch.all(loss(fitted) <= loss(baseline) + 1e-12)
+    assert loss(fitted).sum() < loss(baseline).sum()
+    torch.testing.assert_close((fitted.abs().amax(1) / 127).clamp_min(floor), step, rtol=1e-6, atol=0)
+
+
+def test_fit_layer_padding_and_bias():
+    import torch
+    from torch.nn import functional as F
+    from sparsedrive.image import Conv
+    from sparsedrive.image_fit import PatchStats, fit_layer
+
+    layer = Conv("sample", "rgb", "sample", 6, 8, 3, 8, size=3, stride=2)
+    rng = torch.Generator().manual_seed(3)
+    x = torch.randn(8, 3, 6, 8, generator=rng) + 1
+    scales = np.array([2.0, 1.0, 0.5], dtype=np.float32)
+    stats = PatchStats(layer)
+    with pytest.raises(ValueError, match="complete batches"):
+        stats.moments(None)
+    for sample in x.split(1):
+        stats.add(layer, sample, rng)
+    # All sites fit in the sample. Verify window order, padded borders and channel balancing.
+    inputs = x * torch.from_numpy(scales)[None, :, None, None]
+    windows = F.unfold(inputs, 3, padding=1, stride=2).transpose(1, 2).reshape(-1, 3, 9).transpose(1, 2).flatten(1)
+    mean, cov = stats.moments(scales)
+    torch.testing.assert_close(mean, windows.double().mean(0))
+    centered = windows - windows.mean(0)
+    torch.testing.assert_close(cov, centered.T @ centered / len(centered))
+    weight = torch.randn(8, 3, 3, 3, generator=rng) / 16
+    bias = torch.randn(8, generator=rng)
+    fitted, offset, step = fit_layer(weight.numpy(), bias.numpy(), stats, scales, 1.0, 1.0, False)
+    assert fitted.shape == weight.shape and fitted.dtype == offset.dtype == np.float32
+    np.testing.assert_allclose(np.max(abs(fitted), axis=(1, 2, 3)) / 127, step, rtol=1e-6)
+    truth = F.conv2d(inputs, weight, bias, stride=2, padding=1)
+    result = F.conv2d(inputs, torch.from_numpy(fitted), torch.from_numpy(offset), stride=2, padding=1)
+    torch.testing.assert_close(result.mean((0, 2, 3)), truth.mean((0, 2, 3)), atol=1e-6, rtol=1e-6)

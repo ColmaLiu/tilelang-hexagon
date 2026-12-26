@@ -6,11 +6,20 @@ from pathlib import Path
 import numpy as np
 
 CAMERAS = ("front", "front_right", "front_left", "back", "back_left", "back_right")
+RGB_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+RGB_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 LEVELS = ((64, 176), (32, 88), (16, 44), (8, 22))
 STARTS = (0, 11264, 14080, 14784)
 PIXELS = 14960
 CHANNELS = 256
 ARENA_SHAPE = (len(CAMERAS) * PIXELS, CHANNELS)
+
+
+def quant_range(low, high):
+    step = (max(0, high) - min(0, low)) / 255
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("Expected a finite nonempty quantization range")
+    return step, int(np.clip(np.rint(-low / step), 0, 255))
 
 
 def level_view(arena, level):
