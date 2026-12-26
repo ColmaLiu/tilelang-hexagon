@@ -97,6 +97,18 @@ def test_batch(dual, arch, workers, rounds, monkeypatch):
     session.pipeline_batch.assert_called_once_with(items, call_limit_ms=40, control=None)
     assert b.times["joint" if dual else "joint_decoded"] == [1] and b.device_ms == 25
 
+    for batched, byte in ((True, True), (False, True), (True, False)):
+        b.encoder = SimpleNamespace(batch_c5=batched, stages=lambda camera: [("stage", ("image", camera))])
+        b.program.quant = byte
+        labels, with_image = zip(*b.items())
+        image = list(b.image_groups())
+        if rounds == 3 and batched and byte:
+            assert labels == ("image_det", "det", "map", "map_joint_decoded")
+            det = items[0] + items[1]
+            assert with_image == (image[0] + det[:4], det[4:], items[2], items[3] + items[4])
+        else:
+            assert with_image == (*image, *items)
+    b.encoder = None
     b.program.image = object()
     b.pack = lambda _: b.program.image
     b.prepare = lambda meta: setattr(b, "pending", 1)
@@ -249,6 +261,8 @@ def test_fp16_stem_device(dual):
     q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
     workers = 4 if os.environ["DSP_ARCH"] == "v73" else 6
     options = dict(processes=2, domains=[3, 4]) if dual else {}
+    if workers == 6:
+        options["rpc_pm_qos"] = True
     precision = dict(direct=True, byte=True, rgb8=False)
     image = packed_kernels(**precision, batch_c5=True)
     heads = Heads(weights, workers, quantization=q)
@@ -260,6 +274,11 @@ def test_fp16_stem_device(dual):
                 inputs = {k: g["input." + k] for k in ("img", "timestamp", "gt_ego_fut_cmd", "projection_mat")}
                 inputs["img_metas"] = [{k: g["input.img_metas.0." + k] for k in ("T_global", "T_global_inv")}]
             outputs = runner.run(inputs).outputs
+            if workers == 6:
+                assert tuple(heads.times) == ("image_det", "det", "map", "map_joint_decoded")
+            else:
+                assert "image" in heads.times
+            assert max(t for values in heads.times.values() for t in values) < 40
             assert len(outputs) == 17
             for name, actual in outputs.items():
                 reference = expected[f"{i:03}.{name}"]

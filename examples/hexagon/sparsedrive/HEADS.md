@@ -7,6 +7,9 @@ byte stem. The runner accepts the same normalized images in both cases.
 Keep one Session and one runner alive for a stream, in frame order.
 The example uses four workers per cDSP on the dual board.
 For a single cDSP set `dual = False` and use four workers on v73 or six on v79.
+On the SM8750 we also set `options["rpc_pm_qos"] = True` before opening the
+Session to request 100 µs CPU wake-up latency. This is optional and leaves
+the grouping unchanged. We kept the driver default on the board.
 
 ```python
 import json
@@ -52,13 +55,26 @@ with the exact encoder scales and zero points, or FP16 with `quantization=None`.
 The checked CPU path uses `Runner(FloatHeads(model))` with an initialized
 upstream model in inference mode.
 
-The batched C5 encoder shares filters across three views and submits
-all camera stages in a single item. The batch then runs six detection
-and map refinements, motion, planning and decoding. With one cDSP,
-each perception item runs two refinements of one head, or three with
-six workers and `HEXAGON_DSP_ARCH=v79`. The last item combines joint
-prediction and decoding. With two cDSPs, detection and map run
-independently for two refinements per call.
+The batched C5 encoder shares filters across three views. The runner
+submits all camera stages together, then refines detections and map
+lines six times each before motion, planning and decoding.
+
+With one cDSP, six workers and `HEXAGON_DSP_ARCH=v79`, the batched
+byte pyramid uses four calls, in order.
+
+| Item in `heads.times` | Work |
+|---|---|
+| `image_det` | All camera stages and detection rounds 1–2 |
+| `det` | Detection rounds 3–6 |
+| `map` | Map rounds 1–3 |
+| `map_joint_decoded` | Map rounds 4–6, joint prediction and decoding |
+
+When supplying saved features, using an FP16 pyramid or running without
+batched C5 on that target, each perception call covers three rounds.
+Other single-cDSP configurations use pairs. In these cases the last
+call combines joint prediction and decoding.
+
+With two cDSPs, detection and map run independently for two rounds per call.
 They publish their outputs before joint prediction. The first cDSP
 handles object rows 0 through 447. The second handles rows 448 through
 899 and the ego vehicle. Both match tracks against the entire previous
@@ -85,19 +101,27 @@ FP16 approximation of the exponential. They sum the mass in FP32.
 The ten-key motion branch uses FP32 exponentials. The approximation
 changes outputs, so compare complete sequences with their own feedback.
 
-## Timing the paired refinements
+## Timing the refinements
 
 With one cDSP we tested nine two-camera overlap cases on a training
-frame with the FP16 stem and byte pyramid. The table gives peak item
+frame with the FP16 stem and byte pyramid. This table gives peak item
 times in ms rounded up across two warm-ups and seven repeats per case.
 The cases include synthetic views and calibrated camera pairs.
 Both devices used the SDK and power settings below. The phone also
-requested DDR performance.
+requested DDR performance. These measurements timed the perception
+rounds separately from the encoder and joint prediction.
 
 | Device | Workers | Rounds per item | Detection | Map |
 |---|---:|---:|---:|---:|
 | SA8650P v73 | 4 | 2 | 22.74 | 25.28 |
 | SM8750 v79 | 6 | 3 | 24.47 | 25.98 |
+
+On the SM8750 we repeated these cases with PM QoS and the full
+pipeline. With three calls, a single call containing the last three
+detection rounds and first three map rounds reached 43.22 ms. We split
+that call and moved one detection round off the image call. The four
+calls above peaked at 29.86, 29.96, 23.07 and 30.18 ms respectively.
+These are observed peaks, rounded up, under the same overlap assumption.
 
 The earlier dual cDSP measurements below assume the six-camera rig
 has at most two overlapping views per point. On the SA8650P with four workers per cDSP,

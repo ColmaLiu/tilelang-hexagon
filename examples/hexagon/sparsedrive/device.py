@@ -122,24 +122,39 @@ class Heads:
         for first, second in zip(groups, groups, strict=True):
             yield first + second
 
+    def tripled_rounds(self, name):
+        groups = self.groups(name)
+        for first, second, third in zip(groups, groups, groups, strict=True):
+            yield first + second + third
+
+    def joint_decoded(self):
+        return [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
+
     def items(self):
         """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
+        phone = not self.dual and self.program.workers == 6 and current_environment().get("HEXAGON_DSP_ARCH") == "v79"
+        if phone and self.encoder is not None and self.encoder.batch_c5 and self.program.quant:
+            # Joining the two middle triples exceeds 40 ms with two visible cameras per point.
+            (image,) = self.image_groups()
+            # Move one refinement off the image call to leave headroom there too.
+            early_det, middle_det, late_det = self.paired_rounds("det")
+            early_map, late_map = self.tripled_rounds("map")
+            yield "image_det", image + early_det
+            yield "det", middle_det + late_det
+            yield "map", early_map
+            yield "map_joint_decoded", late_map + self.joint_decoded()
+            return
+
         if self.encoder is not None:
             for group in self.image_groups():
                 yield "image", group
         if not self.dual:
-            # Use triples only on the measured six-worker v79 configuration.
-            triples = self.program.workers == 6 and current_environment().get("HEXAGON_DSP_ARCH") == "v79"
+            rounds = self.tripled_rounds if phone else self.paired_rounds
             for name in ("det", "map"):
-                if not triples:
-                    for group in self.paired_rounds(name):
-                        yield name, group
-                    continue
-                rounds = self.groups(name)
-                for first, second, third in zip(rounds, rounds, rounds, strict=True):
-                    yield name, first + second + third
-            yield "joint_decoded", [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
+                for group in rounds(name):
+                    yield name, group
+            yield "joint_decoded", self.joint_decoded()
             return
 
         for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
