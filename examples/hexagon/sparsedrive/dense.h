@@ -21,6 +21,33 @@ sd_load(half *out, const float *input, int base, int rows, int m) {
   }
 }
 
+// The two query terms add in float before the half conversion. The last
+// six rows come from the camera embedding and use the same projection.
+template <int Queries>
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_camera_input(half *out, const float *x, const float *pos, const float *cam,
+                int base, int m) {
+  static_assert(Queries % 2 == 0);
+  for (int i = 0; i < m; i += 2) {
+    int r = base + i;
+    auto dest =
+        reinterpret_cast<HVX_Vector *>(out) + (i >> 5) * 128 + (i & 31) / 2;
+    for (int j = 0; j < 256; j += 32) {
+      auto load = [&](int row) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
+        if (row < Queries) {
+          int k = row * 256 + j;
+          return tl_hvx_add_sf(tl_hvx_load<true>(x + k),
+                               tl_hvx_load<true>(pos + k));
+        }
+        if (row < Queries + 6)
+          return tl_hvx_load<true>(cam + (row - Queries) * 256 + j);
+        return Q6_V_vzero();
+      };
+      dest[j / 2] = tl_hvx_convert_sf_to_hf(load(r), load(r + 1));
+    }
+  }
+}
+
 template <int N>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_store(float *out, const half *tiles, const float *bias, const float *skip,

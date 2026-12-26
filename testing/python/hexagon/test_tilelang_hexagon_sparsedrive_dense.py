@@ -8,8 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.dense import dense, feed_forward, tiles
-from sparsedrive.camera import factors
+from sparsedrive.dense import dense, feed_forward, tiles, camera_projection
 from sparsedrive.attention_io import project_heads, merge_tiles
 from sparsedrive.attention_rows import attention_tiles
 from sparsedrive.refinement import predict_branch
@@ -38,13 +37,25 @@ def test_dense_source(k):
     assert "tl_crouton_pack_transposed" not in ffn[1]
 
 
+@pytest.mark.parametrize("rows", [100, 900])
+def test_camera_source(rows):
+    ((_, src, *_),) = lower_kernels([(camera_projection(rows, 4), [3])])
+    assert f"sd_camera_input<{rows}>" in src and "tl_hexagon_hmx_gemm<" in src
+
+
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
 def test_camera_device():
     rng = np.random.default_rng(55)
-    with Session([(factors(r, 4), [0]) for r in (100, 900)]) as session:
+    with Session([(camera_projection(r, 4), [3]) for r in (100, 900)]) as session:
         for kernel, r in zip(session.kernels, (100, 900)):
-            x, pos, cam = [rng.standard_normal((n, 256), dtype=np.float32) for n in (r, r, 6)]
-            expected = np.concatenate([x + pos, cam])
+            # One nonzero per output channel makes every product exactly representable.
+            n = 416 if r == 900 else 9600
+            x, pos, cam = [rng.integers(-256, 257, (m, 256)).astype("f") / 256 for m in (r, r, 6)]
+            bias = rng.integers(-256, 257, n).astype("f") / 256
+            weight = np.zeros((n, 256), dtype="e")
+            indices = np.arange(n) % 256
+            weight[np.arange(n), indices] = 1
+            expected = np.concatenate([x + pos, cam])[:, indices] + bias
             out = session.buffer(expected.nbytes)
 
             def upload(a):
@@ -52,8 +63,8 @@ def test_camera_device():
                 buf.write(a)
                 return buf
 
-            kernel(out, upload(x), upload(pos), upload(cam))
-            np.testing.assert_allclose(np.frombuffer(out.read(), "f").reshape(-1, 256), expected, atol=1e-6, rtol=1e-6)
+            kernel(upload(x), upload(tiles(weight)), upload(bias), out, upload(pos), upload(cam))
+            np.testing.assert_array_equal(np.frombuffer(out.read(), "f").reshape(-1, n), expected)
 
 
 def test_fused_source():

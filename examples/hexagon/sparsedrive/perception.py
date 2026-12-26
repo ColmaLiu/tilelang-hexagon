@@ -5,10 +5,9 @@ import numpy as np
 from .attention_io import project_heads, merge_tiles, normalized_merge
 from .attention_rows import attention_tiles
 from .refinement import predict_branch, box_branches
-from .dense import dense, feed_forward, tiles, anchor_part
+from .dense import dense, feed_forward, tiles, anchor_part, camera_projection
 from .line_attention import line_attention
 from .geometry import embed_rows, point_projection
-from .camera import factors
 from .projection import rows_kernel
 from .resident import Schedule, Tensor, align
 
@@ -32,16 +31,19 @@ class Layers(Schedule):
             return self.p.constants[key][0]
         return self.p.constant(key, tiles(np.asarray(self.p.params[module][name])[:n]))
 
-    def fc(self, module, x, name, *, output=None):
+    def fc(self, module, x, name, *, output=None, camera=None):
         n = self.p.params[module][name + "_weight"].shape[0]
         if name == "logits":
             n = 416 if module.startswith("head.det_head.") else 9600
         if x.cols != 256 or n not in (256, 416, 9600):
             raise ValueError("Invalid camera projection")
-        y = output or Tensor(x.rows, n)
+        y = output or Tensor(x.rows + (6 if camera else 0), n)
         w = self.packed_weight(module, name + "_weight", n)
         b = self.p.weight(module, name + "_bias")
-        self.call((dense, 256, n), 3, x, w, b, y, y.rows)
+        if camera:
+            self.call((camera_projection, x.rows), 3, x, w, b, y, *camera)
+        else:
+            self.call((dense, 256, n), 3, x, w, b, y, y.rows)
         return y
 
     def norm(self, module, x, name=""):
@@ -287,7 +289,6 @@ class Perception(Layers):
         return self.finish()
 
     def deform(self, module, x, anchor, pos, *, initial=False):
-        r = x.rows
         cam = self.embedding(self.p.camera, module)
         if initial:
             fixed = self.p.initial.results
@@ -295,9 +296,7 @@ class Perception(Layers):
             self.fc(module, cam, "logits", output=fixed["camera"])
         else:
             points = self.points(module, x, anchor)
-            base = Tensor(r + 6, 256)
-            self.call((factors, r), 0, base, x, pos, cam)
-            logits = self.fc(module, base, "logits")
+            logits = self.fc(module, x, "logits", camera=(pos, cam))
         aggregate = self.sample(points, logits, self.p.weight(module, "logits_bias"))
         if self.debug:
             self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})

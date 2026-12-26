@@ -16,20 +16,39 @@ def tiles(weight):
     return np.ascontiguousarray(weight.reshape(n // 32, 32, k // 32, 16, 2).transpose(0, 2, 3, 1, 4)).reshape(n, k)
 
 
-def dense(k, n, workers):
+def camera_projection(queries, workers):
+    if queries not in (900, 100):
+        raise ValueError("Expected box or line queries")
+    return dense(256, 416 if queries == 900 else 9600, workers, queries=queries)
+
+
+def dense(k, n, workers, *, queries=0):
     m = 64
     width = 960 if n == 9600 else n
     if k % 32 or n % 32 or k * width > 1024 * 512:
         raise ValueError("Unsupported weight panel")
 
-    @T.prim_func
-    def packed(
-        x: T.Tensor((1,), "float32"),
-        w: T.Tensor((n * k,), "float16"),
-        bias: T.Tensor((n,), "float32"),
-        y: T.Tensor((1,), "float32"),
-        rows: T.int32,
-    ):
+    if queries and (k != 256 or (queries, n) not in ((900, 416), (100, 9600))):
+        raise ValueError("Invalid camera projection shape")
+    reuse = queries and width < n and queries + 6 <= m * workers
+
+    @T.macro
+    def camera_tile(a, x, pos, cam, base):
+        T.evaluate(
+            T.call_extern(
+                "void",
+                f"sd_camera_input<{queries}>",
+                a.access_ptr("w"),
+                x.access_ptr("r"),
+                pos.access_ptr("r"),
+                cam.access_ptr("r"),
+                base,
+                m,
+            )
+        )
+
+    @T.macro
+    def run(x, w, bias, y, rows, pos, cam):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.import_source(SOURCE)
             T.annotate_dma_only(w)
@@ -38,6 +57,10 @@ def dense(k, n, workers):
             a = T.alloc_shared((m, k), "float16")
             c = T.alloc_shared((m, width), "float16")
             T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True), c: make_hmx_output_layout(c)})
+            # All map inputs fit in one tile per worker. Keep them across weight panels.
+            if reuse:  # noqa: SIM102 - compile-time specialization before the worker guard
+                if wk * m < rows:
+                    camera_tile(a, x, pos, cam, wk * m)
             for j in T.serial(n // width):
                 if wk == 0:
                     T.dma_copy(w[j * width * k : (j + 1) * width * k], panel)
@@ -46,7 +69,11 @@ def dense(k, n, workers):
                 for i in T.serial(T.ceildiv(rows, m * workers)):
                     base = (i * workers + wk) * m
                     if base < rows:
-                        T.evaluate(T.call_extern("void", f"sd_load<{k}>", a.access_ptr("w"), x.access_ptr("r"), base, rows, m))
+                        if not reuse:
+                            if queries:
+                                camera_tile(a, x, pos, cam, base)
+                            else:
+                                T.evaluate(T.call_extern("void", f"sd_load<{k}>", a.access_ptr("w"), x.access_ptr("r"), base, rows, m))
                         T.gemm(a, b, c, transpose_B=True, clear_accum=True)
                         T.evaluate(
                             T.call_extern(
@@ -66,6 +93,31 @@ def dense(k, n, workers):
                         )
                 if width < n:
                     T.sync_grid()
+
+    if queries:
+
+        @T.prim_func
+        def combined(
+            x: T.Tensor((queries, 256), "float32"),
+            w: T.Tensor((n * k,), "float16"),
+            bias: T.Tensor((n,), "float32"),
+            y: T.Tensor((queries + 6, n), "float32"),
+            pos: T.Tensor((queries, 256), "float32"),
+            cam: T.Tensor((6, 256), "float32"),
+        ):
+            run(x, w, bias, y, queries + 6, pos, cam)
+
+        return combined
+
+    @T.prim_func
+    def packed(
+        x: T.Tensor((1,), "float32"),
+        w: T.Tensor((n * k,), "float16"),
+        bias: T.Tensor((n,), "float32"),
+        y: T.Tensor((1,), "float32"),
+        rows: T.int32,
+    ):
+        run(x, w, bias, y, rows, x, x)
 
     return packed
 
