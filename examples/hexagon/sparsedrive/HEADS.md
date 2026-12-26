@@ -1,0 +1,65 @@
+# SparseDrive heads
+
+Use the prepared stage 2 checkpoint with its `tilelang_weights` dictionary.
+Follow the [encoder setup](IMAGE.md) for the convolution weights and ranges.
+Keep one Session and one runner alive for a stream, in frame order.
+The example uses four workers per cDSP on the dual board.
+For a single cDSP set `dual = False` and use four workers on v73 or six on v79.
+
+```python
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from tilelang.hexagon.runtime.session import Session
+from sparsedrive.device import Heads
+from sparsedrive.image_conv import quant_range
+from sparsedrive.image_packed import PackedEncoder, packed_kernels
+from sparsedrive.runner import Runner
+
+weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
+ranges = json.loads(Path(os.environ["RANGES"]).read_text())
+q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
+dual, workers = True, 4
+options = dict(processes=2, domains=[3, 4]) if dual else {}
+precision = dict(direct=True, byte=True, rgb8=True)
+image = packed_kernels(**precision)
+heads = Heads(weights, workers, quantization=q)
+with Session(image + heads.program.lower(), **options) as session:
+    encoder = PackedEncoder(session, os.environ["WEIGHTS"], ranges, dual=dual, **precision)
+    runner = Runner(heads.bind(session, index=len(image), encoder=encoder))
+    for frame in frames:
+        result = runner.run(frame)
+        print(result.outputs["final_planning"], result.milliseconds)
+```
+
+Each frame supplies normalized FP32 RGB `img` shaped (1, 6, 3, 256, 704),
+FP32 `projection_mat` shaped (1, 6, 4, 4), a timestamp in seconds,
+a three-element route command `gt_ego_fut_cmd` and a one-element list
+`img_metas` containing `T_global` and `T_global_inv` as 4 by 4 matrices.
+Keep timestamps and transforms at source precision until computing the
+time and pose differences. Call `runner.reset()` to start a new stream.
+
+For saved features omit the encoder, bind with index zero and use
+`runner.run(frame, pyramid=features)`. Supply a contiguous (89760, 256)
+camera-major array, P2 through P5 in order within each camera. Use UINT8
+with the exact encoder scales and zero points, or FP16 with `quantization=None`.
+The checked CPU path uses `Runner(FloatHeads(model))` with an initialized
+upstream model in inference mode.
+
+The batch runs six detection and map refinements, motion and planning,
+and decoding. On two cDSPs each refinement pairs independent schedules.
+They publish their outputs before joint prediction. Both generations of
+tracking and motion state remain resident. The runner swaps them only
+after decoding and optional checks succeed. Each item has a 40 ms budget.
+This guard cannot interrupt a running DSP call.
+
+`result.milliseconds["device"]` spans the batch on the device.
+`heads.times` breaks this interval down by item in milliseconds.
+`result.milliseconds["total"]` includes host packing, metadata, transfers,
+unpacking and the state swap. It excludes input preprocessing, setup and
+optional checks. Enable `intermediates=True` in `Heads` for all refinement
+outputs during golden comparisons.
