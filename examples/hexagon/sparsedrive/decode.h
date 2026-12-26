@@ -190,7 +190,8 @@ static inline void sd_decode(float *y, const float *a, const float *b,
       float raw[18];
       for (int i = 0; i < 18; i++) {
         raw[i] = a[i] - (i / 6 == cmd && (mask & (1 << (i % 6))) ? 999.f : 0.f);
-        out[i] = sd_sigmoid(raw[i]);
+        // Avoid an out-of-range expf after the collision penalty.
+        out[i] = raw[i] < -89.f ? 0.f : sd_sigmoid(raw[i]);
       }
       int best = 6 * cmd + sd_argmax(raw + 6 * cmd, 6);
       __builtin_memcpy(out + 18, b + 12 * best, 48);

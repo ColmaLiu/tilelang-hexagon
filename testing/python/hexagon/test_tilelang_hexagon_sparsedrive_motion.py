@@ -108,3 +108,30 @@ def test_joint_device():
         for i in (0, 3):
             with np.load(Path(os.environ["TL_SD_GOLDEN"]) / f"{i:03}.npz") as g:
                 frozen(b, g, i)
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_collision_penalty():
+    logits = np.linspace(-2, 2, 18, dtype="f")
+    paths = np.arange(18 * 12, dtype="f").reshape(18, 12)
+    flags = np.zeros((900, 6), "f")
+    pose = np.zeros(32, "f")
+    pose[20] = 1
+    with Session([(decoding_rows(4), [0])]) as s:
+
+        def upload(x):
+            b = s.buffer(x.nbytes)
+            b.write(x)
+            return b
+
+        y = s.buffer(128)
+        scores = upload(logits)
+        for collisions in (1, 6):
+            flags[0, -collisions:] = 1
+            s.kernels[0](y, scores, upload(paths), upload(flags), upload(pose), scores, DECODE.index("Choose"), 1, 30, 0, 0, 1)
+            actual = np.frombuffer(y.read(120), "f")
+            expected = 1 / (1 + np.exp(-logits))
+            if collisions == 1:
+                expected[5] = 0
+            np.testing.assert_allclose(actual[:18], expected, atol=1.0e-5)
+            np.testing.assert_array_equal(actual[18:], paths[np.argmax(expected[:6])])
