@@ -32,7 +32,9 @@ def training_views(directory):
 
 
 @torch.inference_mode()
-def activations(weights, rgb):
+def activations(weights, rgb, *, endpoints=False):
+    if endpoints:
+        yield "rgb", rgb
     features = {"rgb": rgb}
     layers = list(image_graph())
     for index, l in enumerate(layers):
@@ -48,16 +50,16 @@ def activations(weights, rgb):
         if l.name == "stem":
             features["pool"] = F.max_pool2d(y, 3, 2, 1)
             yield "pool", features["pool"]
-        elif not l.name.startswith("p"):
+        elif endpoints or not l.name.startswith("p"):
             yield l.name, y
         future = {name for later in layers[index + 1 :] for name in (later.source, later.add)}
         features = {key: v for key, v in features.items() if key in future}
 
 
-def calibrate(weights, views):
+def calibrate(weights, views, *, endpoints=False):
     ranges = {}
     for rgb in views:
-        for key, tensor in activations(weights, rgb):
+        for key, tensor in activations(weights, rgb, endpoints=endpoints):
             lo, hi = ranges.get(key, (0.0, 0.0))
             lower, upper = torch.aminmax(tensor)
             if not np.isfinite([float(lower), float(upper)]).all():
@@ -85,11 +87,11 @@ def clip_histogram(histogram, low, high):
     return best
 
 
-def clipped_ranges(weights, views, ranges):
+def clipped_ranges(weights, views, ranges, *, endpoints=False):
     """Second pass on the same training split. Stream one activation at a time."""
     counts = {name: np.zeros(4096, np.float64) for name in ranges}
     for rgb in views:
-        for name, values in activations(weights, rgb):
+        for name, values in activations(weights, rgb, endpoints=endpoints):
             counts[name] += torch.histc(values, len(counts[name]), *ranges[name]).numpy()
     return {name: clip_histogram(hist, *ranges[name]) for name, hist in counts.items()}
 
@@ -100,9 +102,10 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--clip", action="store_true", help="Use a second training pass to fit histogram clipping ranges")
+    parser.add_argument("--endpoints", action="store_true", help="Include RGB and the four pyramid outputs for byte I/O")
     args = parser.parse_args()
     torch.set_num_threads(1)
-    result = calibrate(args.weights, training_views(args.directory))
+    result = calibrate(args.weights, training_views(args.directory), endpoints=args.endpoints)
     if args.clip:
-        result = clipped_ranges(args.weights, training_views(args.directory), result)
+        result = clipped_ranges(args.weights, training_views(args.directory), result, endpoints=args.endpoints)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
