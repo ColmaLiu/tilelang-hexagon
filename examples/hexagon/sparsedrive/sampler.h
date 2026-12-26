@@ -11,7 +11,7 @@ struct SdVisible {
 };
 
 // Deinterleave the XYZ triples. Lane i holds point (11*i)%32.
-TL_HEXAGON_IEEE_ARITHMETIC static inline void
+TL_HEXAGON_IEEE_ARITHMETIC static inline uint32_t
 sd_screen(const float *pt, const float *m, float guard, float *out) {
   alignas(128) static constexpr int groups[32] = {
       0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
@@ -54,11 +54,26 @@ sd_screen(const float *pt, const float *m, float guard, float *out) {
   auto accepted = Q6_Q_vcmp_gt_VsfVsf(margin, tol);
   auto rejected =
       Q6_Q_vcmp_gt_VsfVsf(Q6_V_vxor_VV(margin, Q6_V_vsplat_R(0x80000000)), tol);
+  // One bit per candidate. Preserve the old lane order, including
+  // uncertain projections that still need the scalar check.
+  alignas(128) static constexpr uint32_t laneBits[32] = {
+      1U,          2U,         4U,        8U,         16U,        32U,
+      64U,         128U,       256U,      512U,       1024U,      2048U,
+      4096U,       8192U,      16384U,    32768U,     65536U,     131072U,
+      262144U,     524288U,    1048576U,  2097152U,   4194304U,   8388608U,
+      16777216U,   33554432U,  67108864U, 134217728U, 268435456U, 536870912U,
+      1073741824U, 2147483648U};
+  auto bit = Q6_V_vmux_QVV(rejected, Q6_V_vzero(),
+                           *reinterpret_cast<const HVX_Vector *>(laneBits));
+#pragma clang loop unroll(full)
+  for (int d = 64; d >= 4; d /= 2)
+    bit = Q6_V_vor_VV(bit, Q6_V_vror_VR(bit, d));
   tmp[0] =
       Q6_V_vmux_QVV(accepted, tl_hvx_splat_f(1),
                     Q6_V_vmux_QVV(rejected, tl_hvx_splat_f(-1), Q6_V_vzero()));
   tmp[1] = tl_hvx_mul_sf(tl_hvx_mul_sf(px, recip), tl_hvx_splat_f(1.f / 704));
   tmp[2] = tl_hvx_mul_sf(tl_hvx_mul_sf(py, recip), tl_hvx_splat_f(1.f / 256));
+  return Q6_R_vextract_VR(bit, 0);
 }
 
 static inline void sd_visible(int32_t *data, const float *xyz,
@@ -100,11 +115,12 @@ static inline void sd_visible(int32_t *data, const float *xyz,
     int j = 0;
     for (; j + 32 <= count * p; j += 32) {
       alignas(128) float tmp[96];
-      sd_screen(base + j * 3, m, guard, tmp);
-      for (int i = 0; i < 32; i++) {
+      auto keep = sd_screen(base + j * 3, m, guard, tmp);
+      while (keep) {
+        int i = __builtin_ctz(keep);
+        keep &= keep - 1;
         int index = j + ((11 * i) & 31);
-        if (tmp[i] < 0)
-          continue;
+
         float u = tmp[32 + i], v = tmp[64 + i];
         if (tmp[i] > 0 && u > 0 && u < 1 && v > 0 && v < 1)
           append(index, u, v);
@@ -166,7 +182,7 @@ static inline void sd_assign(int32_t *jobs, const int32_t *points, int n,
   jobs[1023] = size;
 }
 
-struct SdSample {
+struct alignas(16) SdSample {
   uint16_t prev, pixel, point, row;
   uint16_t coeff[4];
 };
@@ -180,7 +196,6 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
   const int nx = w / 11;
   auto hits =
       reinterpret_cast<const HVX_Vector *>(data + 32) + 3 * (offset / 32);
-  auto taps = static_cast<SdSample *>(scratch);
   auto packed = static_cast<HVX_Vector *>(scratch);
   // 16 by 16 bins at P2. One-based links leave zero for an empty bin.
   int heads[256] = {};
@@ -222,6 +237,19 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
         Q6_V_vand_VV(row, Q6_V_vsplat_R(3)),
         Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VwVw(by, my), Q6_V_vsplat_R(-1), zero));
     auto pixel = Q6_Vw_vadd_VwVw(hrem, Q6_Vw_vmpyi_VwRh(vrem, 0x000c000c));
+    // Link the live lanes on the stack before the vector store. Scalar
+    // reads of the previous records from VTCM are expensive on both DSPs.
+    alignas(128) int indices[32];
+    *reinterpret_cast<HVX_Vector *>(indices) = key;
+    int live = valid - i;
+    if (live > 32)
+      live = 32;
+    for (int q = 0; q < live; ++q) {
+      int idx = indices[q];
+      indices[q] = heads[idx];
+      heads[idx] = i + q + 1;
+    }
+    key = *reinterpret_cast<const HVX_Vector *>(indices);
     auto pos = Q6_V_vor_VV(key, Q6_Vw_vasl_VwR(pixel, 16));
     auto a = Q6_W_vshuff_VVR(hits[2], pos, -4);
     auto c = Q6_W_vshuff_VVR(bot, top, -4);
@@ -233,12 +261,6 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
     packed[3] = Q6_V_hi_W(hi);
     packed += 4;
     hits += 3;
-  }
-  // Only link the live records. Vector padding never becomes a sample.
-  for (int i = 0; i < valid; i++) {
-    int k = taps[i].prev;
-    taps[i].prev = heads[k];
-    heads[k] = i + 1;
   }
   int size = 0;
   for (int y = 0; y < h; y += 4)
@@ -297,9 +319,9 @@ sd_stage(void *dest, int32_t *points, const float *weight, int n, int capacity,
 // Camera logits contribute exp(C - max(C)) separately for each point,
 // level and group. The softmax denominator uses the sum over all cameras.
 // Bias was already included once in each of the two affine projections.
-static inline void sd_camera_table(void *memory, const float *logits,
-                                   const float *bias, int rows, int p, int id,
-                                   int workers) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_camera_table(void *memory, const float *logits, const float *bias, int rows,
+                int p, int id, int workers) {
   auto table = static_cast<HVX_Vector *>(memory);
   auto camera = reinterpret_cast<const HVX_Vector *>(logits) + rows * p;
   auto b = reinterpret_cast<const HVX_Vector *>(bias);
@@ -343,10 +365,10 @@ sd_pack_terms(HVX_Vector *dst, const HVX_Vector *src, int p) {
   }
 }
 
-static inline void sd_factors_for_samples(void *dest, const void *memory,
-                                          void *scratch, const float *logits,
-                                          int first, int count, int p, int id,
-                                          int workers) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_factors_for_samples(void *dest, const void *memory, void *scratch,
+                       const float *logits, int first, int count, int p, int id,
+                       int workers) {
   auto table = static_cast<const HVX_Vector *>(memory);
   auto q = static_cast<HVX_Vector *>(scratch);
   auto dst = static_cast<HVX_Vector *>(dest);
@@ -412,7 +434,16 @@ sd_apply(float *partial, const void *tile, const void *scratch,
     if (ahead)
       prefetch();
     int local = entry - 1;
-    auto a = taps[local];
+    // Keep both halves in scalar register pairs. Without this constraint
+    // Clang extracts the fields with eight separate halfword loads from
+    // VTCM instead of issuing two doubleword loads together.
+    uint64_t u, v;
+    __builtin_memcpy(&u, taps + local, 8);
+    __builtin_memcpy(&v, taps[local].coeff, 8);
+    asm volatile("" : "+r"(u), "+r"(v));
+    SdSample a;
+    __builtin_memcpy(&a, &u, 8);
+    __builtin_memcpy(a.coeff, &v, 8);
     entry = a.prev;
     auto pix = static_cast<const HVX_Vector *>(tile) + 4 * a.pixel;
     if (row != a.row) {
