@@ -80,6 +80,30 @@ FP16 approximation of the exponential. They sum the mass in FP32.
 The ten-key motion branch uses FP32 exponentials. The approximation
 changes outputs, so compare complete sequences with their own feedback.
 
+## Timing the paired refinements
+
+The two-round grouping assumes the six-camera rig has at most two
+overlapping views per point. On the SA8650P with four workers per cDSP,
+the longest batch item across 81 mini validation frames was 20.28 ms.
+These timings do not establish deployment accuracy.
+With every point visible to two cameras there are 240,000 map samples
+and 93,600 object samples per round. Isolated sampler peaks were 11.453 ms
+for map and 5.872 ms for detection, rounded up.
+
+We also timed both complete refinements on the two cDSPs, including
+the other kernels. We kept the byte pyramid, weights and computed logits
+and substituted points and camera matrices at the samplers. The peak
+was 24.25 ms using calibrated overlap regions and 26.69 ms using synthetic
+views with camera pairs varying by point. Each case had two warm-ups
+and seven repeats. Peaks include warm-ups. These measurements used
+Hexagon SDK 6.6.0.0, Tools 19.0.07 and performance mode with TURBO_L3
+core and bus requests.
+
+Check the grouping again for a different rig, power mode or system
+load. For wider overlap, time one refinement per call first. In a
+six-view stress test a single map sampler took up to 26.96 ms, enough
+for two rounds to exceed the Session limit.
+
 ## Golden tests
 
 Run the opt-in device suites separately. The image tests take one frame
