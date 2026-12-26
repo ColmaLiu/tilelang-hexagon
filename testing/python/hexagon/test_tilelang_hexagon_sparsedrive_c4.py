@@ -119,7 +119,9 @@ def test_padded_stage_geometry(level):
         assert not unpack(tiles, h, 24, 256)[:, :, 22:].any()
 
 
-def test_camera_offsets():
+@pytest.mark.parametrize("byte", [False, True])
+@pytest.mark.parametrize("rgb8", [False, True])
+def test_camera_offsets(byte, rgb8):
     from sparsedrive.image_packed import PackedEncoder
     from sparsedrive.image import PIXELS, STARTS
     from sparsedrive.image_pyramid import lateral_size
@@ -134,12 +136,16 @@ def test_camera_offsets():
 
     encoder = PackedEncoder.__new__(PackedEncoder)
     encoder.dual = True
+    encoder.pixel_bytes = 256 if byte else 512
+    encoder.rgb8 = rgb8
+    encoder.exact_stem = False
+    encoder.rgb_bytes = 256 * 704 * 3 * (1 if rgb8 else 2)
     encoder.fn = range(9)
     encoder.stem = ()
     encoder.res = encoder.pyr = {i: () for i in range(2, 6)}
-    encoder.rgb = Buffer(6 * 256 * 704 * 3 * 2)
-    encoder.arena = Buffer(6 * PIXELS * 512)
-    encoder.q = {name: (1.0, 0) for name in ("pool", "l2", "l3", "l4", "l5")}
+    encoder.rgb = Buffer(6 * encoder.rgb_bytes)
+    encoder.arena = Buffer(6 * PIXELS * encoder.pixel_bytes)
+    encoder.q = {name: (1.0, 0) for name in ("rgb", "pool", "l2", "l3", "l4", "l5")}
     encoder.backbone = {i: Buffer(6 * lateral_size(i) * (1 << (i - 2))) for i in range(2, 6)}
     encoder.scratch = [(Buffer(lateral_size(2)), Buffer(lateral_size(3))) for _ in range(2)]
     for first in range(3):
@@ -148,12 +154,16 @@ def test_camera_offsets():
         for index, (name, ops) in enumerate(stages):
             for rank, (kernel, owner, args) in enumerate(ops):
                 assert kernel == index and owner == rank
+                if name == "stem":
+                    _, offset, size = args[0]
+                    assert size == encoder.rgb_bytes
+                    assert offset == (first + 3 * rank) * size
                 if name.startswith("p"):
                     i = int(name[1]) - 2
                     buffer, offset, size = args[-2]
                     assert buffer is encoder.arena
-                    assert offset == ((first + 3 * rank) * PIXELS + STARTS[i]) * 512
-                    assert size == np.prod(LEVELS[i]) * 512
+                    assert offset == ((first + 3 * rank) * PIXELS + STARTS[i]) * (256 if byte else 512)
+                    assert size == np.prod(LEVELS[i]) * (256 if byte else 512)
                     assert args[1][0] is not args[-3][0]
     with pytest.raises(ValueError):
         encoder.stages(3)

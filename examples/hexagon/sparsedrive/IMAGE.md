@@ -1,0 +1,86 @@
+# SparseDrive image encoder
+
+Use the original stage 2 training checkpoint. The conversion folds batch
+normalization in FP32 and writes one NumPy archive per convolution. Keep
+the exported weights and calibration files outside the repository.
+
+```bash
+export PYTHONPATH="$PWD/examples/hexagon:$PYTHONPATH"
+python -m sparsedrive.image "$CHECKPOINT" "$WEIGHTS"
+python -m sparsedrive.image_calibrate "$WEIGHTS" "$CALIBRATION" "$RANGES" --clip --endpoints
+```
+
+Calibration expects one normalized six-camera frame from each of the eight
+mini-train scenes. Name each little-endian FP32 array
+`cal_SSSS_C.raw`, with a four-digit scene and a camera number from 0 to 5.
+Each array is 256 by 704 by 3 in row-major RGB order. Use `--clip` for a
+second pass fitting activation ranges to training histograms. Add
+`--endpoints` to include the RGB input and each pyramid output.
+
+## Packed INT8 encoder
+
+Set up a Hexagon Session environment for the target. Select two processes
+on domains 3 and 4 only on a board with two cDSPs. The example assumes
+`images` is normalized FP32 input shaped (1, 6, 3, 256, 704). All convolutions use
+signed weights and unsigned activations with INT32 accumulation. The
+accelerator converts each result to bytes. Shortcut sums keep two signed
+contributions until the final rounding step.
+
+```python
+import json
+import os
+from pathlib import Path
+from tilelang.hexagon.runtime.session import Session
+from sparsedrive.image_stem8 import pack_rgb8
+from sparsedrive.image_packed import PackedEncoder, packed_kernels
+
+dual = False
+options = dict(processes=2, domains=[3, 4]) if dual else {}
+ranges = json.loads(Path(os.environ["RANGES"]).read_text())
+precision = dict(direct=True, byte=True, rgb8=True)
+with Session(packed_kernels(**precision), **options) as session:
+    encoder = PackedEncoder(session, os.environ["WEIGHTS"], ranges, dual=dual, **precision)
+    encoder.rgb.write(pack_rgb8(images, encoder.q))
+    timings = encoder.run()
+    # Consume encoder.arena in this Session before writing the next frame.
+```
+
+To share the Session, append the encoder kernels to a larger list and
+pass their starting index to `PackedEncoder` as `start`. The default handoff
+synchronizes every mapping for consumers using cached loads. Use
+`dma_consumers=True` only if all reads of the output use DMA. The returned
+times are device agent milliseconds. Set `profile=True` to measure stages
+separately, with the extra submissions that entails.
+
+The UINT8 or FP16 arena has 89,760 rows of 256 channels. Each of six cameras
+occupies 14,960 rows in the order front, front right, front left, back,
+back left, back right. The four row-major scales P2 through P5 start at
+rows 0, 11,264, 14,080 and 14,784 within each camera. Their heights and
+widths are (64, 176), (32, 88), (16, 44) and (8, 22). No pixel padding
+appears in the arena.
+
+For UINT8, `encoder.quantization` has two FP32 rows with one column per
+level. Decode each channel as `(code - zero) * scale` with scales in row
+zero and zero points in row one. Missing pixels contribute real zero.
+Set `byte=False` to produce FP16 features from the last INT32 convolution
+of each level. To use an FP16 stem set `rgb8=False` and upload
+`image_encoder.pack_rgb(images)`. For an INT32 reference conversion in
+the backbone, set both `direct` and `byte` to false.
+
+## Accuracy checks and fallback
+
+Packed INT8 has measurable drift from float. Agreement with integer CPU
+convolutions checks implementation correctness. Use `compare_features` to
+measure float drift separately and evaluate task metrics with the full
+temporal pipeline. Mini data alone cannot establish deployment accuracy.
+
+For the FP16 path use `image_conv.image_kernels(arch, fused=True)`, bind
+`image_encoder.ImageEncoder(session, index, weights, dual=dual)`, write
+`image_encoder.pack_rgb(images)` and call `image_pipeline.pipeline_frame(encoder)`. For
+INT8 smoothing alone, build with `integer=True, smoothing_only=True` and
+also pass `ranges` to the constructor. Both paths use the same arena.
+
+Set `TL_HEXAGON_DEVICE_TEST=1`, `TL_SD_GOLDEN` to a reference frame NPZ,
+`TL_SD_WEIGHTS` to the folded directory and `TL_SD_RANGES` to the calibration
+JSON to enable device checks in the SparseDrive image tests. The packed
+tests compare the front view with independent NCHW CPU convolutions.

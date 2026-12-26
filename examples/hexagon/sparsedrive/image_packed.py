@@ -1,4 +1,4 @@
-"""A complete image view in nine kernels, from normalized RGB to the FP16 arena."""
+"""A complete image view in nine kernels, from normalized RGB to FP16 or UINT8 features."""
 
 from math import prod
 from pathlib import Path
@@ -7,23 +7,33 @@ import numpy as np
 
 from tilelang.hexagon.runtime.sequence import Copy
 from .fused_stem import fused_stem
+from .image_stem8 import stem8, stem_parameters
 from .image import LEVELS, PIXELS, STARTS, ARENA_SHAPE, level_view
 from .image_conv import pack_weights, quant_range
 from .image_pyramid import lateral_size, pyramid, pyramid_parameters
-from .image_residual import DEPTH, parameters, residual, unpack
+from .image_residual import DEPTH, geometry, parameters, residual, unpack
 
 
-def packed_kernels():
-    kernels = [(fused_stem(True, packed=True), [3])]
-    kernels.extend((residual(level), [3]) for level in range(2, 6))
-    kernels.extend((pyramid(level), [4, 5]) for level in range(5, 1, -1))
+def packed_kernels(*, direct=False, byte=False, rgb8=False):
+    direct = direct or byte
+    kernels = [(stem8(), [2])] if rgb8 else [(fused_stem(True, packed=True), [3])]
+    kernels.extend((residual(level, direct), [3]) for level in range(2, 6))
+    kernels.extend((pyramid(level, direct, byte), [4, 5]) for level in range(5, 1, -1))
     return kernels
 
 
 class PackedEncoder:
-    """FP16 RGB and stem, INT8 bottlenecks and pyramid, FP16 head inputs."""
+    """INT8 bottlenecks and pyramid with independent input and output precision."""
 
-    def __init__(self, session, weights, ranges, *, start=0, dual=False):
+    def __init__(self, session, weights, ranges, *, start=0, dual=False, direct=False, byte=False, rgb8=False, exact_stem=False):
+        if exact_stem and not rgb8:
+            raise ValueError("The integer stem reference requires rgb8")
+        self.rgb8 = rgb8
+        self.exact_stem = exact_stem
+        self.rgb_bytes = 256 * 704 * 3 * (1 if rgb8 else 2)
+        direct = direct or byte
+        self.byte = byte
+        self.pixel_bytes = 256 if byte else 512
         if dual and tuple(session.domains) != (3, 4):
             raise ValueError("Expected domains 3 and 4 for two cDSPs")
         self.session = session
@@ -31,9 +41,17 @@ class PackedEncoder:
         self.fn = session.kernels[start : start + 9]
         if len(self.fn) != 9:
             raise ValueError("Expected the nine packed kernels")
+        if self.fn[0].plans[0].nbytes != self.rgb_bytes:
+            raise ValueError("Wrong stem input type")
+        if self.fn[1].plans[2].nbytes != geometry(2, direct)[-1] * DEPTH[0]:
+            raise ValueError("Wrong bottleneck parameters")
         self.q = {key: quant_range(*value) for key, value in ranges.items()}
         if self.q["pool"][1]:
             raise ValueError("Pool input must have zero point zero")
+
+        self.quantization = np.array([self.q[f"p{i}"] for i in range(2, 6)], dtype="<f4").T.copy() if byte else None
+        if self.fn[-1].plans[5].nbytes != self.pixel_bytes * prod(LEVELS[0]):
+            raise ValueError("Wrong pyramid output type")
 
         def bind(data):
             size = sum(item.nbytes for item in data)
@@ -48,16 +66,19 @@ class PackedEncoder:
             return tuple(pieces)
 
         with np.load(Path(weights) / "stem.npz") as f:
-            self.stem = bind(pack_weights(f["weight"], f["bias"]))
+            if rgb8:
+                self.stem = bind([stem_parameters(f["weight"], f["bias"], self.q, exact_stem)])
+            else:
+                self.stem = bind(pack_weights(f["weight"], f["bias"]))
         self.res = {}
         self.pyr = {}
         self.backbone = {}
         for level in range(2, 6):
-            self.res[level] = bind(parameters(weights, ranges, level))
-            self.pyr[level] = bind(pyramid_parameters(weights, self.q, level))
+            self.res[level] = bind(parameters(weights, ranges, level, direct))
+            self.pyr[level] = bind(pyramid_parameters(weights, self.q, level, direct, byte))
             self.backbone[level] = session.buffer(6 * lateral_size(level) * (1 << (level - 2)))
-        self.rgb = session.buffer(6 * 256 * 704 * 3 * 2)
-        self.arena = session.buffer(prod(ARENA_SHAPE) * 2)
+        self.rgb = session.buffer(6 * self.rgb_bytes)
+        self.arena = session.buffer(prod(ARENA_SHAPE) * (1 if byte else 2))
         self.scratch = []
         for rank in range(2 if dual else 1):
             # The pooled view expires before the coarsest lateral sum.
@@ -68,9 +89,12 @@ class PackedEncoder:
             raise ValueError("Expected camera 0 to 5")
         rank = camera // 3 if self.dual else 0
         scratch = self.scratch[rank]
-        rgb = self.rgb.at(camera * 256 * 704 * 3 * 2, 256 * 704 * 3 * 2)
+        rgb = self.rgb.at(camera * self.rgb_bytes, self.rgb_bytes)
         x = scratch[0].at(0, 64 * 176 * 64)
-        yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, 1.0 / self.q["pool"][0]))
+        if self.rgb8:
+            yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, self.q["rgb"][1], int(self.exact_stem)))
+        else:
+            yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, 1.0 / self.q["pool"][0]))
         features = {}
         for level in range(2, 6):
             buf = self.backbone[level]
@@ -81,7 +105,7 @@ class PackedEncoder:
         hi = scratch[0].at(0, lateral_size(6))
         for level in range(5, 1, -1):
             lo = scratch[level % 2].at(0, lateral_size(level))
-            dst = self.arena.at((camera * PIXELS + STARTS[level - 2]) * 512, prod(LEVELS[level - 2]) * 512)
+            dst = self.arena.at((camera * PIXELS + STARTS[level - 2]) * self.pixel_bytes, prod(LEVELS[level - 2]) * self.pixel_bytes)
             yield f"p{level}", (self.fn[10 - level], rank, (features[level], hi, *self.pyr[level], lo, dst, self.q[f"l{level}"][1]))
             hi = lo
 
@@ -112,9 +136,16 @@ class PackedEncoder:
         return times
 
     def features(self):
-        arena = np.frombuffer(self.arena.read(), dtype="<f2").reshape(ARENA_SHAPE)
+        arena = np.frombuffer(self.arena.read(), dtype=np.uint8 if self.byte else "<f2").reshape(ARENA_SHAPE)
         for level in range(2, 6):
-            yield f"p{level}", level_view(arena, level)
+            if self.byte:
+                start = STARTS[level - 2]
+                h, w = LEVELS[level - 2]
+                scale, zero = self.quantization[:, level - 2]
+                pixels = arena.reshape(6, PIXELS, 256)[:, start : start + h * w].reshape(6, h, w, 256)
+                yield f"p{level}", (pixels.astype("f") - zero) * scale
+            else:
+                yield f"p{level}", level_view(arena, level)
             scale, zero = self.q[f"c{level}"]
             raw = np.frombuffer(self.backbone[level].read(), dtype=np.uint8)
             yield f"c{level}", (unpack(raw, *LEVELS[level - 2], 256 << (level - 2)).astype("f") - zero) * scale
