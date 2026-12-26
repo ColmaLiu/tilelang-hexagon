@@ -1538,7 +1538,14 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
         # The most stages: of a process each, or of a pair.
         limit = MAX_PAIRS if placement.tensor_parallel else Session.MAX_PROCESSES * (len(set(domains)) if domains else 1)
         cost = cache(partial(lfm2_moe_stage_bytes, c, header, max_pos, members=members, expert_pool=placement.expert_pool))
-        for count in range(1, min(c.layers, limit) + 1) if processes == "auto" else [processes // members]:
+        fewest = 1
+        if placement.expert_pool is not None:
+            # A stage's layers are unrolled, and more of them take the compiler
+            # far longer. So a pool does not lower the number of processes that
+            # resident experts would need.
+            resident = lfm2_moe_stage_bytes(c, header, max_pos, range(c.layers))
+            fewest = min(c.layers, limit, -(-resident // BufferPlan.for_target(1, placement.arch).budget))
+        for count in range(fewest, min(c.layers, limit) + 1) if processes == "auto" else [processes // members]:
             empty = BufferPlan.for_target(count, placement.arch)
             cuts = ([range(a, b) for a, b in pairwise((0, *cut, c.layers))] for cut in combinations(range(1, c.layers), count - 1))
             # Report why the best cut of the most processes tried fails.

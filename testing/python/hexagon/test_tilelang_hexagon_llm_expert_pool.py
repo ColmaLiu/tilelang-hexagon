@@ -187,9 +187,9 @@ def test_30b_fits_with_a_pool(big, gb):
             stages.plan_qwen3(c, header, 4096, len(parts) - 1, 4096, target=V79, expert_pool=nbytes)
 
 
-@pytest.mark.parametrize("gb, layers", [(1, [24]), (3, [24]), (4, [13, 11])])
-def test_8b_takes_fewer_processes_with_a_pool(gb, layers):
-    """LFM2-8B-A1B needs two processes with all experts. One holds 585 of the 704 at most."""
+@pytest.mark.parametrize("gb, layers", [(1, [12, 12]), (3, [13, 11]), (4, [13, 11])])
+def test_8b_keeps_its_processes_with_a_pool(gb, layers):
+    """LFM2-8B-A1B needs two processes with all experts, and its unrolled kernels keep to two."""
     from test_tilelang_hexagon_llm_lfm2_moe_decode import _real_config
     from test_tilelang_hexagon_llm_lfm2_moe_stages import _tensors
 
@@ -198,9 +198,9 @@ def test_8b_takes_fewer_processes_with_a_pool(gb, layers):
     header = {**header, "data_offset": bundle.data_offset(reserved)}
     parts, plan = stages.plan_lfm2_moe(c, header, 4096, "auto", 4096, target=V79, expert_pool=gb * 10**9)
     assert stages.slot_limit(header) == 585 and [len(st.layers) for st in parts] == layers
-    assert max(plan.check()) <= plan.budget and sum(pool.slots for pool in plan.pools.values()) == gb * 10**9 // 5_849_088 // len(
-        layers
-    ) * len(layers)
+    assert max(plan.check()) <= plan.budget and 0 <= gb * 10**9 // 5_849_088 - sum(pool.slots for pool in plan.pools.values()) < len(layers)
+    (one,), _ = stages.plan_lfm2_moe(c, header, 4096, 1, 4096, target=V79, expert_pool=10**9)
+    assert len(one.layers) == 24
 
 
 def test_pool_sizes(big):
