@@ -3,9 +3,9 @@
 
 // Three workers prepare Q, K and V activations. A fourth brings the
 // prepacked weights into shared storage.
-static inline void sd_line_input(half *dst, const float *q, const float *pos,
-                                 const float *k, const float *kp, int keys,
-                                 int worker) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_line_input(half *dst, const float *q, const float *pos, const float *k,
+              const float *kp, int keys, int worker) {
   if (worker >= 3)
     return;
   const float *x = worker ? k : q;
@@ -15,7 +15,7 @@ static inline void sd_line_input(half *dst, const float *q, const float *pos,
     auto out = reinterpret_cast<HVX_Vector *>(dst) + worker * 512 +
                (i / 32) * 128 + (i & 31) / 2;
     for (int j = 0; j < 256; j += 32) {
-      auto read = [&](int r) -> HVX_Vector {
+      auto read = [&](int r) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         if (r >= rows)
           return Q6_V_vzero();
         auto a = tl_hvx_load<true>(x + r * 256 + j);
@@ -28,8 +28,8 @@ static inline void sd_line_input(half *dst, const float *q, const float *pos,
   }
 }
 
-static inline void sd_line_narrow(half *dst, const float *tile,
-                                  const float *bias, int head) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_line_narrow(half *dst, const float *tile, const float *bias, int head) {
   auto b = tl_hvx_load<true>(bias + head * 32);
   for (int i = 0; i < 128; i += 2) {
     auto a = tl_hvx_add_sf(tl_hvx_load<true>(tile + i * 32), b);
@@ -39,8 +39,8 @@ static inline void sd_line_narrow(half *dst, const float *tile,
   }
 }
 
-static inline void sd_line_merge(half *dst, const float *x, const float *scale,
-                                 int h) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_line_merge(half *dst, const float *x, const float *scale, int h) {
   for (int i = 0; i < 128; i += 2) {
     auto a =
         tl_hvx_mul_sf(tl_hvx_load<true>(x + i * 32), tl_hvx_splat_f(scale[i]));

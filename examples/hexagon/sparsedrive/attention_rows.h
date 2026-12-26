@@ -49,9 +49,9 @@ sd_attention_rows(half *scores, const float *bias, float *inverse,
 
 // The output projection contracts all eight heads. Narrow directly into its
 // interleaved activation layout after the FP32 division by the softmax mass.
-static inline void sd_attention_tiles(half *out, const half *term,
-                                      const float *inverse, int start,
-                                      int head) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_attention_tiles(half *out, const half *term, const float *inverse, int start,
+                   int head) {
   for (int i = 0; i < 64; i += 2) {
     auto a = tl_hvx_splat_f(inverse[i]);
     auto b = tl_hvx_splat_f(inverse[i + 1]);

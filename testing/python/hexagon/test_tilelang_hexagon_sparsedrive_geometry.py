@@ -150,3 +150,14 @@ def test_detection_refinement_source():
         assert "sd_box_inputs((&" in a[1] and "sd_box_output((&" in a[1]
         assert a[1].count("sd_prediction((&") == 2
         assert "sd_normalized_merge((&" in b[1]
+
+
+def test_half_conversion_targets():
+    import re
+
+    folder = Path(__file__).resolve().parents[3] / "examples" / "hexagon" / "sparsedrive"
+    for file in ("attention_io", "attention_rows", "dense", "ffn", "geometry", "line_attention", "linear", "normalize", "refinement"):
+        src = (folder / (file + ".h")).read_text()
+        for block in src.split("\n}"):
+            if "tl_hvx_convert_" in block:
+                assert re.search(r"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline", block), file

@@ -7,7 +7,8 @@ static inline void sd_weight(half *dst, const half *w, int col, int k) {
   __builtin_memcpy(dst, w + col * k, 64 * k * 2);
 }
 
-static inline HVX_Vector sd_half(HVX_Vector a, HVX_Vector b) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline HVX_Vector sd_half(HVX_Vector a,
+                                                            HVX_Vector b) {
   HVX_VectorPair t = Q6_W_vdeal_VVR(b, a, -4);
   return tl_hvx_convert_sf_to_hf(Q6_V_lo_W(t), Q6_V_hi_W(t));
 }
@@ -26,9 +27,9 @@ static inline float sd_center_scale(const float *x) {
 
 // The prepared tensors have padded output and reduction axes. Keep live
 // activations compact, including the short inputs of the anchor encoders.
-static inline void sd_input(half *dst, const float *src, int base, int rows,
-                            int stride, int offset, int width, int k,
-                            int flags) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_input(half *dst, const float *src, int base, int rows, int stride,
+         int offset, int width, int k, int flags) {
   for (int i = 0; i < 64; i++) {
     auto out = dst + i * k;
     int j = 0;

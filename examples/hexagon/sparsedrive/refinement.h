@@ -1,8 +1,9 @@
 #ifndef TL_SPARSEDRIVE_REFINEMENT
 #define TL_SPARSEDRIVE_REFINEMENT
 
-static inline void sd_next_layer(half *dst, const half *src,
-                                 const float *params, int layer, int norm) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_next_layer(half *dst, const half *src, const float *params, int layer,
+              int norm) {
   auto bias = params + layer * 768;
   for (int i = 0; i < 64; i += 2) {
     HVX_Vector rows[2][8];
@@ -25,14 +26,15 @@ static inline void sd_next_layer(half *dst, const half *src,
   }
 }
 
-static inline void sd_prediction(float *out, const half *src, const float *bias,
-                                 int base, int rows, int width) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_prediction(float *out, const half *src, const float *bias, int base,
+              int rows, int width) {
   for (int i = 0; i < 64 && base + i < rows; i += 2) {
     for (int j = 0; j < width; j += 32) {
       auto pair = tl_hvx_convert_hf_to_sf(reinterpret_cast<const HVX_Vector *>(
           src)[(i >> 5) * 32 + (i & 31) / 2 + j / 2]);
       auto b = tl_hvx_load<true>(bias + j);
-      auto store = [&](HVX_Vector x, int r) {
+      auto store = [&](HVX_Vector x, int r) TL_HEXAGON_IEEE_ARITHMETIC -> void {
         tl_hvx_store_bytes(out + r * width + j, tl_hvx_add_sf(x, b),
                            4 * (width - j < 32 ? width - j : 32));
       };
@@ -54,8 +56,9 @@ static inline void sd_copy_features(half *dst, const half *src) {
 
 // Geometry and quality see the embedded object. Classification sees the
 // feature alone. Both products consume interleaved pairs of half rows.
-static inline void sd_box_inputs(half *dst, half *sum, const float *x,
-                                 const float *pos, int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_box_inputs(half *dst, half *sum, const float *x, const float *pos,
+              int base) {
   for (int i = 0; i < 64; i += 2) {
     for (int j = 0; j < 256; j += 32) {
       int target = (i / 32) * 128 + (i % 32) / 2 + j / 2;
@@ -74,9 +77,10 @@ static inline void sd_box_inputs(half *dst, half *sum, const float *x,
   }
 }
 
-static inline void sd_box_output(float *out, const half *src, const float *bias,
-                                 const float *anchor, const float *scale,
-                                 const float *pose, int base) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_box_output(float *out, const half *src, const float *bias,
+              const float *anchor, const float *scale, const float *pose,
+              int base) {
   alignas(128) float values[32];
   auto b = tl_hvx_load<true>(bias);
   auto g = tl_hvx_load_bytes(scale, 11 * 4);

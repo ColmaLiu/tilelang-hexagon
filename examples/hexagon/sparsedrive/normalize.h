@@ -2,9 +2,9 @@
 #define TL_SPARSEDRIVE_NORMALIZED_MERGE
 
 // The self-attention block always consumes this normalized row next.
-static inline void sd_normalized_merge(float *out, const half *tile,
-                                       const float *params, int base,
-                                       int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_normalized_merge(float *out, const half *tile, const float *params, int base,
+                    int rows) {
   for (int i = 0; i < 64 && base + i < rows; i += 2) {
     HVX_Vector v[2][8];
     for (int j = 0; j < 8; j++) {

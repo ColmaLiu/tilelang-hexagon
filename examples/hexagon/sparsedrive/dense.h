@@ -6,8 +6,8 @@
 // One HVX register holds two rows of 32 channels in lane pairs.
 // Rounding directly into the activation layout avoids a second transpose.
 template <int K>
-static inline void sd_load(half *out, const float *input, int base, int rows,
-                           int m) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_load(half *out, const float *input, int base, int rows, int m) {
   for (int i = 0; i < m; i += 2) {
     int r = base + i;
     auto dest =
@@ -22,9 +22,9 @@ static inline void sd_load(half *out, const float *input, int base, int rows,
 }
 
 template <int N>
-static inline void sd_store(float *out, const half *tiles, const float *bias,
-                            const float *skip, int base, int rows, int m,
-                            int flags, int stride, int start) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_store(float *out, const half *tiles, const float *bias, const float *skip,
+         int base, int rows, int m, int flags, int stride, int start) {
   for (int i = 0; i < m && base + i < rows; i += 2) {
     auto src = reinterpret_cast<const HVX_Vector *>(tiles) +
                (i >> 5) * (N / 2) + (i & 31) / 2;
@@ -32,7 +32,8 @@ static inline void sd_store(float *out, const half *tiles, const float *bias,
       int pos = (i + base) * stride + j + start;
       auto pair = tl_hvx_convert_hf_to_sf(src[j / 2]);
       auto add = tl_hvx_load<true>(bias + j + start);
-      auto emit = [&](int off, HVX_Vector x) {
+      auto emit = [&](int off, HVX_Vector x)
+                      TL_HEXAGON_IEEE_ARITHMETIC -> void {
         auto y = tl_hvx_add_sf(x, add);
         if (flags & 1)
           y = Q6_Vsf_vmax_VsfVsf(y, Q6_V_vzero());

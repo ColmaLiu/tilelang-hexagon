@@ -4,14 +4,14 @@
 // The short projections start from a 3x4 camera matrix or 20 map points.
 // Pack two rows at once, zero extending the reduction axis to the tiled width.
 template <int Stride>
-static inline void sd_embed_rows(half *dst, const float *x, int base,
-                                 int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_embed_rows(half *dst, const float *x, int base, int rows) {
   constexpr int count = Stride == 16 ? 12 : 40;
   for (int i = 0; i < 64; i += 2) {
     auto out =
         reinterpret_cast<HVX_Vector *>(dst) + (i / 32) * 64 + (i % 32) / 2;
     for (int j = 0; j < 4; j++) {
-      auto read = [&](int r) -> HVX_Vector {
+      auto read = [&](int r) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         int left = count - j * 32;
         if (r >= rows || left <= 0)
           return Q6_V_vzero();
@@ -73,9 +73,9 @@ static inline void sd_project_points(float *dst, float *tile,
   }
 }
 
-static inline void sd_embed_layer(half *z, float *out, const half *tile,
-                                  const float *params, int base, int rows,
-                                  int layer) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_embed_layer(half *z, float *out, const half *tile, const float *params,
+               int base, int rows, int layer) {
   sd_anchor_layer<256>(z, out, tile, nullptr, params, base, rows, 64, layer,
                        layer);
 }

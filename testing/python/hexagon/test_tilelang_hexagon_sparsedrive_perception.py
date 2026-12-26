@@ -50,11 +50,12 @@ def test_projections():
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not os.getenv("TL_SD_PREPARED") or not os.getenv("TL_SD_GOLDEN"),
     reason="requires device, prepared weights and golden captures",
 )
-def test_perception_device():
+@pytest.mark.parametrize("fused", [False, True])
+def test_perception_device(fused):
     import torch
 
     weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-    p = Program(weights, 6 if os.getenv("DSP_ARCH") == "v79" else 4)
+    p = Program(weights, 6 if os.getenv("DSP_ARCH") == "v79" else 4, fused=fused)
     plans = [Perception(p).build(name, False) for name in ("det", "map")]
     with np.load(Path(os.environ["TL_SD_GOLDEN"]) / "000.npz") as ref, Session(p.lower()) as s:
         ex = Executor(p, plans, s)

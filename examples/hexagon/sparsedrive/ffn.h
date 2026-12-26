@@ -3,14 +3,15 @@
 
 // Normalize one row in registers, keeping centered variance and affine math
 // in FP32. Each butterfly stage halves the period of the sum.
-static inline HVX_Vector sd_horizontal(HVX_Vector v) {
+TL_HEXAGON_VECTOR_INLINE static inline HVX_Vector sd_horizontal(HVX_Vector v) {
   for (int i = 64; i >= 4; i /= 2)
     v = tl_hvx_add_sf(v, Q6_V_vror_VR(v, i));
   return v;
 }
 
 template <int N>
-static inline void sd_normalize(HVX_Vector *v, const float *g, const float *b) {
+TL_HEXAGON_VECTOR_INLINE static inline void
+sd_normalize(HVX_Vector *v, const float *g, const float *b) {
   auto sum = Q6_V_vzero();
   for (int j = 0; j < N / 32; j++)
     sum = tl_hvx_add_sf(sum, v[j]);
@@ -31,9 +32,9 @@ static inline void sd_normalize(HVX_Vector *v, const float *g, const float *b) {
 }
 
 template <int K>
-static inline void sd_ffn_inputs(half *dst, const float *x, const float *res,
-                                 const float *g, const float *b, int base,
-                                 int rows, int m) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_ffn_inputs(half *dst, const float *x, const float *res, const float *g,
+              const float *b, int base, int rows, int m) {
   for (int i = 0; i < m; i += 2) {
     HVX_Vector values[2][K / 32];
     for (int j = 0; j < 2; j++) {
@@ -54,7 +55,8 @@ static inline void sd_ffn_inputs(half *dst, const float *x, const float *res,
 }
 
 template <int N>
-static inline void sd_hidden(half *src, const float *b, int m) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void sd_hidden(half *src,
+                                                        const float *b, int m) {
   for (int i = 0; i < m / 32; i++)
     for (int j = 0; j < N; j += 32) {
       auto bias = tl_hvx_load<true>(b + j);
@@ -70,10 +72,10 @@ static inline void sd_hidden(half *src, const float *b, int m) {
     }
 }
 
-static inline void sd_residual(float *dst, const half *a, const half *skip,
-                               const float *bias, const float *id_bias,
-                               const float *gamma, const float *beta, int base,
-                               int rows, int m) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_residual(float *dst, const half *a, const half *skip, const float *bias,
+            const float *id_bias, const float *gamma, const float *beta,
+            int base, int rows, int m) {
   for (int i = 0; i < m && base + i < rows; i += 2) {
     HVX_Vector val[2][8];
     for (int j = 0; j < 8; j++) {
@@ -82,7 +84,8 @@ static inline void sd_residual(float *dst, const half *a, const half *skip,
           tl_hvx_convert_hf_to_sf(reinterpret_cast<const HVX_Vector *>(a)[off]);
       auto y = tl_hvx_convert_hf_to_sf(
           reinterpret_cast<const HVX_Vector *>(skip)[off]);
-      auto add = [&](HVX_Vector u, HVX_Vector v) {
+      auto add = [&](HVX_Vector u, HVX_Vector v)
+                     TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         return tl_hvx_add_sf(
             tl_hvx_add_sf(u, tl_hvx_load<true>(bias + j * 32)),
             tl_hvx_add_sf(v, tl_hvx_load<true>(id_bias + j * 32)));
@@ -102,13 +105,13 @@ static inline void sd_residual(float *dst, const half *a, const half *skip,
 #define TL_SPARSEDRIVE_ANCHOR
 
 template <int Width>
-static inline void sd_anchor_input(half *dst, float *scales, const float *x,
-                                   int base, int rows, int m, int start,
-                                   int size) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_anchor_input(half *dst, float *scales, const float *x, int base, int rows,
+                int m, int start, int size) {
   for (int i = 0; i < m; i += 2) {
     auto target = reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * (Width / 2) +
                   (i & 31) / 2;
-    auto read = [&](int t) -> HVX_Vector {
+    auto read = [&](int t) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
       int r = base + i + t;
       scales[i + t] = 1;
       if (r >= rows)
@@ -131,10 +134,10 @@ static inline void sd_anchor_input(half *dst, float *scales, const float *x,
 }
 
 template <int N, int Offset = -1>
-static inline void sd_anchor_layer(half *dst, float *out, const half *x,
-                                   const float *scales, const float *params,
-                                   int base, int rows, int m, int layer,
-                                   int last) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_anchor_layer(half *dst, float *out, const half *x, const float *scales,
+                const float *params, int base, int rows, int m, int layer,
+                int last) {
   const float *b = params + layer * N * 3;
   for (int i = 0; i < m; i += 2) {
     HVX_Vector values[2][N / 32];

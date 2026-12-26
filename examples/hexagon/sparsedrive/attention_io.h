@@ -11,14 +11,15 @@ static inline void sd_copy_tiles(half *dst, const half *src, int base) {
 // A decoupled attention input concatenates a feature and its embedding.
 // A joined result instead gathers one consecutive pair of lanes per head.
 template <bool Join>
-static inline void sd_attention_input(half *dst, const float *x,
-                                      const float *pos, int base, int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_attention_input(half *dst, const float *x, const float *pos, int base,
+                   int rows) {
   int stride = (rows + 63) & ~63;
   for (int i = 0; i < 64; i += 2) {
     auto target =
         reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * 256 + (i & 31) / 2;
     for (int j = 0; j < 16; j++) {
-      auto read = [&](int r) -> HVX_Vector {
+      auto read = [&](int r) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         if (r >= rows)
           return Q6_V_vzero();
         if (Join)
@@ -34,13 +35,13 @@ static inline void sd_attention_input(half *dst, const float *x,
 
 // The attention kernel consumes one register of 64 contiguous channels.
 // Combine consecutive tiles and separate the two rows in their lane pairs.
-static inline void sd_heads(half *dst, const half *x, const float *bias,
-                            int base, int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_heads(half *dst, const half *x, const float *bias, int base, int rows) {
   int stride = (rows + 63) & ~63;
   for (int h = 0; h < 8; h++) {
     auto output = reinterpret_cast<HVX_Vector *>(dst) + h * stride + base;
     for (int i = 0; i < 64; i += 2) {
-      auto narrow = [&](int j) {
+      auto narrow = [&](int j) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         auto b = tl_hvx_load<true>(bias + j * 32);
         int ix = (i >> 5) * 256 + (i & 31) / 2 + j * 16;
         auto pair = tl_hvx_convert_hf_to_sf(
@@ -56,16 +57,17 @@ static inline void sd_heads(half *dst, const half *x, const float *bias,
 }
 
 template <bool Residual>
-static inline void sd_attention_bias(half *dst, const float *bias,
-                                     const float *x, const float *pos, int base,
-                                     int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_attention_bias(half *dst, const float *bias, const float *x,
+                  const float *pos, int base, int rows) {
   for (int j = 0; j < 16; j++) {
     auto b = tl_hvx_load<true>(bias + j * 32);
     for (int i = 0; i < 64; i += 2) {
       auto p = reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * 256 +
                (i & 31) / 2 + j * 16;
       auto pair = tl_hvx_convert_hf_to_sf(*p);
-      auto add = [&](HVX_Vector v, int r) {
+      auto add = [&](HVX_Vector v, int r)
+                     TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         auto z = tl_hvx_add_sf(v, b);
         if (Residual && r < rows)
           z = tl_hvx_add_sf(
