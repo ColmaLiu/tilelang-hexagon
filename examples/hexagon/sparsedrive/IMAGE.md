@@ -17,6 +17,26 @@ Each array is 256 by 704 by 3 in row-major RGB order. Use `--clip` for a
 second pass fitting activation ranges to training histograms. Add
 `--endpoints` to include the RGB input and each pyramid output.
 
+For the direct byte path, `--balance` includes both options above and
+compensates for channel-dependent rounding errors offline. Start with the
+original folded weights. Use the new weights and ranges together.
+
+```bash
+python -m sparsedrive.image_calibrate "$WEIGHTS" "$CALIBRATION" "$BALANCED_RANGES" --balance "$BALANCED_WEIGHTS"
+export WEIGHTS="$BALANCED_WEIGHTS"
+export RANGES="$BALANCED_RANGES"
+```
+
+The converter measures channel means and peaks on the same training views.
+It scales the pooled image, the two inner activations in each bottleneck
+and the four lateral sums. A shared positive scale at all lateral levels
+commutes with addition and nearest upsampling. Each consumer divides its
+input weights by the same scale. A bias correction then accounts for the
+mean weight rounding error and the final converter rounding. The resulting
+parameters target the UINT8 stem and outputs. Retain the original parameters
+for FP16 inference. Repack the filters and refresh the sampler's four pairs
+of scales and zero points when changing calibration.
+
 ## Packed INT8 encoder
 
 Set up a Hexagon Session environment for the target. Select two processes
