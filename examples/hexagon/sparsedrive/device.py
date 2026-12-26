@@ -18,6 +18,9 @@ class Heads:
         }
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
 
+        # The row split uses the same weights, kernels and result offsets.
+        self.joint_parts = [Motion(p).build(0, 448), Motion(p).build(448, 901)] if workers == 4 else []
+
     def bind(self, session, *, index=0, encoder=None):
         p = self.program
         self.dual = tuple(session.domains) == (3, 4)
@@ -35,9 +38,12 @@ class Heads:
                 raise ValueError("Image and heads must agree on the pyramid format and scales")
             if self.dual:
                 self.control = session.buffer(session.control_bytes(max(map(len, self.image_groups()))))
-        self.ex = Executor(p, sum(self.graphs.values(), []), session, kernel_start=index, image=image)
+        graphs = sum(self.graphs.values(), [])
         if self.dual:
-            self.map_workspace = session.buffer(max(g.work_size for g in self.graphs["map"]), processes=[1])
+            graphs.extend(self.joint_parts)
+        self.ex = Executor(p, graphs, session, kernel_start=index, image=image)
+        if self.dual:
+            self.peer_workspace = session.buffer(max(g.work_size for g in self.graphs["map"] + [self.joint_parts[1]]), processes=[1])
         self.reset()
         return self
 
@@ -86,18 +92,20 @@ class Heads:
     def graph(self, name):
         return self.graphs[name][-1 if self.prev else 0]
 
-    def groups(self, name):
-        graph = self.graph(name)
-        process = int(self.dual and name == "map")
-
+    def calls(self, graph, process):
         def bind(x):
             if process and isinstance(x, Tensor) and x.pool == "work":
-                return self.map_workspace.at(x.offset, x.size)
+                return self.peer_workspace.at(x.offset, x.size)
             return self.ex.bind(x)
 
+        return [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls]
+
+    def groups(self, name):
+        graph = self.graph(name)
+        calls = self.calls(graph, int(self.dual and name == "map"))
         start = 0
         for end in graph.ends:
-            yield [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls[start:end]]
+            yield calls[start:end]
             start = end
 
     def image_groups(self):
@@ -130,9 +138,17 @@ class Heads:
             for name in ("det", "map"):
                 for group in self.groups(name):
                     yield name, group
-        for name in ("joint", "decoded"):
-            for group in self.groups(name):
-                yield name, group
+        if self.dual:
+            # Row-local motion layers use one private workspace per domain.
+            # Publish the new history before the next frame can match IDs.
+            left, right = (self.calls(g, rank) for rank, g in enumerate(self.joint_parts))
+            yield "joint", session.Independent(left, right)
+            yield "publish", session.Publish(self.ex.completed())
+        else:
+            for group in self.groups("joint"):
+                yield "joint", group
+        for group in self.groups("decoded"):
+            yield "decoded", group
 
     def submit(self, steps):
         labels, items = zip(*steps)

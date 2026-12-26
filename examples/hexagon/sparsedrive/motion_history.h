@@ -4,13 +4,14 @@
 // Rows with multiple valid keys come first. A tile of 32 queries has
 // at most 128 keys. The slot order within each row remains chronological.
 struct SdOrder {
-  int32_t past, multi, padding[30];
+  int32_t past, multi, rows, padding[29];
   int32_t row[928], begin[928], slot[3604];
 };
 
 static inline void sd_order(int32_t *index, float *tracks, const float *scores,
                             const int32_t *ids, const float *previous,
-                            const float *pose, int32_t *table) {
+                            const float *pose, int32_t *table, int first,
+                            int stop) {
   auto *order = reinterpret_cast<SdOrder *>(index);
   auto *out = reinterpret_cast<SdTrack *>(tracks);
   auto *old = reinterpret_cast<const SdTrack *>(previous);
@@ -29,8 +30,11 @@ static inline void sd_order(int32_t *index, float *tracks, const float *scores,
         if (table[h] < 0)
           table[h] = i;
       }
+  // A track may have crossed the partition since the preceding frame.
+  // Search the full previous bank, then compact only the owned rows.
+  order->rows = stop - first;
   int n = 0;
-  for (int r = 0; r < 900; r++) {
+  for (int r = first; r < stop && r < 900; r++) {
     int src = table[lookup(ids[r])];
     int length = src < 0 ? 1 : old[src].length + 1;
     out[r] = {ids[r], sd_sigmoid(sd_max(scores + 10 * r, 10)),
@@ -38,22 +42,24 @@ static inline void sd_order(int32_t *index, float *tracks, const float *scores,
     if (length > 1)
       order->row[n++] = r;
   }
-  out[900] = sd_track(900, scores, ids, old, pose);
-  if (out[900].length > 1)
-    order->row[n++] = 900;
+  if (stop == 901) {
+    out[900] = sd_track(900, scores, ids, old, pose);
+    if (out[900].length > 1)
+      order->row[n++] = 900;
+  }
   order->multi = n;
-  for (int r = 0; r <= 900; r++)
+  for (int r = first; r < stop; r++)
     if (out[r].length == 1)
       order->row[n++] = r;
   int count = 0;
-  for (int i = 0; i < 901; i++) {
+  for (int i = 0; i < order->rows; i++) {
     int r = order->row[i];
     order->begin[i] = count;
     for (int j = 4 - out[r].length; j < 4; j++)
       order->slot[count++] = 4 * r + j;
   }
-  order->begin[901] = count;
-  order->past = count - 901;
+  order->begin[order->rows] = count;
+  order->past = count - order->rows;
 }
 
 static inline void sd_queue(float *features, float *boxes, float *past,
@@ -66,7 +72,7 @@ static inline void sd_queue(float *features, float *boxes, float *past,
   float transform[17];
   __builtin_memcpy(transform, pose, 64);
   transform[16] = 0;
-  for (int i = worker; i < 901; i += workers) {
+  for (int i = worker; i < order->rows; i += workers) {
     int r = order->row[i], src = state[r].source;
     for (int j = 0; j < 4; j++) {
       int slot = 4 * r + j;
@@ -153,7 +159,7 @@ sd_query(half *dst, const float *x, const float *pos, const int32_t *index,
   for (int i = 0; i < 32; i += 2)
     for (int j = 0; j < 16; j++) {
       auto read = [&](int t) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
-        if (base + i + t >= 901)
+        if (base + i + t >= order->rows)
           return Q6_V_vzero();
         int r = order->row[base + i + t];
         return tl_hvx_load<true>((j < 8 ? x : pos) + r * 256 + (j % 8) * 32);
@@ -219,7 +225,7 @@ TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_reduce_slots(float *q, const float *k, const float *v, const int32_t *index,
                 int base) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
-  for (int i = 0; i < 32 && base + i < 901; i++) {
+  for (int i = 0; i < 32 && base + i < order->rows; i++) {
     int start = order->begin[base + i];
     int len = order->begin[base + i + 1] - start;
     int off = (start - order->begin[base]) * 512;
@@ -245,7 +251,7 @@ sd_projected(half *dst, const float *bias, const float *x, const float *pos,
       auto add = [&](HVX_Vector data, int t)
                      TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         auto z = tl_hvx_add_sf(data, b);
-        if (Residual && base + i + t < 901) {
+        if (Residual && base + i + t < order->rows) {
           int r = order->row[base + i + t];
           z = tl_hvx_add_sf(
               z, tl_hvx_load<true>((j < 8 ? x : pos) + r * 256 + (j % 8) * 32));
@@ -262,14 +268,14 @@ TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_restore(float *dst, const half *tile, const float *bias,
            const int32_t *index, int base) {
   auto *order = reinterpret_cast<const SdOrder *>(index);
-  for (int i = 0; i < 32 && base + i < 901; i += 2)
+  for (int i = 0; i < 32 && base + i < order->rows; i += 2)
     for (int j = 0; j < 8; j++) {
       auto pair = tl_hvx_convert_hf_to_sf(
           reinterpret_cast<const HVX_Vector *>(tile)[j * 16 + i / 2]);
       auto b = tl_hvx_load<true>(bias + 32 * j);
       tl_hvx_store<true>(dst + order->row[base + i] * 256 + 32 * j,
                          tl_hvx_add_sf(Q6_V_lo_W(pair), b));
-      if (base + i + 1 < 901)
+      if (base + i + 1 < order->rows)
         tl_hvx_store<true>(dst + order->row[base + i + 1] * 256 + 32 * j,
                            tl_hvx_add_sf(Q6_V_hi_W(pair), b));
     }

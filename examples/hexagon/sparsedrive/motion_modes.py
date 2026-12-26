@@ -48,6 +48,7 @@ def predict_modes(workers):
         bc: T.Tensor((64,), "float32"),
         wr: T.Tensor((64 * 256,), "float16"),
         br: T.Tensor((64,), "float32"),
+        first: T.int32,
         rows: T.int32,
         width: T.int32,
     ):
@@ -80,8 +81,8 @@ def predict_modes(workers):
                 T.dma_copy(wr, rt)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(rows, 64 * workers)):
-                base = (i * workers + worker) * 64
+            for i in T.serial(T.ceildiv(rows - first, 64 * workers)):
+                base = first + (i * workers + worker) * 64
                 if base < rows:
                     T.evaluate(
                         T.call_extern(

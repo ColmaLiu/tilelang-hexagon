@@ -130,7 +130,7 @@ def feed_forward(k, workers):
     source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
 
     @T.macro
-    def run(y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b):
+    def run(first, y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.import_source(source)
             if k == 512:
@@ -172,8 +172,8 @@ def feed_forward(k, workers):
                 T.dma_copy(identity, w2)
             T.dma_wait()
             T.sync_grid()
-            for i in T.serial(T.ceildiv(rows, m * workers)):
-                base = (i * workers + wk) * m
+            for i in T.serial(T.ceildiv(rows - first, m * workers)):
+                base = first + (i * workers + wk) * m
                 if base < rows:
                     if k == 512:
                         T.evaluate(T.call_extern("void", "sd_load<256>", sampled.access_ptr("w"), x.access_ptr("r"), base, rows, m))
@@ -249,7 +249,7 @@ def feed_forward(k, workers):
             proj: T.Tensor((256 * 256,), "float16"),
             proj_b: T.Tensor((256,), "float32"),
         ):
-            run(y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b)
+            run(0, y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b)
 
         return projected
 
@@ -267,9 +267,10 @@ def feed_forward(k, workers):
         id_bias: T.Tensor((256,), "float32"),
         post_g: T.Tensor((256,), "float32"),
         post_b: T.Tensor((256,), "float32"),
+        first: T.int32,
         rows: T.int32,
     ):
-        run(y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, identity, id_bias)
+        run(first, y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, identity, id_bias)
 
     return block
 

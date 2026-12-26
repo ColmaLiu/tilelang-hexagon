@@ -49,7 +49,7 @@ class Layers(Schedule):
     def add(self, x, y):
         return self.row("Add", Tensor(x.rows, x.cols), x, y)
 
-    def feed_forward(self, module, post, x, res=None, *, projection=None):
+    def feed_forward(self, module, post, x, res=None, *, projection=None, first=0, stop=None):
         k, h = (512, 1024) if res else (256, 512)
         out = Tensor(x.rows, 256)
         params = [self.p.weight(module, "norm_" + key) for key in ("gamma", "beta")]
@@ -61,7 +61,7 @@ class Layers(Schedule):
             bias = self.p.weight(projection, "output_bias")
             self.call((feed_forward, k), 0, out, x, res, *params, x.rows, weight, bias)
         else:
-            self.call((feed_forward, k), 0, out, x, *params, x.rows)
+            self.call((feed_forward, k), 0, out, x, *params, first, stop or x.rows)
         return out
 
     def embedding(self, x, module=None):

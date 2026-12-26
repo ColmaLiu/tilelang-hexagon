@@ -72,6 +72,8 @@ class Motion(Layers):
             boxes,
             old_hist,
             old_box,
+            self.first,
+            self.stop,
             p.pose,
         )
         pose = Tensor(2703, 256)
@@ -140,7 +142,18 @@ class Motion(Layers):
                     [self.packed_weight(module, name + "_weight", 256 if name == "after" else n), self.p.weight(module, name + "_bias")]
                 )
         self.call(
-            (small_attention, objects), 0, out, x, pos, key, key_pos, *params, self.p.weight(norm, "gamma"), self.p.weight(norm, "beta")
+            (small_attention, objects),
+            0,
+            out,
+            x,
+            pos,
+            key,
+            key_pos,
+            *params,
+            self.p.weight(norm, "gamma"),
+            self.p.weight(norm, "beta"),
+            self.first,
+            self.stop,
         )
         return out
 
@@ -167,12 +180,17 @@ class Motion(Layers):
             self.p.constant((module, name, "tiles"), weights),
             self.p.constant((module, name, "affine"), affine),
             *outputs,
-            rows,
+            0 if name == "plan" else self.first * 6,
+            rows if name == "plan" else min(self.stop, 900) * 6,
             width,
         )
         return logits, paths
 
-    def build(self):
+    def build(self, first=0, stop=901):
+        # Keep complete 64-row tiles on each cDSP up to the final tail.
+        if not (0 <= first < stop <= 901) or first % 64 or (stop != 901 and stop % 64):
+            raise ValueError("Invalid motion row interval")
+        self.first, self.stop = first, stop
         self.tag = "history"
         t = self.p.exports
         old_status, new_status = self.p.history("status", 1, 10)
@@ -197,17 +215,21 @@ class Motion(Layers):
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
             x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
-            x = self.feed_forward(layer(5), layer(6), x)
+            x = self.feed_forward(layer(5), layer(6), x, first=first, stop=stop)
         self.split()
         self.tag = "modes"
-        # Only the post-attention ego feature replaces the queued observation.
-        self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
-        both = self.add(x, pos)
+        # Only the partition with the ego row saves its feature and predicts the plan.
+        owns_ego = stop == 901
+        if owns_ego:
+            self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
+        both = self.row("Add", Tensor(901, 256), x, pos, start=first, count=stop - first)
         mod = "head.motion_plan_head.layers.21"
-        for i, name in enumerate(("motion", "plan")):
+        for i, name in enumerate(("motion", "plan") if owns_ego else ("motion",)):
             logits, paths = self.trajectories(mod, name, both, 12 if i else 24)
             self.results[f"joint.{i}.classification.0"] = logits
             self.results[f"joint.{i}.prediction.0"] = paths
+        if not owns_ego:
+            return self.finish()
         status = self.prediction(mod, "plan_status", self.op("Last", Tensor(1, 256), both), 10, norm=False)
         self.op("Append", new_status, status, status)
         self.results["joint.1.status.0"] = status

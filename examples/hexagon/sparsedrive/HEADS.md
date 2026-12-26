@@ -53,10 +53,14 @@ upstream model in inference mode.
 The batched C5 encoder shares filters across three views and submits
 all camera stages in a single item. The batch then runs six detection
 and map refinements, motion, planning and decoding. On the dual board,
-detection and map run independently
-for two refinements per call. They publish their outputs before joint
-prediction. Both generations of tracking and motion state remain resident.
-The runner swaps them only after decoding and optional checks succeed.
+detection and map run independently for two refinements per call.
+They publish their outputs before joint prediction. The first cDSP
+handles object rows 0 through 447. The second handles rows 448 through
+899 and the ego vehicle. Both match tracks against the entire previous
+frame. Each updates only its own rows. The outputs sit between the two
+resident generations of state, so one cache operation can publish the
+outputs and the new state before decoding. The runner swaps generations
+only after decoding and optional checks succeed.
 Each item has a 40 ms budget.
 This guard cannot interrupt a running DSP call.
 

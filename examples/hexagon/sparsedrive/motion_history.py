@@ -10,6 +10,7 @@ from .projection import SOURCE as LINEAR
 
 ROOT = Path(__file__).parent
 HISTORY = LINEAR + SOURCE + "".join((ROOT / f"{name}.h").read_text() for name in ("ffn", "heads", "perception", "motion", "motion_history"))
+# SdOrder starts with the past slot count, multi-slot row count and local row count.
 INDEX = 5504
 PADDED = 928
 
@@ -29,6 +30,8 @@ def update_queue(workers):
         now: T.Tensor((901, 11), "float32"),
         old_x: T.Tensor((3604, 256), "float32"),
         old_boxes: T.Tensor((3604, 11), "float32"),
+        first: T.int32,
+        stop: T.int32,
         pose: T.Tensor((32,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
@@ -46,6 +49,8 @@ def update_queue(workers):
                         previous.access_ptr("r"),
                         pose.access_ptr("r"),
                         table.access_ptr("w"),
+                        first,
+                        stop,
                     )
                 )
             T.sync_grid()
@@ -172,8 +177,8 @@ def prepare_slots(workers):
             T.sync_grid()
             for i in T.serial(T.ceildiv(901, 32 * workers)):
                 base = (i * workers + wk) * 32
-                if base < 901:
-                    count = index[960 + T.min(base + 32, 901)] - index[960 + base]
+                if base < index[2]:
+                    count = index[960 + T.min(base + 32, index[2])] - index[960 + base]
                     for j in T.serial(4):
                         if j * 32 < count:
                             offset = base * 4 + j * 32
@@ -275,7 +280,7 @@ def attend_history(workers):
             T.sync_grid()
             for i in T.serial(T.ceildiv(901, 32 * workers)):
                 base = (i * workers + worker) * 32
-                if base < 901:
+                if base < index[2]:
                     if base < index[1]:
                         T.evaluate(
                             T.call_extern(
@@ -299,7 +304,7 @@ def attend_history(workers):
                                 0,
                             )
                         )
-                        count = index[960 + T.min(base + 32, 901)] - index[960 + base]
+                        count = index[960 + T.min(base + 32, index[2])] - index[960 + base]
                         for j in T.serial(4):
                             if j * 32 < count:
                                 offset = base * 4 + j * 32

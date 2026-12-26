@@ -161,11 +161,23 @@ class Executor:
         sizes = p.sizes | {"work": work}
         if image is not None:
             del sizes["image"]
+        # Put the output region between both generations so one contiguous
+        # publication can cover the outputs and whichever state was written.
+        state, outputs = sizes.pop("old"), sizes.pop("outputs")
+        new = sizes.pop("new")
+        if state != new:
+            raise ValueError("Frame state sizes must match")
+        self.shared = session.buffer(state + outputs + new)
         self.buffers = {name: session.buffer(size, processes=[process] if name == "work" else None) for name, size in sizes.items() if size}
+        self.buffers.update(
+            old=self.shared.at(0, state),
+            outputs=self.shared.at(state, outputs),
+            new=self.shared.at(state + outputs, new),
+        )
         if image is not None:
             self.buffers["image"] = image
         self.buffers["constant"].write(p.weights())
-        self.buffers["old"].write(bytes(sizes["old"]))
+        self.buffers["old"].write(bytes(state))
         if p.initial is not None:
             self.run(p.initial, [len(p.initial.calls)])
 
@@ -174,6 +186,10 @@ class Executor:
 
     def read(self, x):
         return np.frombuffer(self.bind(x).read(), x.dtype).reshape(x.rows, x.cols)
+
+    def completed(self):
+        new, outputs = self.buffers["new"], self.buffers["outputs"]
+        return self.shared.at(min(new.offset, outputs.offset), new.nbytes + outputs.nbytes)
 
     def advance(self):
         b = self.buffers

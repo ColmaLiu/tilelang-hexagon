@@ -40,6 +40,8 @@ def small_attention(objects, workers):
         ba: T.Tensor((256,), "float32"),
         g: T.Tensor((256,), "float32"),
         b: T.Tensor((256,), "float32"),
+        first: T.int32,
+        stop: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(ATTENTION)
@@ -144,12 +146,12 @@ def small_attention(objects, workers):
                 )
                 T.evaluate(T.call_extern("void", f"sd_motion_heads<{d},false>", values.access_ptr("w"), v.access_ptr("r")))
             T.sync_grid()
-            for i in T.serial(T.ceildiv(901, 32 * workers)):
-                base = (i * workers + worker) * 32
-                if base < 901:
+            for i in T.serial(T.ceildiv(stop - first, 32 * workers)):
+                base = first + (i * workers + worker) * 32
+                if base < stop:
                     T.evaluate(
                         T.call_extern(
-                            "void", f"sd_motion_input<{n}>", a.access_ptr("w"), x.access_ptr("r"), pos.access_ptr("r"), base, 901, 32
+                            "void", f"sd_motion_input<{n}>", a.access_ptr("w"), x.access_ptr("r"), pos.access_ptr("r"), base, stop, 32
                         )
                     )
                     T.gemm(a, mq, z, transpose_B=True, clear_accum=True)
