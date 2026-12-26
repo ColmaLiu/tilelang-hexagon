@@ -49,9 +49,8 @@ def moe_bundle(tmp_path_factory):
     return c, path
 
 
-def _header(c: Config) -> dict:
-    """The bundle header of config c, without the weights: LFM2-8B-A1B's
-    for _real_config()."""
+def _tensors(c: Config, **options) -> tuple:
+    """build_tensors of config c, for what does not read the weights."""
     D, HD, E = c.dim, c.head_dim, c.moe.experts
     weights = {"model.embedding_norm.weight": torch.ones(D)}
     for i in range(c.layers):
@@ -64,7 +63,13 @@ def _header(c: Config) -> dict:
         if c.is_moe_layer(i):
             weights[p + "feed_forward.gate.weight"] = torch.zeros(E, D)
             weights[p + "feed_forward.expert_bias"] = torch.zeros(E)
-    tensors, quant = build_tensors(c, weights)
+    return build_tensors(c, weights, **options)
+
+
+def _header(c: Config) -> dict:
+    """The bundle header of config c, without the weights: LFM2-8B-A1B's
+    for _real_config()."""
+    tensors, quant = _tensors(c)
     entries = {}
     for name, (_, dtype, shape, layout) in tensors.items():
         entries[name] = dict(dtype=dtype, shape=list(shape), layout=layout, nbytes=int(np.prod(shape)) * bundle._BITS[dtype] // 8)
@@ -917,7 +922,7 @@ def test_bench_prints_the_moe_profile(monkeypatch, capsys):
     rows[0, 2, :, 3] = 17
     cycles = torch.zeros_like(rows)
     cycles[0, 2, :, 3] = torch.tensor([40, 41])
-    d = Mock(qwen3=False, moe=True, w8a8=True, prefill_workers=2, prefill_rows=512, adaptive_prefill=False)
+    d = Mock(qwen3=False, moe=True, w8a8=True, prefill_workers=2, prefill_rows=512, adaptive_prefill=False, pools=[])
     d.profile_prefill, d.profile_decode = True, False
     d.c.bos, d.c.vocab, d.c.is_moe_layer = 1, 65536, lambda layer: layer >= 2
     d.stages, d.session.domains = [Mock(layers=range(3))], (3,)
@@ -1017,7 +1022,7 @@ def test_cli(big, monkeypatch, tmp_path, capsys):
     import ppl
 
     path = _write_header(tmp_path / "8b.header", big[1])
-    decoder = Mock(prefill_rows=None, w8a8=False, qwen3=False, moe=True, fp16=False, profile_decode=False, profile_prefill=False)
+    decoder = Mock(prefill_rows=None, w8a8=False, qwen3=False, moe=True, fp16=False, profile_decode=False, profile_prefill=False, pools=[])
     decoder.c.bos, decoder.c.vocab = 1, 65536
     decoder.stages = [Mock(layers=range(13)), Mock(layers=range(13, 24))]
     decoder.session.domains = (3, 4)

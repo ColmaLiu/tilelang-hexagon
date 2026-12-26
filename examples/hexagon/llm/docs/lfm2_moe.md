@@ -209,6 +209,20 @@ tensor-parallel pair's decode kernel holds all 24 layers: about two and a
 half minutes to lower and six to build. Its prefill kernel, whose layers run
 in a loop, takes half a minute and one minute.
 
+### Experts in a pool
+
+`--expert-pool GB` keeps only that many GB of experts in memory, over all
+processes, and reads the others from the bundle on the device when a token
+needs them. The tokens are those of a run with every expert resident. It
+needs a bundle that stores each expert as one record:
+
+    python quantize.py --model "$MODEL" --rtn --expert-records --out lfm2-8b-a1b-records.bundle
+
+Such a bundle also runs without a pool, on every placement. With a pool,
+prompts run through forced decode, a token a step, and `--streamed`,
+`--tensor-parallel`, `--w8a8` and exported packages are rejected.
+[Qwen3-MoE](qwen3_moe.md#experts-in-a-pool) describes the option in full.
+
 ## Phone commands (Android, v79)
 
 Copy the full bundle to the phone, and keep the bundle or its

@@ -176,6 +176,8 @@ def export_decoder(
     `executable` is as for write_package."""
     if options.get("profile_prefill") or options.get("profile_decode"):
         raise ValueError("a package has no profiling. Use bench.py")
+    if options.get("expert_pool") is not None:
+        raise ValueError("a package cannot hold a pool of experts yet. Export without --expert-pool")
     header = bundle.read_header(header_path)
     extra, text = {}, {}
     if checkpoint is not None:  # refused before the long part
