@@ -12,7 +12,7 @@ from tilelang.hexagon.runtime.session import Session
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
 from sparsedrive.image import image_graph  # noqa: E402
 from sparsedrive.image_conv import image_kernels  # noqa: E402
-from sparsedrive.image_encoder import BACKBONE, PYRAMID, ImageEncoder, compare_features, pack_rgb, workspace  # noqa: E402
+from sparsedrive.image_encoder import BACKBONE, PYRAMID, ImageEncoder, activation_quant, compare_features, pack_rgb, workspace  # noqa: E402
 
 
 def test_live_features():
@@ -102,3 +102,14 @@ def test_clip_histogram():
     counts[:] = 1.0
     _, high = clip_histogram(counts, 0.0, 8.0)
     assert high > 7.9
+
+
+def test_endpoint_ranges_are_optional():
+    layers = list(image_graph())
+    ranges = {l.name: [-1.0, 1.0] for l in layers} | {"pool": [0.0, 1.0]}
+    names = set(ranges) - {"stem", *PYRAMID}
+    quant = activation_quant(layers, ranges | {"rgb": [-2.0, 2.0]})
+    assert set(quant) == names
+    assert quant == activation_quant(layers, {name: ranges[name] for name in names})
+    with pytest.raises(ValueError, match="c4_0_a"):
+        activation_quant(layers, {name: ranges[name] for name in names - {"c4_0_a"}})

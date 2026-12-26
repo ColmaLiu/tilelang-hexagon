@@ -37,6 +37,18 @@ def pack_rgb(images):
     return np.ascontiguousarray(images[0].transpose(0, 2, 3, 1), dtype=np.float16)
 
 
+def activation_quant(layers, ranges):
+    """Scales of the intermediate activations. RGB and the pyramid stay FP16 here."""
+    names = ["pool"] + [l.name for l in layers if l.name != "stem" and l.name not in PYRAMID]
+    missing = [name for name in names if name not in ranges]
+    if missing:
+        raise ValueError(f"Missing activation ranges: {missing}")
+    quant = {name: quant_range(*ranges[name]) for name in names}
+    if quant["pool"][1]:
+        raise ValueError("Pool input must have zero point zero")
+    return quant
+
+
 class ImageEncoder:
     """Bind a set of image kernels in a caller-owned Session."""
 
@@ -49,11 +61,7 @@ class ImageEncoder:
         self.layers = list(image_graph())
         self.fn = {name: session.kernels[i] for name, i in index.items()}
         self.params = {}
-        self.q = {name: quant_range(*limits) for name, limits in (ranges or {}).items()}
-        if ranges is not None and (
-            set(self.q) != {"pool"} | {l.name for l in self.layers if l.name != "stem" and l.name not in PYRAMID} or self.q["pool"][1] != 0
-        ):
-            raise ValueError("Expected calibration for all intermediate activations and a nonnegative pool")
+        self.q = activation_quant(self.layers, ranges) if ranges is not None else {}
         self.skip_scale = {}
         self.smoothing = "quant_p2" in index
         self.q_input = self.q
