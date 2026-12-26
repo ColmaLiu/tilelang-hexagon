@@ -154,6 +154,7 @@ KERNEL_STATUS = {
     3: "TL_ERR_DMA",
     4: "TL_ERR_GRID (too few workers for the grid)",
     5: "TL_ERR_RESOURCE (compute resource ownership or lifecycle failure)",
+    252: "a pool could not load a record",
 }
 
 

@@ -55,7 +55,7 @@ from typing import NamedTuple
 
 from tilelang.hexagon.codegen import _GeneratedSource, single_device_kernel
 
-from . import events, fastrpc, iova
+from . import events, fastrpc, iova, pool
 from .device import DEVICE_LOCK
 from . import sequence
 from .sequence import Copy, Run, SequenceError, SequenceResult, SequenceTiming  # noqa: F401
@@ -67,6 +67,12 @@ CALL_TIMEOUT = 600.0
 
 class _KernelError(RuntimeError):
     """A complete error reply: the stream remains synchronized."""
+
+
+class PoolError(_KernelError):
+    """A pool could not give a kernel its records (:meth:`Session.pool`). The
+    call ran to its end on other data, so what it wrote is worthless. The
+    Session and the pool can be used again."""
 
 
 def _timeout_seconds(value, name):
@@ -89,7 +95,7 @@ _INOUT = 5  # (shared byte offset in the inline input and output blocks, size)
 
 # Agent operations.
 _OP_CLOSE, _OP_RUN, _OP_SHUTDOWN, _OP_ALLOC, _OP_FREE, _OP_WRITE, _OP_READ, _OP_LOAD, _OP_TIMING, _OP_PIPELINE = range(10)
-# 10 is sequence.OP_SEQUENCE.
+# 10 is sequence.OP_SEQUENCE, 20 to 24 are pool.OP_*.
 _OP_WORKER_CAPACITY = 11
 _OP_STREAM, _OP_STAGES = 12, 13
 _OP_PROCESS_CAPACITY = 14
@@ -160,7 +166,7 @@ def gen_idl(iface: str) -> str:
     )
 
 
-def _dispatch_source(calls: str) -> str:
+def _dispatch_source(calls: str, invoke: str = "tl_session_invoke(kernel, args)") -> str:
     """Keep large kernel frames off a FastRPC thread whose requested stack
     was not applied. The Session protocol serializes calls; semaphore handoffs
     retain arguments until completion and publish the kernel's status."""
@@ -182,7 +188,7 @@ static AEEResult tl_session_execution_close() {{
 
 // tl_hexagon_run_kernel owns take/give, including kernel-error cleanup.
 static AEEResult tl_session_execute(int kernel, void** args) {{
-  return tl_session_invoke(kernel, args);
+  return {invoke};
 }}
 
 // A session executes either on its FastRPC caller or one persistent thread.
@@ -280,7 +286,7 @@ def _kernel_args(plans) -> str:
     return ", ".join(pl.scalar_expr(f"(intptr_t)a[{j}]") if pl.is_scalar else f"({pl.ctype}*)a[{j}]" for j, pl in enumerate(plans))
 
 
-def _skel_headers(iface: str) -> str:
+def _skel_headers(iface: str, pools: bool = False) -> str:
     return (
         "#include <AEEStdErr.h>\n#include <HAP_mem.h>\n#include <HAP_perf.h>\n#include <qurt.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <type_traits>\n"
         f'#include "{iface}.h"\n\n'
@@ -288,15 +294,17 @@ def _skel_headers(iface: str) -> str:
         + "#include <tl_templates/hexagon/worker_capacity.h>\n#include <tl_templates/hexagon/gang.h>\n"
         + "#include <tl_templates/hexagon/schedule.h>\n"
         + "#include <tl_templates/hexagon/stream_access.h>\n"
+        + ("#include <tl_templates/hexagon/pool.h>\n" if pools else "")
     )
 
 
 def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict[int, str] | None = None) -> str:
     """The session dispatcher, with indexed kernel entries. For separate kernel
     units, `external` supplies the generated resource preamble by index."""
+    pools = pool.used_by(source for _, source, _ in kernels)
     parts = [
         "// Auto-generated FastRPC skel of a tilelang Hexagon session.\n",
-        _skel_headers(iface),
+        _skel_headers(iface, pools),
     ]
     if external:
         parts.insert(0, "#define TL_HEXAGON_SEPARATE_KERNELS 1\n")
@@ -332,7 +340,11 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
         )
     calls = "".join(f"  case {i}: return tl_session_call_{i}(a);\n" for i in range(len(kernels))) + "".join(ahead)
     max_params = max([len(plans) for _, _, plans in kernels] + [1])
-    parts.append(_dispatch_source(calls))
+    if pools:
+        parts += [pool.SKEL_STATUS, _dispatch_source(calls, "tl_pool_checked(tl_session_invoke(kernel, args))")]
+    else:
+        parts.append(_dispatch_source(calls))
+    pool_address = pool.SKEL if pools else ""
     parts.append(f"""
 // The DSP address of each resident buffer, by its fd.
 #define TL_SESSION_MAPS {_MAX_BUFFERS}
@@ -350,7 +362,7 @@ static uint8_t* tl_session_address(int fd) {{
   ++tl_session_nmaps;
   return (uint8_t*)vaddr;
 }}
-
+{pool_address}
 // A pipeline's turn word, which every process of the session maps: the turn of
 // a stage in a step is step * stages + stage, and a stage that fails leaves
 // TL_TURN_FAILED. The processes' caches are their own, so a read drops the
@@ -572,6 +584,12 @@ def gen_agent(iface: str, kernels=()) -> str:
 
     Compiled with ``TL_AGENT_EMBEDDED`` it has no ``main``. It then serves a
     client in its own process through ``tl_agent_serve`` (session_client.c)."""
+    pool_agent = pool_serve = pool_owns = pool_close = ""
+    if pool.used_by(source for _, source, _ in kernels):
+        pool_agent = pool.agent_source(iface, dynamic=_DYNAMIC, recycle=_RECYCLE_IOVA)
+        pool_serve = "  int served = tl_pool_serve(cli, op);\n  if (served >= 0) return served;\n"
+        pool_owns = "    if (tl_pool_owns(id)) return 1;\n"
+        pool_close = "  if (tl_pool_close()) result = 1;\n"
     return f"""// Auto-generated agent of a tilelang Hexagon session.
 #include <AEEStdErr.h>
 #include <remote.h>
@@ -793,7 +811,7 @@ struct stage {{
 #define TL_OP_CANCEL {_OP_CANCEL}
 {iova.AGENT}
 {events.AGENT}
-static void* run_stage(void* arg) {{
+{pool_agent}static void* run_stage(void* arg) {{
   struct stage* s = (struct stage*)arg;
   pthread_mutex_lock(&s->gate->mutex);
   int run = s->gate->run;
@@ -1175,7 +1193,7 @@ static int serve(int cli, unsigned char op, int* running) {{
   if (op == {_OP_CANCEL}) return 0;  // raced with the final frame
   if (op == {_OP_CLOSE}) return 1;
   if (op == {_OP_SHUTDOWN}) {{ *running = 0; return 1; }}
-  if (op == {_OP_CLOSE_STREAM}) {{
+{pool_serve}  if (op == {_OP_CLOSE_STREAM}) {{
     int failed = 0;
     for (int i = 0; i < MAX_BUFFERS; ++i)
       if (g_buffers[i].streamed && free_buffer(i)) failed = 1;
@@ -1300,7 +1318,7 @@ static int serve(int cli, unsigned char op, int* running) {{
     int32_t id;
     if (read_full(cli, &id, 4) || id < 0 || id >= MAX_BUFFERS || !g_buffers[id].ptr ||
         g_buffers[id].streamed != (op == {_OP_FREE_STREAM})) return 1;
-    int failed = free_buffer(id) != 0;
+{pool_owns}    int failed = free_buffer(id) != 0;
     if (op == {_OP_FREE_STREAM} && reply(cli, failed, 0, 0)) return 1;
     return failed;
   }}
@@ -1363,7 +1381,7 @@ static int open_session(int* opened) {{
 
 // Release everything, also after an open that failed. Returns the exit status.
 static int close_session(int opened, int result) {{
-  for (int i = 0; i < MAX_BUFFERS; ++i)
+{pool_close}  for (int i = 0; i < MAX_BUFFERS; ++i)
     if (free_buffer(i)) result = 1;
   if (g_inputs) rpcmem_free(g_inputs);
   if (g_outputs) rpcmem_free(g_outputs);
@@ -1497,6 +1515,7 @@ def write_project(workdir: str, kernels: Sequence[tuple[str, str, list]], *, iso
     os.makedirs(workdir, exist_ok=True)
     external = {}
     units = {}
+    pools = pool.used_by(source for _, source, _ in kernels)
     if isolate_imports and len(kernels) > 1:
         for i, (name, source, plans) in enumerate(kernels):
             preamble, imported, _ = source.partition("\n// TL_HEXAGON_IMPORTED_SOURCE\n")
@@ -1510,7 +1529,7 @@ def write_project(workdir: str, kernels: Sequence[tuple[str, str, list]], *, iso
                 declarations = preamble.splitlines()
                 changed = " || ".join(f"!defined({flag})" if f"#define {flag} 1" in declarations else f"defined({flag})" for flag in flags)
                 units[f"{iface}_kernel_{i}.cc"] = (
-                    f"#define TL_HEXAGON_SEPARATE_KERNELS 1\n{_skel_headers(iface)}\n#define {name} tl_session_kernel_{i}\n{source}\n#undef {name}\n"
+                    f"#define TL_HEXAGON_SEPARATE_KERNELS 1\n{_skel_headers(iface, pools)}\n#define {name} tl_session_kernel_{i}\n{source}\n#undef {name}\n"
                     f'#if {changed}\n#error "Imported source changed the generated Hexagon resource requirements"\n#endif\n'
                     f'extern "C" __attribute__((visibility("hidden"))) int tl_session_external_{i}(void** a) {{\n'
                     f"  (void)a; return tl_session_kernel_{i}({_kernel_args(plans)});\n}}\n"
@@ -1568,6 +1587,7 @@ class _BufferAllocation:
     processes: tuple = (0,)
     streamed: bool = False
     writable: bool = False
+    pool: str | None = None  # "slots" or "control" of a pool, which the host must not change
 
 
 @dataclass
@@ -1601,6 +1621,10 @@ class DeviceBuffer:
             raise ValueError("the resident buffer view is outside its allocation")
         return allocation
 
+    def _check_host_change(self, what: str) -> None:
+        if self._live_allocation().pool:
+            raise ValueError(f"the buffer belongs to a pool, which {what}")
+
     def at(self, offset: int, nbytes: int | None = None) -> DeviceBuffer:
         """The bytes from ``offset`` on, as an argument: a register boundary."""
         allocation = self._live_allocation()
@@ -1613,7 +1637,7 @@ class DeviceBuffer:
 
     def write(self, data, offset: int = 0) -> None:
         """Write a tensor's (or a byte string's) bytes at ``offset``."""
-        self._live_allocation()
+        self._check_host_change("alone writes it")
         raw = byte_buffer(data)
         if offset < 0 or offset + len(raw) > self.nbytes:
             raise ValueError(f"{len(raw)} bytes at {offset} overrun a buffer of {self.nbytes}")
@@ -1630,10 +1654,11 @@ class DeviceBuffer:
         """Read the file at ``device_path`` on the device, from byte ``start``
         on, into the buffer: as many bytes as the buffer holds, or as the file
         has past ``start``. Returns how many it read."""
-        self._live_allocation()
+        self._check_host_change("alone writes it")
         return self.session._load(self.id, self.offset, self.nbytes, device_path, start)
 
     def free(self) -> None:
+        self._check_host_change("frees it (Pool.free)")
         self.session._free(self.id, self._live_allocation())
 
 
@@ -1890,6 +1915,7 @@ class Session:
     prefetch = True
     _multiple_domains = False
     _schedule_id: int | None = None
+    _pools_built = False  # whether a kernel, and so the agent, uses pools
 
     def __new__(cls, *args, **kwargs):
         return super().__new__(_offline.session_class(cls) if _offline is not None else cls)
@@ -2024,6 +2050,8 @@ class Session:
         self._allocations = {}
         self._capacities = {}
         self._buffer_generations = {}
+        self._pools = {}
+        self._pools_built = pool.used_by(source for _, source, _, _ in lowered)
         ready_timeout = _timeout_seconds(ready_timeout, "ready_timeout")
         if ready_timeout > ((1 << 31) - 1) / 1000:
             raise ValueError("ready_timeout exceeds the agent's millisecond limit")
@@ -2168,6 +2196,7 @@ class Session:
             streamed |= allocation.streamed
             allocation.alive = False
         self._allocations = {}
+        self._pools = {}
         with contextlib.suppress(Exception):
             atexit.unregister(self.close)
         close_error = None
@@ -2303,6 +2332,8 @@ class Session:
                 raise ValueError("streamed buffers require Session.pipeline")
             if (i in kernel.out_idx or i in kernel._writable) and not allocation.writable:
                 raise ValueError(f"streamed output {i} of {kernel.name} requires writable=True")
+        if allocation.pool == "slots" and (i in kernel.out_idx or i in kernel._writable):
+            raise ValueError(f"argument {i} of {kernel.name} is written, and only a pool writes its slots")
         if buf.offset % _ALIGN:
             raise ValueError(f"a resident argument starts on a {_ALIGN}-byte boundary")
         if buf.nbytes < kernel.plans[i].nbytes:
@@ -2643,6 +2674,8 @@ class Session:
             # A failed HAP map can wedge a subsequent kernel in the same PD.
             # Raise through _exchange so even future operations cannot run.
             raise RuntimeError("Hexagon session: a pipeline mapping or RPC failed, closing the session")
+        if status == pool.STATUS and self._pools_built:
+            raise PoolError(f"Hexagon session: {what} failed: {pool.failure(self)}")
         if status != 0:
             reason = fastrpc.KERNEL_STATUS.get(status, f"status {status}") if status != 255 else "the FastRPC call failed"
             raise _KernelError(f"Hexagon session: {what} failed: {reason}")
@@ -2698,6 +2731,27 @@ class Session:
             )
             self._allocations[bid] = allocation
             return DeviceBuffer(self, bid, nbytes, processes=allocation.processes, _allocation=allocation)
+
+    def pool(
+        self, path: str, records: int, pieces, slots: int, *, process: int = 0, start: int = 0, stride: int | None = None
+    ) -> pool.Pool:
+        """Let kernels of ``process`` load records of a file while they run.
+
+        Record ``r`` of ``records`` lies at ``start + r * stride`` of the file at
+        ``path`` on the device. ``pieces`` lists its parts as (offset in the
+        record, bytes) pairs. Memory holds ``slots`` records at a time, piece
+        ``p`` of slot ``s`` at ``s * bytes`` of ``pool.buffers[p]``, so that a
+        kernel sees one array ``[slots, ...]`` per piece. ``stride`` is by
+        default the end of the last piece, rounded up to a page. ``start`` and
+        ``stride`` are multiples of 4096 and the bytes of a piece of 128.
+
+        A kernel gets ``pool.buffers`` and ``pool.control`` as arguments and
+        calls ``tl_pool_request`` and ``tl_pool_wait`` (``pool.h``) with the
+        latter. The least recently requested record makes room for a new one. If
+        a record cannot be read or a wait takes too long, the call raises
+        :class:`PoolError` once it has ended.
+        """
+        return pool.Pool(self, path, records, pieces, slots, process, start, stride)
 
     def _allocate(self, request: bytes) -> int:
         """The id the agent gives a new buffer, or a negative status."""
@@ -2784,7 +2838,12 @@ class Session:
         timeout = _timeout_seconds(timeout, "sequence timeout")
         with self._exchange(timeout):
             self._sock.sendall(wire)
-            return sequence.receive(self, operations)
+            try:
+                return sequence.receive(self, operations)
+            except SequenceError as error:
+                if error.raw_status == fastrpc.KERNEL_STATUS_BASE + pool.STATUS and self._pools_built:
+                    error.args = (f"{error}: {pool.failure(self)}",)
+                raise
 
     def _run_request(self, kernel: SessionKernel, given: list, process: int) -> _RunRequest:
         """Check and encode one kernel call."""

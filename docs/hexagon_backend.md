@@ -884,6 +884,97 @@ fragmentation in the same context bank. These checks cannot guarantee
 a driver mapping will succeed. On this BSP releasing 512 MiB took about
 41 ms, so the cost of recycling can dominate a streamed pipeline.
 
+#### Record pools
+
+A streamed buffer needs its whole allocation in memory. A pool lets kernels
+use data that does not fit, such as the experts of a large mixture-of-experts
+model. A file on the device holds the records, memory holds some of them, and
+a kernel asks for records by number while it runs. The agent on the device
+answers and reads missing records from flash, so the host takes no part.
+
+```python
+# Record r is at start + r * stride of the file. Each has two pieces.
+pool = s.pool(path, records=1024, pieces=[(0, 2_097_152), (2_097_152, 262_144)], slots=64)
+s.kernels[0](pool.control, *pool.buffers, ids, out)
+print(pool.stats())
+```
+
+Piece `p` of slot `k` is at `k * bytes` of `pool.buffers[p]`, so a kernel
+declares one array `[slots, ...]` per piece. It includes nothing and calls
+these helpers with `T.call_extern`:
+
+| Call | Effect |
+| --- | --- |
+| `tl_pool_request(control, ids, n)` | One worker asks for up to 256 records. |
+| `tl_pool_wait(control, i)` | Returns the slot of the `i`-th id once its record is there. Any worker, any order, any number of times. |
+| `tl_pool_release(control, i)` | The ids up to the `i`-th are no longer used by any worker. |
+| `tl_pool_prefetch(control, ids, n)` | One worker names records that will be needed soon. |
+
+```python
+with T.Kernel(4, num_workers=4, cooperative=True) as w:
+    if w == 0:
+        T.evaluate(T.call_extern("int32", "tl_pool_request", control.access_ptr("rw"), ids.access_ptr("r"), n))
+    T.sync_grid()  # the others may wait only after the request
+    for i in T.serial(N):
+        if i < n:
+            got = T.call_extern("int32", "tl_pool_wait", control.access_ptr("rw"), i)
+            slot = T.max(0, T.min(got, SLOTS - 1))  # the bounds let the compiler use DMA
+            ...  # read weights[slot, :] by loads or DMA
+```
+
+Rules for kernels:
+
+- Only read the slots. The wait removes stale cache lines of a record that
+  was just read, so loads and DMA both see it.
+- A slot keeps its record until the next request of the pool, a release that
+  covers it or the end of the call. All workers must be done with the slots
+  before one of them makes the next request.
+- A request with more distinct records than slots needs releases. Slots are
+  given out in the order of the ids. A kernel that waits for an id without
+  releasing enough earlier ones fails at the time limit below.
+- A hint has no answer. Its reads run when no request waits for one, never
+  replace a record in use, and the rest is dropped with the next hint or the
+  end of the call.
+
+The least recently requested record makes room for a new one. `pool.clear()`
+empties the pool, `pool.free()` closes the file and frees the buffers, and
+`pool.stats()` counts requests, hits, misses, prefetched records, bytes and
+the time that workers waited. A record that is still being read counts as a
+miss for each id that finds it so.
+
+`start` and `stride` are multiples of 4096 and the bytes of a piece a multiple
+of 128. Each piece has a buffer of its own, below 2 GiB. A Session has at most
+16 pools. A pool belongs to one process (`process=`). The host can read its
+buffers but not write them. All kinds of calls can use pools, also next to
+streamed buffers. A Session whose kernels do not call the helpers has none of
+this code, and a package cannot contain a pool yet.
+
+**Failures.** A wait always returns the index of a slot, so kernels need no
+error paths. When a record cannot be read, a wait reaches its time limit or
+the helpers are misused, the remaining waits return at once, the kernel runs
+to its end on wrong data and the call raises `PoolError` with the
+cause (`SequenceError` in a sequence). Discard what the call wrote. A dynamic
+pipeline stops after the step. The Session stays usable. When a dynamic
+pipeline is cancelled, the current step still gets its records for up to one
+second, so that a normal cancel leaves a valid step. After that it fails too.
+
+The time limit of a wait is five seconds on v79 and 50 ms on v73. An SA8650
+runs a safety self-test on each cDSP every 170 ms. When kernels keep it from
+finishing within 200 ms, the board shuts the cDSP down, and only a reboot
+brings it back. So a kernel for that board should also not wait for many
+misses in one call.
+
+The pool opens the file once. A file that is removed later still works, one
+that is overwritten gives the new bytes. Do not change it while a pool uses it.
+
+**Threads.** One agent thread polls the requests of all pools while a call
+runs in a process that has one, and four threads read. They block between
+calls. They stay off the CPU that the event service uses, and
+`TL_HEXAGON_SERVICE_POLL=sleep` makes this thread sleep between polls too.
+Reads bypass the page cache with `O_DIRECT` where the file system allows it
+(`pool.direct`) and drop what they cached elsewhere. Large records are read in
+up to four parts at a time.
+
 #### Resident sequences
 
 `Session.run_sequence` accepts an explicit, finite list

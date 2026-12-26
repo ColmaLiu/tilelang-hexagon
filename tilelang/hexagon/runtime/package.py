@@ -335,6 +335,10 @@ class OfflineSession(Session):
         if self._captured is not None:
             raise ValueError(f"{what} belongs in the setup, not in a program's call")
 
+    def pool(self, *args, **kwargs):
+        """Raises: packages have no pools yet."""
+        raise NotImplementedError("an offline Session cannot record a pool, packages do not support them yet")
+
     def _allocate(self, request: bytes) -> int:
         self._allocation_request = request
         # The agent's rule.
