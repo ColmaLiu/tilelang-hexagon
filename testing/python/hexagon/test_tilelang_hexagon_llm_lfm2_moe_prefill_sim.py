@@ -23,6 +23,7 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
+from engine.kernels.common import moe_prefill as mp  # noqa: E402
 from engine.kernels.common.moe import route, router_logits  # noqa: E402
 from engine.kernels.lfm import prefill_moe_w8a8 as pk  # noqa: E402
 from engine.kernels.common.w8a8 import ATT, R  # noqa: E402
@@ -424,7 +425,7 @@ def test_w2_panel_conversion(arch, tmp_path):
     int8 as expert_down converts it, with and without the grouped
     conversion (hexagon.batch_panel_loads): the NumPy requantization's
     bytes, scales, biases and shifts either way."""
-    from engine.kernels.common.w8a8 import B as Bw, prepare, weight_tile
+    from engine.kernels.common.w8a8 import B as Bw, fetch_panel, prepare, weight_tile
     from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout, pack_panel
 
     K, rows = 896, 128
@@ -456,7 +457,7 @@ def test_w2_panel_conversion(arch, tmp_path):
                 )
                 bf = SimpleNamespace(profile=False)
                 for p in list(range(2)):
-                    pk.fetch_panel(bf, W, S, 0, 0, p * Bw, tile, p)
+                    fetch_panel(bf, W, S, 0, 0, p * Bw, tile, p)
                 T.dma_wait()
                 for p in list(range(2)):
                     prepare(bf, tile, p, tile.w, scale, bias, shift, K, outline=False)
@@ -502,7 +503,7 @@ def test_expert_row_stores(arch, tmp_path):
             T.annotate_dma_only(out)
             ycol = T.alloc_shared((slab, 64), "float32")
             T.copy(src, ycol)
-            pk.store_rows(ycol, out, at, 64, count, slab)
+            mp.store_rows(ycol, out, at, 64, count, slab)
             T.dma_wait()
 
     src = torch.randn(slab, 64)
@@ -513,7 +514,7 @@ def test_expert_row_stores(arch, tmp_path):
     results = _simulate(tmp_path, arch, kernel, cases, 3)
     for args, (out, _, _) in zip(cases, results):
         at, count = int(args[2]), int(args[3])
-        span = next(s for s in pk._spans(slab) if s >= count)
+        span = next(s for s in mp._spans(slab) if s >= count)
         want = torch.full((slots, 128), 7.0)
         want[at : at + span, 64:] = src[:span]
         assert torch.equal(out, want), (at, count)
