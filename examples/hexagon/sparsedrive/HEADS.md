@@ -51,9 +51,10 @@ The checked CPU path uses `Runner(FloatHeads(model))` with an initialized
 upstream model in inference mode.
 
 The batch runs six detection and map refinements, motion and planning,
-and decoding. On two cDSPs each refinement pairs independent schedules.
-They publish their outputs before joint prediction. Both generations of
-tracking and motion state remain resident. The runner swaps them only
+and decoding. On the dual board, detection and map run independently
+for two refinements per call. They publish their outputs before joint
+prediction. Both generations of tracking and motion state remain resident.
+The runner swaps them only
 after decoding and optional checks succeed. Each item has a 40 ms budget.
 This guard cannot interrupt a running DSP call.
 

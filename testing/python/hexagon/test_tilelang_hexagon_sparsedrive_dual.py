@@ -43,9 +43,9 @@ def test_batch(dual):
     labels, items = zip(*b.items())
     det = [(1, 0, ("work", "old"))] * 2
     if dual:
-        assert labels[:7] == ("perception",) * 6 + ("join",)
-        assert items[:6] == ((det, [(1, 1, ("private", "old"))]),) * 6
-        assert items[6] == "shared"
+        assert labels[:4] == ("perception",) * 3 + ("join",)
+        assert items[:3] == ((det * 2, [(1, 1, ("private", "old"))] * 2),) * 3
+        assert items[3] == "shared"
     else:
         assert labels[:12] == ("det",) * 6 + ("map",) * 6
         assert items[:6] == (det,) * 6
@@ -94,5 +94,5 @@ def test_dual_device():
                         ref = g[key].ravel()
                         val = b.ex.read(b.program.exports[key]).ravel()
                         assert np.linalg.norm(val - ref) < 0.05 * np.linalg.norm(ref)
-                assert len(b.times["perception"]) == 6
+                assert len(b.times["perception"]) == 3
                 assert max(b.times["perception"]) < 40

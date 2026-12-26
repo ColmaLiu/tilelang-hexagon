@@ -100,14 +100,21 @@ class Heads:
             yield [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls[start:end]]
             start = end
 
+    def paired_rounds(self, name):
+        # The two cDSPs only exchange results after all six refinements.
+        # Two rounds per call reduce waits and leave margin under 40 ms.
+        groups = self.groups(name)
+        for first, second in zip(groups, groups, strict=True):
+            yield first + second
+
     def items(self):
-        """Use one call per refinement. Both cDSPs see the same input and own disjoint output lines."""
+        """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
         if self.encoder is not None:
             for camera in range(3 if self.dual else 6):
                 yield "image", [op for _, op in self.encoder.stages(camera)]
         if self.dual:
-            for left, right in zip(self.groups("det"), self.groups("map"), strict=True):
+            for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
                 yield "perception", session.Independent(left, right)
             yield "join", session.Publish(self.ex.buffers["outputs"])
         else:
