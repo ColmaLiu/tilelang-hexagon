@@ -1120,3 +1120,33 @@ def test_dynamic_socket_eof_cancels_active_caller(agent):
     with pytest.raises(RuntimeError, match="DSP state unknown"):
         agent.pipeline([(agent.kernels[0], 0, [buf, -1])], 4, on_event=disconnect)
     assert agent._closed
+
+
+@pytest.mark.parametrize("agent", [([3, 4], 2)], indirect=True)
+def test_multi_domain_pipeline_reuses_callers(agent):
+    # A third pthread_create would fail. Closing the native stub also checks
+    # that every caller has joined before the first process handle closes.
+    buf = agent.buffer(128)
+    stages = [(agent.kernels[0], p, (buf, 1)) for p in (0, 1)]
+    for _ in range(128):
+        agent.pipeline([stages], 0)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [256, 2, 0]
+
+
+@pytest.mark.parametrize("agent", [([3, 4], 1)], indirect=True)
+def test_multi_domain_partial_launch_starts_no_rpc_and_recovers(agent):
+    buf = agent.buffer(128)
+    stages = [(agent.kernels[0], p, (buf, 1)) for p in (0, 1)]
+    with pytest.raises(RuntimeError, match="FastRPC call failed"):
+        agent.pipeline([stages], 1)
+    stats = agent.buffer(128)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [0, 1, 0]
+    agent.pipeline([stages], 0)
+    agent.kernels[3](stats)
+    assert _ints(stats)[3:6] == [2, 2, 0]
+    agent.close()
+    trace = agent._proc.stderr.read().decode().splitlines()
+    assert trace[-2:] == ["close 0", "close 1"]
