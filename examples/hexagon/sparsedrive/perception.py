@@ -4,7 +4,7 @@ import numpy as np
 
 from .attention_io import project_heads, merge_heads, merge_tiles, normalized_merge
 from .attention_rows import attention_rows, attention_tiles
-from .refinement import predict_branch, box_predictions
+from .refinement import predict_branch, box_branches
 from .dense import dense, feed_forward, tiles, anchor_branch, anchor_part
 from .line_attention import line_attention
 from .geometry import embed_rows, point_projection
@@ -321,13 +321,13 @@ class Perception(Layers):
         )
         return out
 
-    def boxes(self, module, x, pos, anchor):
-        keys = [(module, "boxes", key) for key in ("weights", "parameters", "heads", "bias")]
+    def boxes(self, module, x, pos, anchor, branches):
+        keys = [(module, "boxes", branches, key) for key in ("weights", "parameters", "heads", "bias")]
         if keys[0] not in self.p.constants:
             data = self.p.params[module]
             weights, heads, biases = [], [], []
-            params = np.zeros((8, 3, 256), "f")
-            for name, depth in [("regression", 2), ("classification", 1), ("quality", 1)]:
+            params = np.zeros((2 + branches * 2, 3, 256), "f")
+            for name, depth in [("regression", 2), ("classification", 1), ("quality", 1)][:branches]:
                 for j in range(2 * depth):
                     i = len(weights)
                     prefix = f"{name}_linear{j}_"
@@ -344,7 +344,7 @@ class Perception(Layers):
                 self.p.constant(key, value)
         out, cls, quality = (Tensor(900, n) for n in (11, 10, 2))
         self.call(
-            (box_predictions,),
+            (box_branches, branches),
             0,
             out,
             cls,
@@ -413,7 +413,7 @@ class Perception(Layers):
         out = self.fc(module, aggregate, "output")
         return out if self.p.optimized else self.add(out, x, True)
 
-    def build(self, name, warm, debug=False):
+    def build(self, name, warm, debug=False, *, intermediates=True):
         if name not in ("det", "map"):
             raise ValueError(name)
         self.debug = debug
@@ -458,18 +458,23 @@ class Perception(Layers):
                 x = self.norm(layer("norm"), x)
             mod = layer("refine")
             if det and self.p.fused:
-                a, cls, quality = self.boxes(mod, x, pos, a)
+                # Scores select fresh queries after the first refinement.
+                # Only the final refinement contributes to decoded scores.
+                branches = 3 if intermediates or i == 5 else (2 if i == 0 else 1)
+                a, cls, quality = self.boxes(mod, x, pos, a, branches)
             else:
                 z = self.add(x, pos)
                 delta = self.branch(mod, "regression", z, d, 2)
                 a = self.row("Refine", Tensor(n, d), a, delta, self.p.weight(mod, "regression_scale"), pose)
-                cls = self.branch(mod, "classification", x, classes)
+                if intermediates or i in (0, 5):
+                    cls = self.branch(mod, "classification", x, classes)
                 if det:
                     quality = self.branch(mod, "quality", z, 2)
-            self.results[f"{name}.prediction.{i}"] = a
-            self.results[f"{name}.classification.{i}"] = cls
-            if det:
-                self.results[f"{name}.quality.{i}"] = quality
+            if intermediates or i == 5:
+                self.results[f"{name}.prediction.{i}"] = a
+                self.results[f"{name}.classification.{i}"] = cls
+                if det:
+                    self.results[f"{name}.quality.{i}"] = quality
             if not i and warm:
                 rank = self.row("Select", Tensor(1, n - k, "i"), cls, rows=n, n=classes, k=n - k)
                 x = self.row("Insert", Tensor(n, 256), x, old_feat, rank, pose, k=k)

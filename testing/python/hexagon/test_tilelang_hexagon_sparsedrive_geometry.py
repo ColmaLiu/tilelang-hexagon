@@ -147,11 +147,11 @@ def test_softmax_targets():
 
 
 def test_detection_refinement_source():
-    from sparsedrive.refinement import box_predictions
+    from sparsedrive.refinement import box_branches
     from sparsedrive.attention_io import normalized_merge
 
     for n in (4, 6):
-        a, b = lower_kernels([(box_predictions(n), [0]), (normalized_merge(n), [0])])
+        a, b = lower_kernels([(box_branches(3, n), [0]), (normalized_merge(n), [0])])
         assert "sd_box_inputs((&" in a[1] and "sd_box_output((&" in a[1]
         assert a[1].count("sd_prediction((&") == 2
         assert "sd_normalized_merge((&" in b[1]
@@ -166,3 +166,14 @@ def test_half_conversion_targets():
         for block in src.split("\n}"):
             if "tl_hvx_convert_" in block:
                 assert re.search(r"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline", block), file
+
+
+def test_regression_only():
+    from sparsedrive.refinement import box_branches
+
+    with pytest.raises(ValueError):
+        box_branches(0, 4)
+    for branches in (1, 2):
+        src = lower_kernels([(box_branches(branches, 4), [0])])[0][1]
+        assert "sd_box_output((" in src
+        assert "tl_hexagon_hmx_gemm<" in src

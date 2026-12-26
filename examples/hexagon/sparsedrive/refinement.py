@@ -82,8 +82,11 @@ def predict_branch(depth, norm, workers):
     return predict
 
 
-def box_predictions(workers):
-    """Compute all three detection branches on one 64-row stripe at a time."""
+def box_branches(branches, workers):
+    """Compute regression, optionally classification, then quality on one stripe."""
+    if branches not in (1, 2, 3):
+        raise ValueError("Expected one to three box branches")
+    layers = 2 + 2 * branches
     source = (
         Path(__file__).with_name("linear.h").read_text()
         + SOURCE
@@ -99,18 +102,18 @@ def box_predictions(workers):
         x: T.Tensor((900, 256), "float32"),
         pos: T.Tensor((900, 256), "float32"),
         anchor: T.Tensor((900, 11), "float32"),
-        weights: T.Tensor((8 * 256 * 256,), "float16"),
-        params: T.Tensor((8, 768), "float32"),
-        last: T.Tensor((3 * 64 * 256,), "float16"),
-        bias: T.Tensor((3, 64), "float32"),
+        weights: T.Tensor((layers * 256 * 256,), "float16"),
+        params: T.Tensor((layers, 768), "float32"),
+        last: T.Tensor((branches * 64 * 256,), "float16"),
+        bias: T.Tensor((branches, 64), "float32"),
         scale: T.Tensor((11,), "float32"),
         pose: T.Tensor((32,), "float32"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(source)
             T.annotate_dma_only(weights, last)
-            shared = T.alloc_global((8 * 256 * 256,), "float16", scope="global.vtcm")
-            heads = T.alloc_global((3 * 64 * 256,), "float16", scope="global.vtcm")
+            shared = T.alloc_global((layers * 256 * 256,), "float16", scope="global.vtcm")
+            heads = T.alloc_global((branches * 64 * 256,), "float16", scope="global.vtcm")
             a = T.alloc_shared((64, 256), "float16")
             z = T.alloc_shared((64, 256), "float16")
             feature = T.alloc_shared((64, 256), "float16")
@@ -137,7 +140,7 @@ def box_predictions(workers):
                             base,
                         )
                     )
-                    for branch in T.serial(3):
+                    for branch in T.serial(branches):
                         if branch == 1:
                             T.evaluate(T.call_extern("void", "sd_copy_features", a.access_ptr("w"), feature.access_ptr("r")))
                         else:
