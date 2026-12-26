@@ -9,7 +9,7 @@ SOURCE = Path(__file__).with_name("linear.h").read_text()
 
 def linear(k, workers):
     """Use prepared [padded outputs, k] half weights. Tile over rows and outputs."""
-    if k not in (128, 256, 512, 1024) or workers not in (4, 6):
+    if k not in (128, 256, 512, 1024, 2304) or workers not in (4, 6):
         raise ValueError("Unsupported projection")
 
     @T.prim_func
@@ -66,9 +66,13 @@ def linear(k, workers):
     return project
 
 
-def rows_kernel(workers):
+def rows_kernel(workers, custom=None):
     """Row operations on resident buffers. The scheduler supplies compact lengths."""
     src = SOURCE + Path(__file__).with_name("heads.h").read_text() + Path(__file__).with_name("perception.h").read_text()
+    label = "sd_rows"
+    if custom:
+        label, extra = custom
+        src += extra
 
     @T.prim_func
     def transform(
@@ -91,7 +95,7 @@ def rows_kernel(workers):
             T.evaluate(
                 T.call_extern(
                     "void",
-                    "sd_rows",
+                    label,
                     y.access_ptr("w"),
                     a.access_ptr("r"),
                     b.access_ptr("r"),

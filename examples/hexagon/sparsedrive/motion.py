@@ -1,0 +1,107 @@
+"""Four-slot object and ego history, motion modes and command-conditioned paths."""
+
+from pathlib import Path
+
+from .perception import Layers, stripes
+from .projection import rows_kernel
+from .resident import Tensor
+
+JOINT = ["Window", "Pool", "Ego", "Tracks", "History", "Append", "Save", "Short", "Modes", "Expand", "Last", "Widen"]
+
+
+def motion_rows(workers):
+    return rows_kernel(workers, ("sd_joint", Path(__file__).with_name("motion.h").read_text()))
+
+
+class Motion(Layers):
+    def op(self, name, out, *inputs, k=0, limit=10000):
+        args = inputs + (inputs[0],) * (5 - len(inputs))
+        for start, count in stripes(out.rows, limit):
+            self.call((motion_rows,), 0, out, *args, JOINT.index(name), out.rows, out.cols, k, start, count)
+        return out
+
+    def ego(self, status):
+        x = self.p.image
+        for i, m in enumerate((176, 44)):
+            module = f"ego_conv_{i}"
+            windows = self.op("Window", Tensor(m, 2304), x, k=i + 1)
+            b = self.op("Widen", Tensor(1, 256), self.p.weight(module, "bias"))
+            x = self.fc(module, windows, bias=b, relu=bool(i))
+        x = self.op("Pool", Tensor(1, 256), x)
+        a = self.op("Ego", Tensor(1, 11), self.p.weight("motion_priors", "ego"), status, self.p.pose)
+        return x, a
+
+    def append(self, x, ego):
+        return self.op("Append", Tensor(x.rows + 1, x.cols), x, ego)
+
+    def selected(self, name, k):
+        cls = self.p.exports[name + ".classification.5"]
+        order = self.row("Select", Tensor(1, k, "i"), cls, n=cls.cols, rows=cls.rows, k=k)
+        return [
+            self.row("Keep", Tensor(k, 256), self.p.exports[name + "." + key], cls, order) for key in ("instance_feature", "anchor_embed")
+        ]
+
+    def temporal(self, module, x, pos, hist, hpos, stats):
+        query = self.add(x, pos, True)
+        q = self.fc(module, query, "q")
+        k = self.fc(module, self.add(hist, hpos, True), "k")
+        v = self.fc(module, self.fc(module, hist, "value_pre"), "v")
+        # One to four valid keys per row. The short inner products stay FP32.
+        values = self.op("Short", Tensor(901, 512), q, k, v, stats)
+        return self.fc(module, self.fc(module, values, "output", skip=query), "after")
+
+    def modes(self, ego, features):
+        name = "plan" if ego else "motion"
+        count = 18 if ego else 5400
+        prior = self.p.weight("motion_priors", name)
+        wave = self.p.weight("motion_priors", "wavelength")
+        enc = "head.motion_plan_head." + name + "_anchor_encoder."
+        x = self.op(
+            "Modes", Tensor(count, 256), prior, wave, self.p.exports["det.classification.5"], self.p.exports["det.prediction.5"], limit=432
+        )
+        x = self.norm(enc + "2", self.fc(enc + "0", x, relu=True))
+        return self.op("Expand", Tensor(count, 256), self.fc(enc + "3", x), features)
+
+    def build(self):
+        self.tag = "history"
+        t = self.p.exports
+        old_status, new_status = self.p.history("status", 1, 10)
+        old_tracks, tracks = self.p.history("tracks", 901, 4)
+        old_hist, new_hist = self.p.history("features", 3604, 256)
+        old_box, history_box = self.p.history("boxes", 3604, 11)
+        ego, ego_box = self.ego(old_status)
+        ego_pos = self.encode(ego_box)
+        x = self.append(t["det.instance_feature"], ego)
+        pos = self.append(t["det.anchor_embed"], ego_pos)
+        boxes = self.append(t["det.prediction.5"], ego_box)
+        self.op("Tracks", tracks, t["det.classification.5"], t["det.instance_id"], old_tracks, self.p.pose)
+        hist = self.op("History", Tensor(3604, 256), x, old_hist, tracks, self.p.pose)
+        self.op("History", history_box, boxes, old_box, tracks, self.p.pose)
+        hpos = self.encode(history_box)
+        det_key, det_pos = self.selected("det", 50)
+        det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
+        map_key, map_pos = self.selected("map", 10)
+        for i in range(3):
+            self.tag = f"motion.{i}"
+
+            def layer(j, index=i):
+                return f"head.motion_plan_head.layers.{index * 7 + j}"
+
+            x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
+            x = self.attend(layer(1), x, pos, det_key, det_pos)
+            x = self.norm(layer(2), x)
+            x = self.attend(layer(3), x, pos, map_key, map_pos)
+            x = self.norm(layer(4), x)
+            x = self.norm(layer(6), self.ffn(layer(5), x))
+        self.tag = "modes"
+        self.op("Save", new_hist, hist, x)
+        both = self.add(x, pos)
+        mod = "head.motion_plan_head.layers.21"
+        for i, name in enumerate(("motion", "plan")):
+            mode = self.modes(bool(i), both)
+            self.results[f"joint.{i}.classification.0"] = self.branch(mod, name + "_cls", mode, 1)
+            self.results[f"joint.{i}.prediction.0"] = self.branch(mod, name + "_reg", mode, 24 if not i else 12, norm=False)
+        status = self.branch(mod, "plan_status", self.op("Last", Tensor(1, 256), both), 10, norm=False)
+        self.op("Append", new_status, status, status)
+        self.results["joint.1.status.0"] = status
+        return self.finish()

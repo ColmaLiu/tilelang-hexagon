@@ -36,10 +36,10 @@ class Layers(Schedule):
         self.call((rows_kernel,), 0, y, *args, OPS.index(name), rows or y.rows, y.cols if n is None else n, k, start, count or y.rows)
         return y
 
-    def fc(self, module, x, name="", width=None, relu=False, skip=None, offset=0, depth=None, rows=None):
+    def fc(self, module, x, name="", width=None, relu=False, skip=None, offset=0, depth=None, rows=None, bias=None):
         prefix = name + "_" if name else ""
         w = self.p.weight(module, prefix + "weight")
-        b = self.p.weight(module, prefix + "bias")
+        b = bias or self.p.weight(module, prefix + "bias")
         m = rows or x.rows
         n = width or w.rows
         d = depth or x.cols

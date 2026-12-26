@@ -1,0 +1,110 @@
+"""History, planner and decoding checks using fixed upstream perception outputs."""
+
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
+from sparsedrive.device import Heads
+from sparsedrive.decode import DECODE, decoding_rows, unpack
+from sparsedrive.motion import JOINT, motion_rows
+from sparsedrive.resident import metadata
+from tilelang.hexagon.runtime.session import Session, lower_kernels
+
+
+@pytest.mark.parametrize("func,label,entries", [(motion_rows, "Joint", JOINT), (decoding_rows, "Decode", DECODE)])
+def test_operations(func, label, entries):
+    _, s, *_ = lower_kernels([(func(4), [0])])[0]
+    enum = s.split("enum Sd" + label)[1].split("{")[1].split("}")[0]
+    assert [x.strip() for x in enum.split(",") if x.strip()] == entries
+
+
+def test_unpack():
+    x = {
+        key: np.zeros(shape, "f")
+        for key, shape in dict(rank=(300, 5), objects=(301, 51), traj=(300, 150), lines=(100, 42), paths=(18, 12), chosen=(1, 30)).items()
+    }
+    x["objects"][-1, -1] = 17
+    x["rank"][0] = [453, 0.51, 7, 881, 0.85]
+    for length in range(1, 5):
+        row = unpack(x, length)
+        assert row["ego_anchor_queue"][0, -1, -1] == 17 and row["anchor_queue"].shape == (300, length, 10)
+        assert row["instance_ids"].dtype == np.int64 and row["instance_ids"][0] == 881
+        assert row["cls_scores"][0] == np.float32(0.85) and row["scores_3d"][0] == np.float32(0.51)
+    with pytest.raises(ValueError):
+        unpack(x, 5)
+
+
+def frozen(b, g, frame):
+    """Feed identical features, tracks and old queue into the joint stage."""
+    b.reset()
+    b.begin()
+    p = b.program
+    ex = b.ex
+
+    def load(tensor, arr):
+        ex.bind(tensor).write(np.ascontiguousarray(arr, dtype=tensor.dtype))
+
+    def old(key):
+        return p.state[key][0]
+
+    if frame:
+        b.prev = (g["before.timestamp"].item(), g["before.img_metas.0.T_global"])
+        b.length = frame
+        stats = np.zeros((901, 4), "f")
+        stats[:900, 0].view("i")[:] = g["before.queue.prev_instance_id"][0]
+        stats[:900, 1] = g["before.queue.prev_confidence"][0]
+        stats[:900, 2].view("i")[:] = g["before.queue.period"][0]
+        stats[900, 2:3].view("i")[:] = g["before.queue.ego_period"].item()
+        load(old("tracks"), stats)
+        load(old("status"), g["before.queue.prev_ego_status"])
+        for name, source, n in (("features", "instance_feature_queue", 256), ("boxes", "anchor_queue", 11)):
+            buf = np.zeros((901, 4, n), "f")
+            for j in range(frame):
+                buf[:900, 4 - frame + j] = g[f"before.queue.{source}.{j}"][0]
+                buf[900, 4 - frame + j] = g[f"before.queue.ego_{'feature_queue' if n == 256 else source}.{j}"][0, 0]
+            load(old(name), buf)
+    item = {k: g["input.img_metas.0." + k] for k in ("T_global", "T_global_inv")}
+    pose, _ = metadata(dict(img_metas=[item], timestamp=g["input.timestamp"], gt_ego_fut_cmd=g["input.gt_ego_fut_cmd"]), b.prev)
+    load(p.pose, pose)
+    load(p.image, g["packed.0"][0])
+    for key, t in p.exports.items():
+        if key == "det.instance_id":
+            load(t, np.r_[g[key].ravel(), 0])
+        elif key.startswith(("det.", "map.")):
+            load(t, g[key])
+    scores = {}
+    for key, t in b.stage("joint").items():
+        x = ex.read(t).ravel()
+        y = g[key].ravel()
+        scores[key] = float(np.linalg.norm(x - y) / np.linalg.norm(y))
+        assert scores[key] < 0.05 and x @ y > 0.999 * np.linalg.norm(x) * np.linalg.norm(y), scores
+        load(t, y)
+    actual = b.decode(None, None, None, None)
+    for k, v in actual.items():
+        ref = g["decoded." + k]
+        assert v.dtype == ref.dtype and v.shape == ref.shape, k
+        if v.dtype == np.int64:
+            np.testing.assert_array_equal(v, ref, err_msg=k)
+        else:
+            np.testing.assert_allclose(v, ref, atol=1.0e-4, rtol=1.0e-4, err_msg=k)
+    return scores
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not os.getenv("TL_SD_PREPARED") or not os.getenv("TL_SD_GOLDEN"),
+    reason="requires device, prepared weights and golden captures",
+)
+def test_joint_device():
+    import torch
+
+    weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
+    b = Heads(weights, 6 if os.getenv("DSP_ARCH") == "v79" else 4)
+    with Session(b.program.lower()) as s:
+        b.bind(s)
+        for i in (0, 3):
+            with np.load(Path(os.environ["TL_SD_GOLDEN"]) / f"{i:03}.npz") as g:
+                frozen(b, g, i)
