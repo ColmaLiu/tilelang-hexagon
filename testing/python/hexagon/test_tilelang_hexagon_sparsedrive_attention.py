@@ -27,7 +27,9 @@ def test_fused_attention_source(workers):
         assert "tl_hmx_worker_scope" in src
         assert src.count("tl_grid_sync(") == 2
         assert src.count("sd_attention_product<") == 7
-        assert f"sd_attention_softmax<{width}>" in src
+        softmax = re.search(rf"sd_attention_softmax<{width}>\(.*, (\w+)\);", src)
+        assert softmax and f"{softmax[1]} = {132 // workers};" in src
+        assert f"{softmax[1]} = 64;" in src
         assert f"sd_attention_kv<{width},true>" in src
         assert f"sd_attention_kv<{width},false>" in src
         assert ("sd_normalized_merge((" in src) == post
@@ -95,6 +97,7 @@ def test_fused_detection_attention_device():
     with Session([(detection_attention(n, post, workers), [0]) for n, post in CASES]) as session:
         for fn, (args, cold, ref) in zip(session.kernels, expected, strict=True):
             output = session.buffer(ref.nbytes)
+            output.write(np.full_like(ref, np.nan))
             inputs = []
             for a in args:
                 b = session.buffer(a.nbytes)

@@ -9,12 +9,13 @@ from .dense import SOURCE
 
 
 def detection_attention(keys, normalize, workers):
-    """Project K and V once, then mix and merge one 64-query stripe per worker."""
+    """Project K and V once, then mix and merge up to 64 queries per worker."""
     if keys not in (900, 600) or workers not in (4, 6):
         raise ValueError("Invalid detection attention geometry")
     if normalize and keys != 900:
         raise ValueError("Only self-attention includes normalization")
     rows = 900
+    full, tail = divmod(rows, 64 * workers)
     nk = (keys + 63) // 64 * 64
     root = Path(__file__).parent
     source = SOURCE + "".join((root / name).read_text() for name in ("attention_io.h", "attention_rows.h", "attention_fused.h"))
@@ -139,107 +140,104 @@ def detection_attention(keys, normalize, workers):
                     )
             T.sync_grid()
             # All heads share K and V. A worker owns the complete output stripe.
-            for i in T.serial(T.ceildiv(rows, 64 * workers)):
-                r = (i * workers + worker) * 64
-                if r < rows:
-                    T.evaluate(
-                        T.call_extern("void", "sd_attention_input", a.access_ptr("w"), x.access_ptr("r"), p.access_ptr("r"), r, rows)
+            for i in T.serial(full + 1):
+                # Split the last 132 queries into 33 or 22 per worker.
+                # Only the live rows of each 64-row tile may reach the output.
+                count = T.if_then_else(i == full, tail // workers, 64)
+                r = i * workers * 64 + worker * count
+                stop = r + count
+                T.evaluate(T.call_extern("void", "sd_attention_input", a.access_ptr("w"), x.access_ptr("r"), p.access_ptr("r"), r, stop))
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "sd_attention_product<512,512>",
+                        z.access_ptr("w"),
+                        a.access_ptr("r"),
+                        tq.access_ptr("r"),
+                        config.access_ptr("w"),
                     )
+                )
+                for h in T.serial(8):
+                    k = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
+                    v = T.make_tensor_from_addr(T.address_of(vb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
+                    T.annotate_layout({v: make_hmx_weight_layout(v, False)})
+                    T.evaluate(T.call_extern("void", "sd_attention_query", q.access_ptr("w"), z.access_ptr("r"), bq.access_ptr("r"), h))
                     T.evaluate(
                         T.call_extern(
                             "void",
-                            "sd_attention_product<512,512>",
-                            z.access_ptr("w"),
-                            a.access_ptr("r"),
-                            tq.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
-                    for h in T.serial(8):
-                        k = T.make_tensor_from_addr(T.address_of(kb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
-                        v = T.make_tensor_from_addr(T.address_of(vb[h * nk * 64]), (nk, 64), "float16", storage_scope="shared.dyn")
-                        T.annotate_layout({v: make_hmx_weight_layout(v, False)})
-                        T.evaluate(T.call_extern("void", "sd_attention_query", q.access_ptr("w"), z.access_ptr("r"), bq.access_ptr("r"), h))
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_attention_product<{nk},64>",
-                                scores.access_ptr("w"),
-                                q.access_ptr("r"),
-                                k.access_ptr("r"),
-                                config.access_ptr("w"),
-                            )
-                        )
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                f"sd_attention_softmax<{nk}>",
-                                scores.access_ptr("rw"),
-                                mask.access_ptr("r"),
-                                inv.access_ptr("w"),
-                                T.min(rows - r, 64),
-                            )
-                        )
-                        T.gemm(scores, v, result, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void", "sd_attention_tiles", a.access_ptr("w"), result.access_ptr("r"), inv.access_ptr("r"), 0, h
-                            )
-                        )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_product<512,512>",
-                            z.access_ptr("w"),
-                            a.access_ptr("r"),
-                            t0.access_ptr("r"),
+                            f"sd_attention_product<{nk},64>",
+                            scores.access_ptr("w"),
+                            q.access_ptr("r"),
+                            k.access_ptr("r"),
                             config.access_ptr("w"),
                         )
                     )
                     T.evaluate(
                         T.call_extern(
                             "void",
-                            "sd_attention_bias<true>",
-                            z.access_ptr("rw"),
-                            bo.access_ptr("r"),
+                            f"sd_attention_softmax<{nk}>",
+                            scores.access_ptr("rw"),
+                            mask.access_ptr("r"),
+                            inv.access_ptr("w"),
+                            count,
+                        )
+                    )
+                    T.gemm(scores, v, result, clear_accum=True)
+                    T.evaluate(
+                        T.call_extern("void", "sd_attention_tiles", a.access_ptr("w"), result.access_ptr("r"), inv.access_ptr("r"), 0, h)
+                    )
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "sd_attention_product<512,512>",
+                        z.access_ptr("w"),
+                        a.access_ptr("r"),
+                        t0.access_ptr("r"),
+                        config.access_ptr("w"),
+                    )
+                )
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "sd_attention_bias<true>",
+                        z.access_ptr("rw"),
+                        bo.access_ptr("r"),
+                        x.access_ptr("r"),
+                        p.access_ptr("r"),
+                        r,
+                        stop,
+                    )
+                )
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "sd_attention_product<256,512>",
+                        f.access_ptr("w"),
+                        z.access_ptr("r"),
+                        t1.access_ptr("r"),
+                        config.access_ptr("w"),
+                    )
+                )
+                if normalize:
+                    T.evaluate(
+                        T.call_extern("void", "sd_normalized_merge", out.access_ptr("w"), f.access_ptr("r"), ba.access_ptr("r"), r, stop)
+                    )
+                else:
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "sd_store<256>",
+                            out.access_ptr("w"),
+                            f.access_ptr("r"),
+                            ba.access_ptr("r"),
                             x.access_ptr("r"),
-                            p.access_ptr("r"),
                             r,
-                            rows,
+                            stop,
+                            64,
+                            0,
+                            256,
+                            0,
                         )
                     )
-                    T.evaluate(
-                        T.call_extern(
-                            "void",
-                            "sd_attention_product<256,512>",
-                            f.access_ptr("w"),
-                            z.access_ptr("r"),
-                            t1.access_ptr("r"),
-                            config.access_ptr("w"),
-                        )
-                    )
-                    if normalize:
-                        T.evaluate(
-                            T.call_extern(
-                                "void", "sd_normalized_merge", out.access_ptr("w"), f.access_ptr("r"), ba.access_ptr("r"), r, rows
-                            )
-                        )
-                    else:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_store<256>",
-                                out.access_ptr("w"),
-                                f.access_ptr("r"),
-                                ba.access_ptr("r"),
-                                x.access_ptr("r"),
-                                r,
-                                rows,
-                                64,
-                                0,
-                                256,
-                                0,
-                            )
-                        )
 
     return attend
