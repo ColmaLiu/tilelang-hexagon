@@ -138,3 +138,85 @@ def test_direct_device(byte):
         else:
             np.testing.assert_array_equal(got, reference, err_msg=name)
     assert not results
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1"
+    or os.getenv("TL_SD_DUAL") != "1"
+    or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS", "TL_SD_RANGES")),
+    reason="requires a dual cDSP board, a golden frame, folded weights and endpoint calibration",
+)
+def test_dual_dma_device():
+    """Read both halves on both domains, then reuse the arena without a cache join."""
+    from tilelang.hexagon import language as T
+    from tilelang.hexagon.runtime.session import Session
+    from sparsedrive.image import ARENA_SHAPE
+    from sparsedrive.image_packed import PackedEncoder, packed_kernels
+    from sparsedrive.image_stem8 import pack_rgb8
+
+    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
+    if "rgb" not in ranges:
+        pytest.skip("calibrate with --endpoints")
+    rows, channels = ARENA_SHAPE
+    tile = rows // 48
+    assert tile * 48 == rows
+
+    @T.prim_func
+    def reader(X: T.Tensor((rows, channels), "uint8"), Y: T.Tensor((rows, channels), "uint8")):
+        with T.Kernel(4, num_workers=4) as worker:
+            T.annotate_dma_only(X, Y)
+            data = T.alloc_shared((tile, channels), "uint8")
+            for i in T.serial(12):
+                start = (i * 4 + worker) * tile
+                T.dma_copy(X[start : start + tile, :], data)
+                T.dma_wait(0)
+                T.dma_copy(data, Y[start : start + tile, :])
+                T.dma_wait(0)
+
+    options = dict(direct=True, byte=True, rgb8=True)
+    with Session([*packed_kernels(**options), (reader, [1])], processes=2, domains=[3, 4]) as session:
+        encoder = PackedEncoder(session, os.environ["TL_SD_WEIGHTS"], ranges, dual=True, **options)
+        with np.load(os.environ["TL_SD_GOLDEN"]) as g:
+            rgb = pack_rgb8(g["input.img"], encoder.q)
+        copies = [session.buffer(rows * channels, processes=[r]) for r in range(2)]
+        consumers = [(session.kernels[-1], r, (encoder.arena, dst)) for r, dst in enumerate(copies)]
+
+        def read_both(views):
+            encoder.rgb.write(np.ascontiguousarray(views))
+            encoder.run(dma_consumers=True)
+            session.pipeline([consumers], 1)
+            assert 0 < session.last_run_seconds() < 0.040
+            a, b = (np.frombuffer(dst.read(), np.uint8).reshape(6, -1) for dst in copies)
+            np.testing.assert_array_equal(a, b)
+            return a
+
+        original = read_both(rgb)
+        assert np.all(np.ptp(original, axis=1) > 0)
+        assert not np.array_equal(original[0], original[-1])
+        np.testing.assert_array_equal(read_both(rgb[::-1]), original[::-1])
+
+
+@pytest.mark.parametrize("level", [2, 3])
+def test_byte_pyramid_dma_lowering(level):
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from sparsedrive.image_pyramid import pyramid
+
+    outputs = [5] if level == 2 else [4, 5]
+    source = lower_kernels([(pyramid(level, direct=True, byte=True), outputs)])[0][1]
+    transfers = [line for line in source.splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    assert any("Y_w[" in line for line in transfers)
+    assert any("L_w[" in line for line in transfers) == (level == 3)
+    assert "Q6_mxmem_AR_after_cm_sat_ub(" in source
+    assert source.count("sd_join_panels(") >= 2  # declaration and call
+
+
+def test_rgb8_input_order():
+    from sparsedrive.image_stem8 import pack_rgb8
+
+    image = np.zeros((1, 6, 3, 256, 704), np.float32)
+    image[0, 3, :, 255, 703] = [-100, -0.5, 100]
+    packed = pack_rgb8(image, {"rgb": (0.25, 100)})
+    assert packed.shape == (6, 256, 704, 3)
+    assert packed.flags.c_contiguous and packed.dtype == np.uint8
+    np.testing.assert_array_equal(packed[3, -1, -1], [0, 98, 255])
+    assert np.all(packed[0] == 100)

@@ -84,3 +84,7 @@ Set `TL_HEXAGON_DEVICE_TEST=1`, `TL_SD_GOLDEN` to a reference frame NPZ,
 `TL_SD_WEIGHTS` to the folded directory and `TL_SD_RANGES` to the calibration
 JSON to enable device checks in the SparseDrive image tests. The packed
 tests compare the front view with independent NCHW CPU convolutions.
+
+On a board with two cDSPs, also set `TL_SD_DUAL=1` to test the DMA
+handoff across domains. Both readers check the entire arena before and
+after reversing camera order in the same allocation.
