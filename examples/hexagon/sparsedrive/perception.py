@@ -6,7 +6,7 @@ from .attention_fused import detection_attention
 from .refinement import predict_branch, fused_boxes
 from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
 from .line_attention import line_attention
-from .geometry import embed_rows, point_projection
+from .geometry import detection_projection, embed_rows, point_projection
 from .projection import rows_kernel
 from .resident import Schedule, Tensor, align
 
@@ -294,6 +294,26 @@ class Perception(Layers):
             fixed = self.p.initial.results
             points, logits = fixed["points"], fixed["logits"]
             self.sampling_logits(module, cam, output=fixed["camera"])
+        elif x.rows == 900:
+            # Initial object queries are fixed. Only the five later rounds
+            # need both products from the same changing feature rows.
+            points = Tensor(900, 39)
+            logits = Tensor(906, 416)
+            self.call(
+                (detection_projection,),
+                0,
+                points,
+                x,
+                self.packed_weight(module, "offset_weight", 64),
+                self.p.weight(module, "offset_bias"),
+                anchor,
+                self.p.weight(module, "prior"),
+                self.packed_weight(module, "logits_weight", 416),
+                self.p.weight(module, "logits_bias"),
+                logits,
+                pos,
+                cam,
+            )
         else:
             points = self.points(module, x, anchor)
             logits = self.sampling_logits(module, x, camera=(pos, cam))

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.geometry import embed_rows, point_projection
+from sparsedrive.geometry import detection_projection, embed_rows, point_projection
 from sparsedrive.line_attention import line_attention
 from sparsedrive.perception import Perception
 from sparsedrive.resident import Program, Tensor
@@ -263,3 +263,46 @@ def test_fused_boxes_device():
             actual = np.frombuffer(buf.read(), "f").reshape(ref.shape)
             assert np.isfinite(actual).all()
             assert np.linalg.norm(actual - ref) < 0.003 * np.linalg.norm(ref)
+
+
+def test_detection_projection_source():
+    for workers in (4, 6):
+        ((_, src, *_),) = lower_kernels([(detection_projection(workers), [0])])
+        assert src.count("tl_grid_sync(") == 1 and src.count("tl_hexagon_dma_async_submit(") == 2
+        assert src.count("tl_hexagon_hmx_gemm<") == 2
+        assert "sd_box_inputs((" in src and "sd_project_points<13>((" in src and "sd_store<416>((" in src
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_detection_projection_device():
+    """Compare both complete outputs, including the six camera rows in the final tile."""
+    from sparsedrive.dense import camera_projection
+
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    rng = np.random.default_rng(901)
+    kernels = [(point_projection(900, workers), [0]), (camera_projection(900, workers), [3]), (detection_projection(workers), [0])]
+    with Session(kernels) as s:
+
+        def upload(*shape, weight=False):
+            data = rng.uniform(-0.5, 0.5, shape).astype("f")
+            if weight:
+                data = tiles(data.astype("e"))
+            buf = s.buffer(data.nbytes)
+            buf.write(data)
+            return buf
+
+        x = upload(900, 256)
+        offsets = [upload(64, 256, weight=True), upload(64), upload(900, 11), upload(7, 3)]
+        logits = [upload(416, 256, weight=True), upload(416)]
+        pos, cam = upload(900, 256), upload(6, 256)
+        a, b = [s.buffer(900 * 39 * 4) for _ in range(2)]
+        c, d = [s.buffer(906 * 416 * 4) for _ in range(2)]
+        b.write(np.full((900, 39), np.nan, "f"))
+        d.write(np.full((906, 416), np.nan, "f"))
+        s.kernels[0](a, x, *offsets)
+        s.kernels[1](x, *logits, c, pos, cam)
+        s.kernels[2](b, x, *offsets, *logits, d, pos, cam)
+        for old, new in ((a, b), (c, d)):
+            result = new.read()
+            assert np.isfinite(np.frombuffer(result, "f")).all()
+            assert old.read() == result
