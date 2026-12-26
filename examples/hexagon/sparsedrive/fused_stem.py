@@ -7,7 +7,9 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make
 _STEM = Path(__file__).with_name("fused_stem.h").read_text()
 
 
-def fused_stem(integer=False):
+def fused_stem(integer=False, *, packed=False):
+    if packed and not integer:
+        raise ValueError("Packed stem requires an integer output")
     dtype = "uint8" if integer else "float16"
 
     @T.prim_func
@@ -20,6 +22,9 @@ def fused_stem(integer=False):
     ):
         with T.Kernel(4, num_workers=4) as worker:
             T.import_source(_STEM)
+            if packed:
+                T.annotate_dma_only(Y)
+            stripe = T.alloc_shared((16 if packed else 1, 176, 64), "uint8")
             b = T.alloc_shared((64, 160), "float16")
             bias = T.alloc_shared((64,), "float32")
             raw = T.alloc_shared((352 * 160,), "float16", align=2048)
@@ -43,9 +48,21 @@ def fused_stem(integer=False):
                     if integer:
                         tmp = T.alloc_shared((176, 64), "float16")
                         T.evaluate(T.call_extern("void", "sd_ring_pool", tmp.access_ptr("w"), ring.access_ptr("r")))
-                        for i, j in T.Parallel(176, 64):
-                            Y[out, i, j] = T.Cast("uint8", T.min(255.0, T.Cast("float32", tmp[i, j]) * multiplier + 0.5))
+                        if packed:
+                            codes = T.alloc_shared((176, 64), "uint8")
+                            for i, j in T.Parallel(88, 128):
+                                codes[i * 2 + j // 64, j % 64] = T.Cast(
+                                    "uint8", T.min(255.0, T.Cast("float32", tmp[i * 2 + j // 64, j % 64]) * multiplier + 0.5)
+                                )
+                            T.evaluate(T.call_extern("void", "sd_pool_tiles", stripe.access_ptr("w"), codes.access_ptr("r"), turn // 2 - 1))
+                        else:
+                            for i, j in T.Parallel(176, 64):
+                                Y[out, i, j] = T.Cast("uint8", T.min(255.0, T.Cast("float32", tmp[i, j]) * multiplier + 0.5))
                     else:
                         T.evaluate(T.call_extern("void", "sd_ring_pool", T.address_of(Y[out, 0, 0]), ring.access_ptr("r")))
+
+            if packed:
+                T.dma_copy(stripe, Y[worker * 16 : worker * 16 + 16, :, :])
+                T.dma_wait(0)
 
     return stem

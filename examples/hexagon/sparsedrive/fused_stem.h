@@ -62,4 +62,18 @@ static inline void sd_ring_pool(half *out, const half *ring) {
     tl_hvx_store<true>(out + 64 * x, best);
   }
 }
+// Interleave four adjacent RGB stem outputs directly into an HMX tile.
+static inline void sd_pool_tiles(uint8_t *dst, const uint8_t *src, int row) {
+  auto *out = reinterpret_cast<HVX_Vector *>(dst);
+  auto *in = reinterpret_cast<const HVX_Vector *>(src);
+  for (int x = 0; x < 44; ++x) {
+    int g = row * 44 + x;
+    int offset = g / 16 * 32 + g % 16;
+    HVX_VectorPair pairs = Q6_W_vshuff_VVR(in[2 * x + 1], in[2 * x], -1);
+    HVX_VectorPair tiles =
+        Q6_W_vshuff_VVR(Q6_V_hi_W(pairs), Q6_V_lo_W(pairs), -1);
+    out[offset] = Q6_V_lo_W(tiles);
+    out[offset + 16] = Q6_V_hi_W(tiles);
+  }
+}
 #endif
