@@ -34,9 +34,21 @@ def test_image_groups(dual, batched):
     assert [op for group in groups for op in group] == [op for camera in cameras for _, op in stages(camera)]
 
 
-@pytest.mark.parametrize("dual", [False, True])
-def test_batch(dual):
+@pytest.mark.parametrize(
+    "dual,arch,workers,rounds",
+    [
+        (True, "v73", 4, 2),
+        (False, "v73", 4, 2),
+        (False, "v79", 4, 2),
+        (False, "v79", 6, 3),
+        (False, "v81", 6, 2),
+    ],
+    ids=["dual", "board", "four_workers", "phone", "other_arch"],
+)
+def test_batch(dual, arch, workers, rounds, monkeypatch):
+    monkeypatch.setenv("HEXAGON_DSP_ARCH", arch)
     b = Heads.__new__(Heads)
+    b.program = SimpleNamespace(workers=workers)
     b.dual = dual
     b.encoder = None
     b.control = None
@@ -73,8 +85,9 @@ def test_batch(dual):
         assert items[4] == (det, [(1, 1, ("private", "old"))] * 2)
         assert items[5] == "published"
     else:
-        assert labels == ("det", "det", "map", "map", "joint_decoded")
-        assert [len(group) for group in items] == [6, 6, 3, 3, 3]
+        count = 6 // rounds
+        assert labels == ("det",) * count + ("map",) * count + ("joint_decoded",)
+        assert [len(group) for group in items] == [2 * rounds] * count + [rounds] * count + [3]
         original = [op for name in b.graphs for group in b.groups(name) for op in group]
         assert [op for group in items for op in group] == original
 
@@ -84,7 +97,7 @@ def test_batch(dual):
     session.pipeline_batch.assert_called_once_with(items, call_limit_ms=40, control=None)
     assert b.times["joint" if dual else "joint_decoded"] == [1] and b.device_ms == 25
 
-    b.program = SimpleNamespace(image=object())
+    b.program.image = object()
     b.pack = lambda _: b.program.image
     b.prepare = lambda meta: setattr(b, "pending", 1)
     session.pipeline_batch.side_effect = RuntimeError("incomplete")
@@ -222,7 +235,8 @@ def test_runner_stem(rgb8, monkeypatch):
     or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_PREPARED", "TL_SD_WEIGHTS", "TL_SD_RANGES", "TL_SD_STEM_OUTPUTS")),
     reason="requires two input frames, FP16 stem calibration and same-target decoded outputs",
 )
-def test_fp16_stem_device():
+@pytest.mark.parametrize("dual", [False, True] if os.getenv("DSP_ARCH") == "v73" else [False])
+def test_fp16_stem_device(dual):
     import json
 
     import torch
@@ -233,11 +247,11 @@ def test_fp16_stem_device():
     weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
     ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
     q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
-    dual = os.environ["DSP_ARCH"] == "v73"
+    workers = 4 if os.environ["DSP_ARCH"] == "v73" else 6
     options = dict(processes=2, domains=[3, 4]) if dual else {}
     precision = dict(direct=True, byte=True, rgb8=False)
     image = packed_kernels(**precision, batch_c5=True)
-    heads = Heads(weights, 4 if dual else 6, quantization=q)
+    heads = Heads(weights, workers, quantization=q)
     with Session(image + heads.program.lower(), **options) as session, np.load(os.environ["TL_SD_STEM_OUTPUTS"]) as expected:
         encoder = PackedEncoder(session, os.environ["TL_SD_WEIGHTS"], ranges, dual=dual, **precision)
         runner = Runner(heads.bind(session, index=len(image), encoder=encoder))

@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from tilelang.hexagon.runtime.env import current_environment
+
 from .decode import Decoding, unpack
 from .motion import Motion
 from .perception import Perception
@@ -116,8 +118,6 @@ class Heads:
                 yield [op for _, op in self.encoder.stages(camera)]
 
     def paired_rounds(self, name):
-        # The two cDSPs only exchange results after all six refinements.
-        # Two rounds per call reduce waits and leave margin under 40 ms.
         groups = self.groups(name)
         for first, second in zip(groups, groups, strict=True):
             yield first + second
@@ -129,8 +129,13 @@ class Heads:
             for group in self.image_groups():
                 yield "image", group
         if not self.dual:
-            # A single process needs no publication between refinements.
+            # Use triples only on the measured six-worker v79 configuration.
+            triples = self.program.workers == 6 and current_environment().get("HEXAGON_DSP_ARCH") == "v79"
             for name in ("det", "map"):
+                if not triples:
+                    for group in self.paired_rounds(name):
+                        yield name, group
+                    continue
                 rounds = self.groups(name)
                 for first, second, third in zip(rounds, rounds, rounds, strict=True):
                     yield name, first + second + third
