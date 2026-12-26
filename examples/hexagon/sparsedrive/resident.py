@@ -133,7 +133,7 @@ class Executor:
         self.kernels = dict(zip(p.kernels, session.kernels[kernel_start:]))
         self.p = p
         sizes = p.sizes | {"work": max(g.work_size for g in schedules)}
-        self.buffers = {name: session.buffer(size, processes=[process]) for name, size in sizes.items() if size}
+        self.buffers = {name: session.buffer(size, processes=[process] if name == "work" else None) for name, size in sizes.items() if size}
         self.buffers["constant"].write(p.weights())
         self.buffers["old"].write(bytes(sizes["old"]))
 
