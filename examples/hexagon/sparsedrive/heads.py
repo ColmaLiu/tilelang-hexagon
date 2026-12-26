@@ -212,3 +212,48 @@ def sampling(rows=900, patches=False):
                 )
 
     return sample
+
+
+def query_sampler(rows=900, workers=4):
+    """Build a per-query tap list in VTCM. Set ahead=0 to disable prefetch."""
+    if rows not in (900, 100) or workers not in (4, 6):
+        raise ValueError("Expected box or line queries on four or six workers")
+    p = 13 if rows == 900 else 300
+    src = SOURCE + Path(__file__).with_name("points.h").read_text()
+
+    @T.prim_func
+    def read_points(
+        image: T.Tensor((89760, 256), "float16"),
+        xyz: T.Tensor((rows, p, 3), "float32"),
+        weight: T.Tensor((rows, p, 6, 4, 8), "float32"),
+        proj: T.Tensor((6, 4, 4), "float32"),
+        out: T.Tensor((rows, 256), "float32"),
+        first: T.int32,
+        count: T.int32,
+        ahead: T.int32,
+        merge: T.int32,
+    ):
+        with T.Kernel(workers, num_workers=workers) as worker:
+            T.import_source(src)
+            temp = T.alloc_shared((14960 + 16 * p * 12,), "int32")
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "sd_gather",
+                    out.access_ptr("w"),
+                    image.access_ptr("r"),
+                    xyz.access_ptr("r"),
+                    weight.access_ptr("r"),
+                    proj.access_ptr("r"),
+                    temp.access_ptr("w"),
+                    first,
+                    count,
+                    p,
+                    worker,
+                    workers,
+                    ahead,
+                    merge,
+                )
+            )
+
+    return read_points

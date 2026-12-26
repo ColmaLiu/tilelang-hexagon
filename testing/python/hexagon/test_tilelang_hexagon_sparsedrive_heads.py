@@ -45,6 +45,8 @@ def test_attention(n):
 @pytest.mark.parametrize("rows", [100, 900])
 def test_sampling(rows):
     direct = source(heads.sampling(rows))
+    query = source(heads.query_sampler(rows, workers=6))
+    assert "sd_gather(" in query and "l2fetch(" in query
     patch = source(heads.sampling(rows, patches=True))
     assert "tl_hexagon_dma_async_submit" not in direct
     assert "tl_hexagon_dma_async_submit" in patch and "tl_hexagon_dma_async_wait" in patch
