@@ -5,9 +5,9 @@
 
 // Each projection already contains the bias. Remove one copy before
 // broadcasting the six camera contributions over all candidate rows.
-static inline void sd_distribution(float *out, const float *features,
-                                   const float *camera, const float *bias,
-                                   float *scratch, int p) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_distribution(float *out, const float *features, const float *camera,
+                const float *bias, float *scratch, int p) {
   auto tmp = reinterpret_cast<HVX_Vector *>(scratch);
   int steps = 6 * p;
   auto peak = tl_hvx_splat_f(-3e38f);

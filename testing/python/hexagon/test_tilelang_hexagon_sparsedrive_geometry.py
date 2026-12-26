@@ -130,3 +130,12 @@ def test_packed_attention_source():
         (a, b) = lower_kernels([(attention_tiles(900, n, workers), [4]), (merge_tiles(workers), [0])])
         assert "sd_attention_tiles((&" in a[1]
         assert "sd_copy_tiles((&" in b[1]
+
+
+def test_softmax_targets():
+    from sparsedrive.camera import distribution
+    from sparsedrive.projection import rows_kernel
+    import re
+
+    for _, src, *_ in lower_kernels([(distribution(100, 4), [0]), (rows_kernel(4), [0])]):
+        assert re.search(r"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline void\s+sd_(distribution|probability)\(", src)

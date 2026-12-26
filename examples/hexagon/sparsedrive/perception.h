@@ -60,8 +60,8 @@ static inline void sd_points(float *dst, const float *a, const float *off,
 
 // Each vector contains four points and eight independent feature groups.
 // Include every camera and level in the denominator before masking samples.
-static inline void sd_probability(float *out, const float *src, int p,
-                                  HVX_Vector *tmp) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_probability(float *out, const float *src, int p, HVX_Vector *tmp) {
   auto in = reinterpret_cast<const HVX_Vector *>(src);
   int count = 6 * 4 * p / 4;
   HVX_Vector m = in[0];
@@ -132,10 +132,10 @@ enum SdRow {
   Ids,
   Embed
 };
-static inline void sd_rows(float *y, const float *a, const float *b,
-                           const float *c, const float *d, const float *e,
-                           int op, int rows, int n, int k, int start, int count,
-                           int worker, int workers, void *scratch) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_rows(float *y, const float *a, const float *b, const float *c,
+        const float *d, const float *e, int op, int rows, int n, int k,
+        int start, int count, int worker, int workers, void *scratch) {
   auto idx = reinterpret_cast<const int32_t *>(c);
   if (op == Select) {
     if (worker)
