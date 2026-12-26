@@ -54,11 +54,12 @@ def workspace(calls, retained):
 class Program:
     """Bind prepared tensors without modifying weights or their layout."""
 
-    def __init__(self, prepared, workers, *, optimized=False, sampler=None):
+    def __init__(self, prepared, workers, *, optimized=False, sampler=None, fused=False):
         self.params = prepared["modules"] | prepared["frame_graph"]
         self.constants = {}
         self.workers = workers
-        self.optimized = optimized
+        self.optimized = optimized or fused
+        self.fused = fused
         self.sampler = sampler
         self.sizes = {"old": 0, "new": 0, "input": 0, "constant": 0, "image": 0, "outputs": 0}
         self.kernels = {}
@@ -67,7 +68,7 @@ class Program:
         self.image = self.reserve(89760, 256, "image", "e")
         self.pose = self.reserve(1, 32, "input")
         self.camera = self.reserve(6, 16, "input")
-        if optimized:
+        if self.optimized:
             self.clock = self.reserve(workers, 64 * 8, "input", "int64")
 
     def reserve(self, rows, cols, pool, dtype="f"):

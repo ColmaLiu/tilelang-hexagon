@@ -11,10 +11,10 @@ from .resident import Program, Executor, bundle, metadata
 class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
 
-    def __init__(self, weights, workers, *, optimized=False, sampler=None):
+    def __init__(self, weights, workers, *, optimized=False, sampler=None, fused=False):
         if workers not in (4, 6):
             raise ValueError("Expected four or six workers")
-        p = self.program = Program(weights, workers, optimized=optimized, sampler=sampler)
+        p = self.program = Program(weights, workers, optimized=optimized, sampler=sampler, fused=fused)
         self.graphs = {name: [Perception(p).build(name, warm) for warm in (False, True)] for name in ("det", "map")}
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
 

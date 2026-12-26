@@ -2,8 +2,11 @@
 
 import numpy as np
 
+from .attention_io import project_heads, merge_heads
+from .attention_rows import attention_rows
+from .refinement import predict_branch
 from .dense import dense, feed_forward, tiles, anchor_branch
-from .camera import distribution, factors
+from .camera import distribution, factors, shared_distribution
 from .heads import attention, query_sampler
 from .projection import linear, rows_kernel
 from .resident import Schedule, Tensor, align
@@ -137,8 +140,44 @@ class Layers(Schedule):
             out.append(z)
         return self.row("Embed", Tensor(a.rows, 256), *out) if det else out[0]
 
+    def decoupled(self, module, x, pos, key, key_pos, cold):
+        m, n = x.rows, key.rows
+        if n > m or key_pos.rows < n:
+            raise ValueError("Invalid decoupled attention")
+
+        def params(name, width=512):
+            return (self.packed_weight(module, name + "_weight", width), self.p.weight(module, name + "_bias"))
+
+        q, k, v = [Tensor(8 * align(rows, 64), 64, "e") for rows in (m, n, n)]
+        self.call(
+            (project_heads,),
+            0,
+            q,
+            k,
+            v,
+            x,
+            pos,
+            key,
+            key_pos,
+            *params("q"),
+            *params("k"),
+            *params("v"),
+            *params("value_pre"),
+            m,
+            n,
+            int(cold),
+        )
+        mask = self.p.constant(("mask", n), np.where(np.arange(align(n, 64)) < n, 0, -1.0e30).astype("f"))
+        y = Tensor(q.rows, 64)
+        self.call((attention_rows, m, n), 4, q, k, v, mask, y)
+        out = Tensor(m, 256)
+        self.call((merge_heads,), 0, out, y, x, pos, *params("output"), *params("after", 256), m)
+        return out
+
     def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False):
         decouple = "after_weight" in self.p.params[module]
+        if decouple and self.p.fused:
+            return self.decoupled(module, x, pos, key or x, key_pos or pos, cold)
         q = self.add(x, pos, decouple)
         m = q.rows
         d = q.cols // 8
@@ -161,7 +200,42 @@ class Layers(Schedule):
         out = self.fc(module, merged, "output", skip=q if decouple else x)
         return self.fc(module, out, "after") if decouple else out
 
+    def prediction(self, module, name, x, n, depth, norm):
+        key = (module, name, "hidden")
+        if key not in self.p.constants:
+            weights = []
+            params = np.zeros((2 * depth, 3, 256), "f")
+            data = self.p.params[module]
+            for i in range(2 * depth):
+                layer = f"{name}_linear{i}"
+                weights.append(tiles(np.asarray(data[layer + "_weight"])))
+                params[i, 0] = np.asarray(data[layer + "_bias"])
+                if norm and (i + 1) % depth == 0:
+                    group = f"{name}_norm{i // depth}"
+                    params[i, 1] = np.asarray(data[group + "_gamma"])
+                    params[i, 2] = np.asarray(data[group + "_beta"])
+            self.p.constant(key, np.concatenate(weights))
+            self.p.constant((module, name, "affine"), params)
+        last = f"{name}_linear{2 * depth}"
+        head = self.packed_weight(module, last + "_weight", 64)
+        out = Tensor(x.rows, n)
+        self.call(
+            (predict_branch, depth, norm),
+            0,
+            out,
+            x,
+            self.p.constants[key][0],
+            self.p.constants[module, name, "affine"][0],
+            head,
+            self.p.weight(module, last + "_bias"),
+            x.rows,
+            n,
+        )
+        return out
+
     def branch(self, module, name, x, n, depth=1, norm=True):
+        if self.p.fused:
+            return self.prediction(module, name, x, n, depth, norm)
         for i in range(2):
             for j in range(depth):
                 x = self.fc(module, x, f"{name}_linear{i * depth + j}", relu=True)
@@ -197,8 +271,9 @@ class Perception(Layers):
             logits = self.fc(module, base, "logits", 32 * p)
             prob = Tensor(r, 192 * p)
             bias = self.p.weight(module, "logits_bias")
-            for start, count in stripes(r, 300 if p == 13 else 24):
-                self.call((distribution, r), 0, prob, logits, bias, start, count)
+            method = shared_distribution if self.p.fused else distribution
+            for start, count in stripes(r, r if self.p.fused else (300 if p == 13 else 24)):
+                self.call((method, r), 0, prob, logits, bias, start, count)
         else:
             base = self.row("Camera", Tensor(6 * r, 256), self.add(x, pos), cam)
             logits = self.fc(module, base, "logits", 32 * p)
