@@ -91,12 +91,21 @@ static inline void sd_visible(int32_t *data, const float *xyz,
       guard = guard > scale ? guard : scale;
     }
     guard *= 0x1p-16f;
+    // Collect 32 visible points on the stack, then write three vectors to
+    // VTCM. The padding loop below also flushes the last partial group.
+    alignas(128) SdVisible line;
     auto append = [&](int j, float u, float v) __attribute__((always_inline)) {
-      auto &a = hits[valid / 32];
-      a.u[valid % 32] = u;
-      a.v[valid % 32] = v;
-      a.index[valid % 32] = j + ((p == 13 ? j / 13 : j / 300) << 16);
+      line.u[valid % 32] = u;
+      line.v[valid % 32] = v;
+      line.index[valid % 32] = j + ((p == 13 ? j / 13 : j / 300) << 16);
       ++valid;
+      if (valid % 32 == 0) {
+        auto dst = reinterpret_cast<HVX_Vector *>(hits + valid / 32 - 1);
+        auto src = reinterpret_cast<const HVX_Vector *>(&line);
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+      }
     };
     auto exact = [&](int j) {
       auto pt = base + j * 3;
@@ -347,7 +356,9 @@ sd_pack_terms(HVX_Vector *dst, const HVX_Vector *src, int p) {
   auto data = reinterpret_cast<const float *>(src);
   int j = 0;
   for (; j + 4 <= p; j += 4) {
-    auto read = [&](int i) { return tl_hvx_loadu(data + (i * p + j) * 8); };
+    auto read = [&](int i) TL_HEXAGON_VECTOR_INLINE {
+      return tl_hvx_loadu(data + (i * p + j) * 8);
+    };
     auto ab = Q6_W_vshuff_VVR(read(1), read(0), -32);
     auto cd = Q6_W_vshuff_VVR(read(3), read(2), -32);
     auto lo = Q6_W_vshuff_VVR(Q6_V_lo_W(cd), Q6_V_lo_W(ab), -64);
