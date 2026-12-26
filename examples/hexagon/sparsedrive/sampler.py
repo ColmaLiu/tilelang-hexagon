@@ -7,33 +7,35 @@ from tilelang.hexagon import language as T
 SOURCE = Path(__file__).with_suffix(".h").read_text()
 
 
-def patch_sampler(rows=900, workers=4):
-    """Sample a DMA-only feature arena. Process [first, first + count)."""
+def patch_sampler(rows=900, workers=4, *, byte=False):
+    """Sample rows [first, first + count) from an aligned DMA-only pyramid.
+
+    The packed image uses six consecutive P2..P5 pyramids, 256 channels per
+    pixel. Points, probabilities, projection and output are float32. Pass
+    probabilities before masking invalid views. With byte=True, append a
+    float32 (2, 4) tensor of scales and integer zero points in level order.
+    The image must be visible in DDR before invoking this kernel.
+    """
     if rows not in (900, 100) or workers not in (4, 6):
         raise ValueError("Expected box or line queries on four or six workers")
     p = 13 if rows == 900 else 300
-    n = rows * p
+    # Reserve every point for every camera, even if all views overlap.
+    n = (rows * p + 31) // 32 * 32
     height = 5
     width = 12
 
-    @T.prim_func
-    def sample(
-        image: T.Tensor((89760, 256), "float16"),
-        xyz: T.Tensor((rows, p, 3), "float32"),
-        weight: T.Tensor((rows, p, 6, 4, 8), "float32"),
-        proj: T.Tensor((6, 4, 4), "float32"),
-        out: T.Tensor((rows, 256), "float32"),
-        first: T.int32,
-        count: T.int32,
-    ):
+    dtype = "uint8" if byte else "float16"
+
+    @T.macro
+    def run(image, xyz, weight, proj, out, first, count, quant):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(SOURCE)
             T.annotate_dma_only(image)
             partial = T.alloc_global((workers, rows, 256), "float32", scope="global.vtcm")
-            points = T.alloc_global((6, n * 3 + 1), "int32", scope="global.vtcm")
+            points = T.alloc_global((6, n * 3 + 32), "int32", scope="global.vtcm")
             taps = T.alloc_shared((n * 4,), "int32")
             jobs = T.alloc_shared((1024,), "int32")
-            tile = T.alloc_shared((2, height, width, 256), "float16")
+            tile = T.alloc_shared((2, height, width, 256), dtype)
             T.evaluate(
                 T.call_extern(
                     "void",
@@ -51,14 +53,17 @@ def patch_sampler(rows=900, workers=4):
             )
             T.evaluate(T.call_extern("void", "sd_init", T.address_of(partial[worker, 0, 0]), count))
             T.sync_grid()
-            for t in T.serial(24 // workers):
-                cam = T.if_then_else(workers == 4, t, (t + worker) % 6)
-                level = T.if_then_else(workers == 4, (t + worker) % 4, t)
+            T.evaluate(T.call_extern("void", "sd_assign", jobs.access_ptr("w"), points.access_ptr("r"), n, worker, workers))
+            for t in T.serial(jobs[1023]):
+                cam = jobs[960 + t * 2]
+                level = jobs[961 + t * 2]
                 T.evaluate(
                     T.call_extern(
-                        "void", "sd_partition", jobs.access_ptr("w"), taps.access_ptr("w"), T.address_of(points[cam, 0]), cam, level, p
+                        "void", "sd_partition", jobs.access_ptr("w"), taps.access_ptr("w"), T.address_of(points[cam, 0]), cam, level
                     )
                 )
+                # Each 11 x 4 bin owns a 12 x 5 patch including its halo.
+                # Start the next five row transfers before using this patch.
                 for i in T.serial(jobs[0] + 1):
                     if i < jobs[0]:
                         for j in T.serial(height):
@@ -69,24 +74,86 @@ def patch_sampler(rows=900, workers=4):
                     else:
                         T.dma_wait()
                     if i > 0:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_apply",
-                                T.address_of(partial[worker, 0, 0]),
-                                T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
-                                taps.access_ptr("r"),
-                                weight.access_ptr("r"),
-                                jobs[(i - 1) * 2 + 3],
-                                cam,
-                                level,
-                                first,
-                                p,
+                        if byte:
+                            expanded = T.alloc_shared((height, width, 256), "float16")
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "sd_expand",
+                                    expanded.access_ptr("w"),
+                                    T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
+                                    quant.access_ptr("r"),
+                                    level,
+                                )
                             )
-                        )
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "sd_apply",
+                                    T.address_of(partial[worker, 0, 0]),
+                                    expanded.access_ptr("r"),
+                                    taps.access_ptr("r"),
+                                    weight.access_ptr("r"),
+                                    jobs[(i - 1) * 2 + 3],
+                                    cam,
+                                    level,
+                                    first,
+                                    p,
+                                )
+                            )
+                        else:
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    "sd_apply",
+                                    T.address_of(partial[worker, 0, 0]),
+                                    T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
+                                    taps.access_ptr("r"),
+                                    weight.access_ptr("r"),
+                                    jobs[(i - 1) * 2 + 3],
+                                    cam,
+                                    level,
+                                    first,
+                                    p,
+                                )
+                            )
             T.sync_grid()
             T.evaluate(
                 T.call_extern("void", "sd_combine", out.access_ptr("w"), partial.access_ptr("r"), first, count, rows, worker, workers)
             )
 
+    if byte:
+
+        @T.prim_func
+        def sample_bytes(
+            image: T.Tensor((89760, 256), "uint8"),
+            xyz: T.Tensor((rows, p, 3), "float32"),
+            weight: T.Tensor((rows, p, 6, 4, 8), "float32"),
+            proj: T.Tensor((6, 4, 4), "float32"),
+            out: T.Tensor((rows, 256), "float32"),
+            first: T.int32,
+            count: T.int32,
+            quant: T.Tensor((2, 4), "float32"),
+        ):
+            run(image, xyz, weight, proj, out, first, count, quant)
+
+        return sample_bytes
+
+    @T.prim_func
+    def sample(
+        image: T.Tensor((89760, 256), "float16"),
+        xyz: T.Tensor((rows, p, 3), "float32"),
+        weight: T.Tensor((rows, p, 6, 4, 8), "float32"),
+        proj: T.Tensor((6, 4, 4), "float32"),
+        out: T.Tensor((rows, 256), "float32"),
+        first: T.int32,
+        count: T.int32,
+    ):
+        run(image, xyz, weight, proj, out, first, count, proj)
+
     return sample
+
+
+def byte_sampler(rows=900, workers=4):
+    """Factory for the heads program when its image buffer holds unsigned bytes."""
+    return patch_sampler(rows, workers, byte=True)

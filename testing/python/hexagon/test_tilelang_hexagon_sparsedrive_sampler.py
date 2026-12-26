@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.sampler import patch_sampler  # noqa: E402
+from sparsedrive.sampler import byte_sampler, patch_sampler  # noqa: E402
 from tilelang.hexagon.runtime.session import Session, lower_kernels  # noqa: E402
 from tilelang.hexagon.runtime.sequence import Run  # noqa: E402
 
@@ -53,4 +53,72 @@ def test_sampler_golden_device():
             session.run_sequence([Run(fn, (*args, out, 0, n))])
             assert not np.frombuffer(out.read(), "f").any()
             for buf in [*args, out]:
+                buf.free()
+
+
+def edge_case(byte):
+    """One active camera and point per row. Three quarters of the mass falls on invalid views."""
+    image = np.empty((89760, 256), "B" if byte else "e")
+    quant = np.array([[0.5, 0.25, 0.125, 0.0625], [121, 110, 131, 137]], "f")
+    levels = (0, 11264, 14080, 14784, 14960)
+    for i in range(4):
+        v = (i + 1) * (-1) ** i
+        image.reshape(6, 14960, 256)[:, levels[i] : levels[i + 1]] = v / quant[0, i] + quant[1, i] if byte else v
+    # Two interior probes, four exact exclusions, two exterior points and two partially padded points.
+    uv = np.array(
+        [
+            [0.5, 0.5],
+            [0.25, 0.625],
+            [0, 0.5],
+            [1, 0.5],
+            [0.5, 0],
+            [0.5, 1],
+            [-0.001, 0.25],
+            [1.001, 0.25],
+            [1 / 704, 1 / 256],
+            [1 - 1 / 704, 1 - 1 / 256],
+        ],
+        "f",
+    )
+    xyz = np.zeros((100, 300, 3), "f")
+    xyz[3:13, 0, :2] = uv
+    xyz[:, :, 2] = 1
+    matrix = np.zeros((6, 4, 4), "f")
+    matrix[0] = np.diag([704, 256, 1, 1])
+    weights = np.zeros((100, 300, 6, 4, 8), "f")
+    weights[3:13, 0, :4, :, :] = 1 / 16
+    expected = np.zeros((10, 256), "f")
+    expected[:2] = -2 / 16
+    expected[-2:] = sum((0.5 + 1 / (4 << i)) ** 2 * (i + 1) * (-1) ** i for i in range(4)) / 16
+    return image, xyz, weights, matrix, quant, expected
+
+
+def test_byte_contract():
+    code = lower_kernels([(byte_sampler(100, 4), [4])])[0][1]
+    assert "sd_expand(" in code and "tl_hexagon_dma_async_submit" in code
+    assert "uint8_t*" in code
+
+
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a device")
+def test_sampler_edges_device():
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    with Session([(patch_sampler(100, workers, byte=byte), [4]) for byte in (False, True)]) as session:
+        for byte, fn in zip((False, True), session.kernels):
+            image, xyz, weights, matrix, quant, expected = edge_case(byte)
+            original = np.full((100, 256), -100, "f")
+            params = []
+            for x in (image, xyz, weights, matrix, original, quant):
+                b = session.buffer(x.nbytes)
+                b.write(x)
+                params.append(b)
+            args = (*params[:5], 3, 10)
+            if byte:
+                args += (params[5],)
+            session.run_sequence([Run(fn, args)])
+            got = np.frombuffer(params[4].read(), "f").reshape(100, 256)
+            np.testing.assert_allclose(got[3:13], expected, atol=2.0e-5, rtol=0.002)
+            np.testing.assert_array_equal(got[5:11], 0)
+            np.testing.assert_array_equal(got[:3], original[:3])
+            np.testing.assert_array_equal(got[13:], original[13:])
+            for buf in params:
                 buf.free()
