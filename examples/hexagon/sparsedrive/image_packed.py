@@ -18,7 +18,7 @@ def packed_kernels(*, direct=False, byte=False, rgb8=False):
     direct = direct or byte
     kernels = [(stem8(), [2])] if rgb8 else [(fused_stem(True, packed=True), [3])]
     kernels.extend((residual(level, direct), [3]) for level in range(2, 6))
-    kernels.extend((pyramid(level, direct, byte), [4, 5]) for level in range(5, 1, -1))
+    kernels.extend((pyramid(level, direct, byte), [4, 5] if level > 2 else [5]) for level in range(5, 1, -1))
     return kernels
 
 

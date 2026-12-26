@@ -139,9 +139,11 @@ def pyramid(level, direct=False, byte=False):
             if worker == 0:
                 T.dma_copy(Smooth, x[:n_smooth])
                 T.dma_wait(0)
-            if worker == 1:
-                T.dma_copy(y, L)
-                T.dma_wait(0)
+            # No finer level consumes the lateral result at P2.
+            if level > 2:  # noqa: SIM102 - specialize before generating the worker branch
+                if worker == 1:
+                    T.dma_copy(y, L)
+                    T.dma_wait(0)
             T.sync_grid()
             affine = T.make_tensor_from_addr(T.address_of(x[2304 * 256]), (2, 256), "float32", storage_scope="shared.dyn")
             for i in T.serial(T.ceildiv(tiles, workers)):

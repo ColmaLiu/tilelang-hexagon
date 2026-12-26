@@ -31,9 +31,9 @@ static inline void sd_down(uint8_t *dst, const uint8_t *src, int tile,
 
 // All three source rows are in VTCM. C5 stores six groups per row.
 // Ignore the final two lanes in its last group at both right borders.
-static inline void sd_neighbors(uint8_t *dst, const uint8_t *src, int tile,
-                                int down, int height, int width, int channels,
-                                int zero) {
+static inline void sd_neighbors_general(uint8_t *dst, const uint8_t *src,
+                                        int tile, int down, int height,
+                                        int width, int channels, int zero) {
   auto *out = reinterpret_cast<HVX_Vector *>(dst);
   auto *in = reinterpret_cast<const HVX_Vector *>(src);
   int pitch = (width + 3) / 4, panels = channels / 32;
@@ -79,6 +79,66 @@ static inline void sd_neighbors(uint8_t *dst, const uint8_t *src, int tile,
       }
     }
   }
+}
+
+// One panel covers 16 groups of four sites. For the middle tiles all
+// three source rows exist. Walk the groups in order, retaining the last
+// two vectors. Only the horizontal image boundaries need replacement.
+template <int Offset, int Pitch, int Panels>
+static inline void sd_row(HVX_Vector *__restrict dst,
+                          const HVX_Vector *__restrict src, int tile, int x,
+                          HVX_Vector fill) {
+  int start = 16 * tile + Offset;
+  for (int j = 0; j < Panels; ++j) {
+    auto *plane = src + j * 16;
+    auto *row = dst + j * 16;
+    HVX_Vector previous = *sd_group(plane, start - 1, Panels * 32);
+    HVX_Vector center = *sd_group(plane, start, Panels * 32);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 16; ++i) {
+      HVX_Vector next = *sd_group(plane, start + i + 1, Panels * 32);
+      HVX_Vector before = (x + i == 0 || x + i == Pitch) ? fill : previous;
+      HVX_Vector after = (x + i + 1 == Pitch) ? fill : next;
+      row[i] =
+          Q6_V_vor_VV(Q6_Vw_vasl_VwR(center, 8), Q6_Vuw_vlsr_VuwR(before, 24));
+      row[Panels * 16 + i] = center;
+      row[2 * Panels * 16 + i] =
+          Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(center, 8), Q6_Vw_vasl_VwR(after, 24));
+      previous = center;
+      center = next;
+    }
+  }
+}
+
+template <int Pitch, int Panels>
+static inline void sd_wide(uint8_t *dst, const uint8_t *src, int tile,
+                           int zero) {
+  auto *out = reinterpret_cast<HVX_Vector *>(dst);
+  auto *in = reinterpret_cast<const HVX_Vector *>(src);
+  int x = tile * 16 % Pitch;
+  HVX_Vector fill = Q6_Vb_vsplat_R(zero);
+  sd_row<-Pitch, Pitch, Panels>(out, in, tile, x, fill);
+  sd_row<0, Pitch, Panels>(out + 48 * Panels, in, tile, x, fill);
+  sd_row<Pitch, Pitch, Panels>(out + 96 * Panels, in, tile, x, fill);
+}
+
+static inline void sd_neighbors(uint8_t *dst, const uint8_t *src, int tile,
+                                int down, int height, int width, int channels,
+                                int zero) {
+  // A wide tile crosses at most one row boundary. Allow an extra
+  // four-site group at either end for the horizontal look-ahead.
+  int pitch = width / 4;
+  if (!down && tile * 16 > pitch && tile * 16 + 16 + pitch < height * pitch) {
+    if (width == 176 && channels == 256)
+      return sd_wide<44, 8>(dst, src, tile, zero);
+    if (width == 176 && channels == 64)
+      return sd_wide<44, 2>(dst, src, tile, zero);
+    if (width == 88 && channels == 256)
+      return sd_wide<22, 8>(dst, src, tile, zero);
+    if (width == 88 && channels == 128)
+      return sd_wide<22, 4>(dst, src, tile, zero);
+  }
+  sd_neighbors_general(dst, src, tile, down, height, width, channels, zero);
 }
 
 // Convert directly from the exact T.gemm result to the next activation
