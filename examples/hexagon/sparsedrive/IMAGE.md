@@ -58,12 +58,20 @@ dual = False
 options = dict(processes=2, domains=[3, 4]) if dual else {}
 ranges = json.loads(Path(os.environ["RANGES"]).read_text())
 precision = dict(direct=True, byte=True, rgb8=True)
-with Session(packed_kernels(**precision), **options) as session:
+with Session(packed_kernels(**precision, batch_c5=True), **options) as session:
     encoder = PackedEncoder(session, os.environ["WEIGHTS"], ranges, dual=dual, **precision)
     encoder.rgb.write(pack_rgb8(images, encoder.q))
     timings = encoder.run()
     # Consume encoder.arena in this Session before writing the next frame.
 ```
+
+With `batch_c5=True`, each cDSP finishes C4 for three views before
+sharing the C5 filters across them. The three pyramids then run in
+camera order. The result layout and parameter format stay the same.
+`run()` submits all six views together. When building a custom schedule,
+include every `stages(i)` in order, for i in 0 through 5 on one cDSP
+or 0 through 2 on two cDSPs. The third view in a group finishes all
+three outputs. Omit `batch_c5` for independent single-camera calls.
 
 To share the Session, append the encoder kernels to a larger list and
 pass their starting index to `PackedEncoder` as `start`. The default handoff
