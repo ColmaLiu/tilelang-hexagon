@@ -2,8 +2,7 @@
 
 import numpy as np
 
-from .attention_io import project_heads, merge_tiles, normalized_merge
-from .attention_rows import attention_tiles
+from .attention_fused import detection_attention
 from .refinement import predict_branch, box_branches
 from .dense import dense, feed_forward, tiles, anchor_part, camera_projection
 from .line_attention import line_attention
@@ -116,40 +115,17 @@ class Layers(Schedule):
 
     def decoupled(self, module, x, pos, key, key_pos, cold, post=None):
         m, n = x.rows, key.rows
-        if n > m or key_pos.rows < n:
+        if m != 900 or n not in (600, 900) or key_pos.rows < n:
             raise ValueError("Invalid decoupled attention")
 
         def params(name, width=512):
             return (self.packed_weight(module, name + "_weight", width), self.p.weight(module, name + "_bias"))
 
-        q, k, v = [Tensor(8 * align(rows, 64), 64, "e") for rows in (m, n, n)]
-        self.call(
-            (project_heads,),
-            0,
-            q,
-            k,
-            v,
-            x,
-            pos,
-            key,
-            key_pos,
-            *params("q"),
-            *params("k"),
-            *params("v"),
-            *params("value_pre"),
-            m,
-            n,
-            int(cold),
-        )
         mask = self.p.constant(("mask", n), np.where(np.arange(align(n, 64)) < n, 0, -1.0e30).astype("f"))
-        y = Tensor(q.rows, 64, "e")
-        self.call((attention_tiles, m, n), 4, q, k, v, mask, y)
         out = Tensor(m, 256)
-        if post is None:
-            self.call((merge_tiles,), 0, out, y, x, pos, *params("output"), *params("after", 256), m)
-        else:
-            weight, _ = params("after", 256)
-            affine = self.p.constant(
+        after, bias = params("after", 256)
+        if post is not None:
+            bias = self.p.constant(
                 (module, "merge"),
                 np.stack(
                     [
@@ -159,8 +135,24 @@ class Layers(Schedule):
                     ]
                 ),
             )
-            self.call((normalized_merge,), 0, out, y, x, pos, *params("output"), weight, affine, m)
-
+        self.call(
+            (detection_attention, n, post is not None),
+            0,
+            out,
+            x,
+            pos,
+            key,
+            key_pos,
+            *params("q"),
+            *params("k"),
+            *params("v"),
+            *params("value_pre"),
+            *params("output"),
+            after,
+            bias,
+            mask,
+            int(cold),
+        )
         return out
 
     def prediction(self, module, name, x, n, depth=1, norm=True):

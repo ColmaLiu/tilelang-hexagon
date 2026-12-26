@@ -9,7 +9,9 @@ from .dense import SOURCE
 from .projection import SOURCE as LINEAR
 
 ROOT = Path(__file__).parent
-ATTENTION = LINEAR + SOURCE + (ROOT / "ffn.h").read_text() + (ROOT / "motion_attention.h").read_text()
+ATTENTION = (
+    LINEAR + SOURCE + (ROOT / "ffn.h").read_text() + (ROOT / "attention_rows.h").read_text() + (ROOT / "motion_attention.h").read_text()
+)
 
 
 def small_attention(objects, workers):

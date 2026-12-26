@@ -84,8 +84,47 @@ static inline void sd_motion_heads(half *dst, const half *src) {
   }
 }
 
+TL_HEXAGON_IEEE_ARITHMETIC static inline void sd_object_softmax(half *scores) {
+  constexpr int D = 64;
+  auto *a = reinterpret_cast<HVX_Vector *>(scores);
+  const int tail = 19;
+  auto scale = tl_hvx_splat_hf(184.664965f);
+  for (int i = 0; i < 16; i++) {
+    HVX_Vector col[D / 32];
+    for (int j = 0; j < D / 32; j++)
+      col[j] = a[j * 16 + i];
+    col[D / 32 - 1] = Q6_V_vmux_QVV(Q6_Q_vsetq_R(tail * 4), col[D / 32 - 1],
+                                    Q6_Vh_vsplat_R(0xfc00));
+    auto peak = col[0];
+    peak = Q6_Vhf_vmax_VhfVhf(peak, col[1]);
+    for (int r = 64; r >= 4; r /= 2)
+      peak = Q6_Vhf_vmax_VhfVhf(peak, Q6_V_vror_VR(peak, r));
+    HVX_VectorPair exp[D / 32];
+    for (int j = 0; j < D / 32; j++)
+      exp[j] = tl_hvx_convert_hf_to_sf(sd_attention_exp(col[j], peak, scale));
+    HVX_Vector inv[2] = {Q6_V_lo_W(exp[0]), Q6_V_hi_W(exp[0])};
+    {
+      inv[0] = tl_hvx_add_sf(inv[0], Q6_V_lo_W(exp[1]));
+      inv[1] = tl_hvx_add_sf(inv[1], Q6_V_hi_W(exp[1]));
+    }
+    for (int t = 0; t < 2; t++) {
+      for (int r = 64; r >= 4; r /= 2)
+        inv[t] = tl_hvx_add_sf(inv[t], Q6_V_vror_VR(inv[t], r));
+      inv[t] = tl_hvx_recip_vsf(inv[t]);
+    }
+    for (int j = 0; j < D / 32; j++)
+      a[j * 16 + i] =
+          tl_hvx_convert_sf_to_hf(tl_hvx_mul_sf(Q6_V_lo_W(exp[j]), inv[0]),
+                                  tl_hvx_mul_sf(Q6_V_hi_W(exp[j]), inv[1]));
+  }
+}
+
 template <int D>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void sd_motion_softmax(half *scores) {
+  if constexpr (D == 64) {
+    sd_object_softmax(scores);
+    return;
+  }
   auto *a = reinterpret_cast<HVX_Vector *>(scores);
   const int tail = D == 64 ? 19 : 10;
   auto scale = tl_hvx_splat_f(D == 64 ? .125f : .1767766952966369f);
