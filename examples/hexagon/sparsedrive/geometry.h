@@ -10,17 +10,42 @@ static inline void sd_embed_rows(half *dst, const float *x, int base,
   for (int i = 0; i < 64; i += 2) {
     auto out =
         reinterpret_cast<HVX_Vector *>(dst) + (i / 32) * 64 + (i % 32) / 2;
-    for (int j = 0; j < 4; j++)
-      out[j * 16] = Q6_V_vzero();
-    for (int t = 0; t < 2; t++) {
-      int r = base + i + t;
-      if (r < rows) {
-        for (int j = 0; j < count; j++) {
-          reinterpret_cast<half *>(out + 16 * (j / 32))[2 * (j % 32) + t] =
-              half(x[r * Stride + j]);
-        }
-      }
+    for (int j = 0; j < 4; j++) {
+      auto read = [&](int r) -> HVX_Vector {
+        int left = count - j * 32;
+        if (r >= rows || left <= 0)
+          return Q6_V_vzero();
+        auto src = x + r * Stride + j * 32;
+        if (left >= 32)
+          return tl_hvx_loadu(src);
+        auto v = tl_hvx_load_bytes(src, left * 4);
+        return Q6_V_vmux_QVV(Q6_Q_vsetq_R(left * 4), v, Q6_V_vzero());
+      };
+      out[j * 16] = tl_hvx_convert_sf_to_hf(read(base + i), read(base + i + 1));
     }
+  }
+}
+
+// Each of the 20 line anchors gives 15 pairs of offsets. Interleave one
+// height for every pair, repeating each of the five heights three times.
+static inline void sd_line_points(float *dst, const float *anchor,
+                                  const float *offset, const float *bias,
+                                  HVX_Vector heights) {
+  for (int j = 0; j < 20; j++) {
+    auto a = tl_hvx_splat_f(anchor[2 * j]);
+    auto b = tl_hvx_splat_f(anchor[2 * j + 1]);
+    auto ab = Q6_V_lo_W(Q6_W_vshuff_VVR(b, a, -4));
+    auto z = tl_hvx_add_sf(tl_hvx_loadu(offset + 30 * j),
+                           tl_hvx_loadu(bias + 30 * j));
+    auto xy = tl_hvx_add_sf(z, ab);
+    auto lo = __builtin_shufflevector(
+        xy, heights, 0, 1, 32, 2, 3, 33, 4, 5, 34, 6, 7, 35, 8, 9, 36, 10, 11,
+        37, 12, 13, 38, 14, 15, 39, 16, 17, 40, 18, 19, 41, 20, 21);
+    auto hi = __builtin_shufflevector(
+        xy, heights, 42, 22, 23, 43, 24, 25, 44, 26, 27, 45, 28, 29, 46, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    tl_hvx_storeu(dst + 45 * j, lo);
+    tl_hvx_store_bytes(dst + 45 * j + 32, hi, 13 * 4);
   }
 }
 
@@ -28,20 +53,26 @@ template <int Points>
 static inline void sd_project_points(float *dst, float *tile,
                                      const float *anchor, const float *prior,
                                      const float *bias, int base, int rows) {
-  constexpr int n = Points == 13 ? 64 : 640;
-  constexpr int width = Points == 13 ? 11 : 40;
-  for (int i = 0; i < 64 && base + i < rows; i++) {
-    auto x = tile + i * n;
-    for (int j = 0; j < n; j += 32)
-      tl_hvx_store<true>(x + j, tl_hvx_add_sf(tl_hvx_load<true>(x + j),
-                                              tl_hvx_load<true>(bias + j)));
-    sd_points(dst + (base + i) * Points * 3, anchor + (base + i) * width, x,
-              prior, Points);
+  if constexpr (Points == 300) {
+    alignas(128) float heights[32] = {};
+    for (int j = 0; j < 15; j++)
+      heights[j] = prior[j / 3];
+    auto h = tl_hvx_load<true>(heights);
+    for (int i = 0; i < 64 && base + i < rows; i++)
+      sd_line_points(dst + (base + i) * 900, anchor + (base + i) * 40,
+                     tile + i * 640, bias, h);
+  } else {
+    for (int i = 0; i < 64 && base + i < rows; i++) {
+      alignas(128) float offsets[32];
+      tl_hvx_store<true>(offsets,
+                         tl_hvx_add_sf(tl_hvx_load<true>(tile + i * 64),
+                                       tl_hvx_load<true>(bias)));
+      sd_points(dst + (base + i) * 39, anchor + (base + i) * 11, offsets, prior,
+                13);
+    }
   }
 }
-#endif
-#ifndef TL_SPARSEDRIVE_EMBED_LAYER
-#define TL_SPARSEDRIVE_EMBED_LAYER
+
 static inline void sd_embed_layer(half *z, float *out, const half *tile,
                                   const float *params, int base, int rows,
                                   int layer) {

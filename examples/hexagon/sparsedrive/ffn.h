@@ -2,11 +2,11 @@
 #define TL_SPARSEDRIVE_FFN
 
 // Normalize one row in registers, keeping centered variance and affine math
-// in FP32. Broadcast the same reduction lane to every output channel.
+// in FP32. Each butterfly stage halves the period of the sum.
 static inline HVX_Vector sd_horizontal(HVX_Vector v) {
   for (int i = 64; i >= 4; i /= 2)
     v = tl_hvx_add_sf(v, Q6_V_vror_VR(v, i));
-  return Q6_V_vsplat_R(Q6_R_vextract_VR(v, 0));
+  return v;
 }
 
 template <int N>
@@ -108,20 +108,25 @@ static inline void sd_anchor_input(half *dst, float *scales, const float *x,
   for (int i = 0; i < m; i += 2) {
     auto target = reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * (Width / 2) +
                   (i & 31) / 2;
-    for (int j = 0; j < Width / 32; j++)
-      target[j * 16] = Q6_V_vzero();
-    for (int t = 0; t < 2; t++) {
+    auto read = [&](int t) -> HVX_Vector {
       int r = base + i + t;
       scales[i + t] = 1;
       if (r >= rows)
-        continue;
+        return Q6_V_vzero();
       auto src = x + r * 11 + start;
-      if (!start)
-        scales[i + t] = sd_center_scale(src);
-      for (int j = 0; j < size; j++)
-        reinterpret_cast<half *>(target)[j * 2 + t] =
-            half(src[j] / scales[i + t]);
-    }
+      auto vals = Q6_V_vmux_QVV(Q6_Q_vsetq_R(size * 4),
+                                tl_hvx_load_bytes(src, size * 4), Q6_V_vzero());
+      if (start == 0) {
+        float scale = sd_center_scale(src);
+        scales[i + t] = scale;
+        if (scale > 1)
+          vals = tl_hvx_mul_sf(vals, tl_hvx_splat_f(1.f / scale));
+      }
+      return vals;
+    };
+    target[0] = tl_hvx_convert_sf_to_hf(read(0), read(1));
+    for (int j = 1; j < Width / 32; j++)
+      target[j * 16] = Q6_V_vzero();
   }
 }
 

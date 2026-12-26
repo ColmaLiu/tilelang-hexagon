@@ -14,6 +14,7 @@ sd_attention_rows(half *scores, const float *bias, float *inverse,
     auto src = reinterpret_cast<HVX_Vector *>(scores) + (i >> 5) * (Width / 2) +
                (i & 31) / 2;
     HVX_Vector peak[2] = {tl_hvx_splat_f(-3e38f), tl_hvx_splat_f(-3e38f)};
+#pragma clang loop unroll_count(2)
     for (int j = 0; j < Width / 32; j++) {
       auto pair = tl_hvx_convert_hf_to_sf(src[j * 16]);
       auto b = tl_hvx_load<true>(bias + j * 32);
@@ -29,6 +30,7 @@ sd_attention_rows(half *scores, const float *bias, float *inverse,
         peak[t] = Q6_Vsf_vmax_VsfVsf(peak[t], Q6_V_vror_VR(peak[t], r));
     }
     HVX_Vector sums[2] = {Q6_V_vzero(), Q6_V_vzero()};
+#pragma clang loop unroll_count(2)
     for (int j = 0; j < Width / 32; j++) {
       auto a = tl_hvx_exp_vsf(tl_hvx_sub_sf(v[2 * j], peak[0]));
       auto b = tl_hvx_exp_vsf(tl_hvx_sub_sf(v[2 * j + 1], peak[1]));
@@ -41,6 +43,25 @@ sd_attention_rows(half *scores, const float *bias, float *inverse,
         sums[t] = tl_hvx_add_sf(sums[t], Q6_V_vror_VR(sums[t], r));
       inverse[i + t] = __builtin_bit_cast(
           float, Q6_R_vextract_VR(tl_hvx_recip_vsf(sums[t]), 0));
+    }
+  }
+}
+
+// The output projection contracts all eight heads. Narrow directly into its
+// interleaved activation layout after the FP32 division by the softmax mass.
+static inline void sd_attention_tiles(half *out, const half *term,
+                                      const float *inverse, int start,
+                                      int head) {
+  for (int i = 0; i < 64; i += 2) {
+    auto a = tl_hvx_splat_f(inverse[i]);
+    auto b = tl_hvx_splat_f(inverse[i + 1]);
+    int source = (i / 32) * 32 + (i % 32) / 2;
+    int dest = ((start + i) / 32) * 256 + head * 32 + (i % 32) / 2;
+    for (int j = 0; j < 32; j += 16) {
+      auto pair = tl_hvx_convert_hf_to_sf(
+          reinterpret_cast<const HVX_Vector *>(term)[source + j]);
+      reinterpret_cast<HVX_Vector *>(out)[dest + j] = tl_hvx_convert_sf_to_hf(
+          tl_hvx_mul_sf(Q6_V_lo_W(pair), a), tl_hvx_mul_sf(Q6_V_hi_W(pair), b));
     }
   }
 }

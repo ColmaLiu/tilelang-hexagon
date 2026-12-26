@@ -2,8 +2,8 @@
 
 import numpy as np
 
-from .attention_io import project_heads, merge_heads
-from .attention_rows import attention_rows
+from .attention_io import project_heads, merge_heads, merge_tiles
+from .attention_rows import attention_rows, attention_tiles
 from .refinement import predict_branch
 from .dense import dense, feed_forward, tiles, anchor_branch, anchor_part
 from .line_attention import line_attention
@@ -200,10 +200,11 @@ class Layers(Schedule):
             int(cold),
         )
         mask = self.p.constant(("mask", n), np.where(np.arange(align(n, 64)) < n, 0, -1.0e30).astype("f"))
-        y = Tensor(q.rows, 64)
-        self.call((attention_rows, m, n), 4, q, k, v, mask, y)
+        packed = self.direct_embeddings
+        y = Tensor(q.rows, 64, "e" if packed else "f")
+        self.call((attention_tiles if packed else attention_rows, m, n), 4, q, k, v, mask, y)
         out = Tensor(m, 256)
-        self.call((merge_heads,), 0, out, y, x, pos, *params("output"), *params("after", 256), m)
+        self.call((merge_tiles if packed else merge_heads,), 0, out, y, x, pos, *params("output"), *params("after", 256), m)
         return out
 
     def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False):

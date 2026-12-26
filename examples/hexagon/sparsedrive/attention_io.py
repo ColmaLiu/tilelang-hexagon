@@ -106,11 +106,17 @@ def project_heads(workers):
     return project
 
 
-def merge_heads(workers):
+def merge_tiles(workers):
+    return merge_heads(workers, packed=True)
+
+
+def merge_heads(workers, *, packed=False):
+    input_dtype = "float16" if packed else "float32"
+
     @T.prim_func
     def merge(
         out: T.Tensor((1,), "float32"),
-        attended: T.Tensor((1,), "float32"),
+        attended: T.Tensor((1,), input_dtype),
         x: T.Tensor((1,), "float32"),
         pos: T.Tensor((1,), "float32"),
         wo: T.Tensor((512 * 512,), "float16"),
@@ -147,11 +153,20 @@ def merge_heads(workers):
             for i in T.serial(T.ceildiv(rows, 64 * workers)):
                 r = (i * workers + worker) * 64
                 if r < rows:
-                    T.evaluate(
-                        T.call_extern(
-                            "void", "sd_attention_input<true>", a.access_ptr("w"), attended.access_ptr("r"), pos.access_ptr("r"), r, rows
+                    if packed:
+                        T.evaluate(T.call_extern("void", "sd_copy_tiles", a.access_ptr("w"), attended.access_ptr("r"), r))
+                    else:
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_attention_input<true>",
+                                a.access_ptr("w"),
+                                attended.access_ptr("r"),
+                                pos.access_ptr("r"),
+                                r,
+                                rows,
+                            )
                         )
-                    )
                     T.gemm(a, mo, z, transpose_B=True, clear_accum=True)
                     T.evaluate(
                         T.call_extern(

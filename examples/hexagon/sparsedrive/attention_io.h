@@ -1,6 +1,13 @@
 #ifndef TL_SPARSEDRIVE_ATTENTION_IO
 #define TL_SPARSEDRIVE_ATTENTION_IO
 
+static inline void sd_copy_tiles(half *dst, const half *src, int base) {
+  auto x = reinterpret_cast<const HVX_Vector *>(src + base * 512);
+  auto y = reinterpret_cast<HVX_Vector *>(dst);
+  for (int i = 0; i < 512; i++)
+    y[i] = x[i];
+}
+
 // A decoupled attention input concatenates a feature and its embedding.
 // A joined result instead gathers one consecutive pair of lanes per head.
 template <bool Join>

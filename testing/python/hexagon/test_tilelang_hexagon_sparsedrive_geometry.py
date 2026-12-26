@@ -82,3 +82,51 @@ def test_line_attention_device():
             z = half(half(exp) @ v) / exp.sum(axis=2, keepdims=True)
             ref = project(3, z.transpose(1, 0, 2).reshape(100, 256)) + x
             assert np.linalg.norm(got - ref) < 0.003 * np.linalg.norm(ref)
+
+
+@pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_projected_points_device():
+    rng = np.random.default_rng(12)
+
+    def data(*shape):
+        return rng.uniform(-0.5, 0.5, shape).astype("f")
+
+    with Session([(point_projection(n, 4), [0]) for n in (100, 900)]) as s:
+
+        def put(x):
+            buf = s.buffer(x.nbytes)
+            buf.write(x)
+            return buf
+
+        for kernel, (n, d, p, c) in zip(s.kernels, [(100, 40, 300, 640), (900, 11, 13, 64)]):
+            x, a, b = data(n, 256), data(n, d), data(c)
+            w = (data(c, 256) * 0.08).astype("e")
+            offsets = (x.astype("e").astype("f") @ w.astype("f").T).astype("e").astype("f") + b
+            ref = np.empty((n, p, 3), "f")
+            if n == 100:
+                prior = data(5)
+                ref[:, :, :2] = np.repeat(a.reshape(n, 20, 2), 15, axis=1) + offsets[:, :600].reshape(n, p, 2)
+                ref[:, :, 2] = np.tile(np.repeat(prior, 3), 20)
+            else:
+                prior = data(7, 3)
+                ref[:, :7] = prior
+                ref[:, 7:] = 1 / (1 + np.exp(-offsets[:, :18].reshape(n, 6, 3))) - 0.5
+                ref *= np.exp(a[:, None, 3:6])
+                left, right = ref[:, :, 0].copy(), ref[:, :, 1].copy()
+                ref[:, :, 0] = left * a[:, 7, None] - right * a[:, 6, None]
+                ref[:, :, 1] = left * a[:, 6, None] + right * a[:, 7, None]
+                ref += a[:, None, :3]
+            out = s.buffer(ref.nbytes)
+            kernel(out, put(x), put(tiles(w)), put(b), put(a), put(prior))
+            got = np.frombuffer(out.read(), "f").reshape(ref.shape)
+            np.testing.assert_allclose(got, ref, rtol=0.001, atol=0.002)
+
+
+def test_packed_attention_source():
+    from sparsedrive.attention_rows import attention_tiles
+    from sparsedrive.attention_io import merge_tiles
+
+    for workers, n in [(4, 900), (6, 600)]:
+        (a, b) = lower_kernels([(attention_tiles(900, n, workers), [4]), (merge_tiles(workers), [0])])
+        assert "sd_attention_tiles((&" in a[1]
+        assert "sd_copy_tiles((&" in b[1]
