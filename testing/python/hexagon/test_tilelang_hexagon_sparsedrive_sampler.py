@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.sampler import byte_sampler, patch_sampler  # noqa: E402
+from sparsedrive.sampler import byte_sampler, fused_byte_sampler, fused_sampler, patch_sampler  # noqa: E402
 from tilelang.hexagon.runtime.session import Session, lower_kernels  # noqa: E402
 from tilelang.hexagon.runtime.sequence import Run  # noqa: E402
 
@@ -23,7 +23,8 @@ def test_dma_sampler(rows, workers):
     assert "sd_visible(" in code and "sd_partition(" in code
     assert "tl_hexagon_dma_async_submit" in code
     assert "tl_hexagon_dma_async_wait(tl_dma_async, 5)" in code
-    assert code.count("tl_grid_sync(") == 2
+    assert code.count("tl_grid_sync(") == 3
+    assert "sd_stage(" in code
 
 
 @pytest.mark.skipif(
@@ -99,21 +100,41 @@ def test_byte_contract():
     assert "uint8_t*" in code
 
 
+@pytest.mark.parametrize("factory, rows, workers", [(fused_sampler, 900, 6), (fused_byte_sampler, 100, 4)])
+def test_fused_contract(factory, rows, workers):
+    code = lower_kernels([(factory(rows, workers), [4])])[0][1]
+    assert "sd_camera_table(" in code and "sd_factors_for_samples(" in code
+    assert code.count("tl_grid_sync(") == 4
+    assert "tl_hexagon_dma_async_submit" in code
+
+
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires a device")
 def test_sampler_edges_device():
     workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
-    with Session([(patch_sampler(100, workers, byte=byte), [4]) for byte in (False, True)]) as session:
-        for byte, fn in zip((False, True), session.kernels):
+    formats = [(False, False), (True, False), (False, True), (True, True)]
+    kernels = [(patch_sampler(100, workers, byte=byte, fused=fused), [4]) for byte, fused in formats]
+    with Session(kernels) as session:
+        for (byte, fused), fn in zip(formats, session.kernels):
             image, xyz, weights, matrix, quant, expected = edge_case(byte)
             original = np.full((100, 256), -100, "f")
+            data = [image, xyz, weights, matrix, original]
+            if fused:
+                # The first point has equal logits on all four levels.
+                # Of four equally probable cameras only one is visible.
+                bias = np.linspace(-10, 10, 4 * 300 * 8, dtype="f").reshape(4, 300, 8)
+                logits = np.full((106, 4, 300, 8), -100, "f")
+                logits[:100, :, 0] = 0
+                logits[100:104] = bias
+                data[2] = logits
+                data.append(bias)
+            if byte:
+                data.append(quant)
             params = []
-            for x in (image, xyz, weights, matrix, original, quant):
+            for x in data:
                 b = session.buffer(x.nbytes)
                 b.write(x)
                 params.append(b)
-            args = (*params[:5], 3, 10)
-            if byte:
-                args += (params[5],)
+            args = (*params[:5], 3, 10, *params[5:])
             session.run_sequence([Run(fn, args)])
             got = np.frombuffer(params[4].read(), "f").reshape(100, 256)
             np.testing.assert_allclose(got[3:13], expected, atol=2.0e-5, rtol=0.002)
