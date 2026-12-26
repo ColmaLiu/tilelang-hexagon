@@ -1,182 +1,125 @@
-# SparseDrive heads
+# Run SparseDrive small stage 2
 
-Use the prepared stage 2 checkpoint with its `tilelang_weights` dictionary.
-Follow the [encoder setup](IMAGE.md) for the convolution weights and ranges.
-Use `rgb8=False` with the FP16 stem calibration or `rgb8=True` with the
-byte stem. The runner accepts the same normalized images in both cases.
-Keep one Session and one runner alive for a stream, in frame order.
-The example uses four workers per cDSP on the dual board.
-For a single cDSP set `dual = False` and use four workers on v73 or six on v79.
-On the SM8750 we also set `options["rpc_pm_qos"] = True` before opening the
-Session to request 100 µs CPU wake-up latency. This is optional and leaves
-the grouping unchanged. We kept the driver default on the board.
+[Prepare the public checkpoint, calibration views and frame inputs](IMAGE.md).
+Use a [configured Hexagon environment](../../../docs/hexagon_backend.md)
+with `HEXAGON_DSP_ARCH=v73` for the SA8650P or `v79` for the SM8750.
+Keep `SD_DATA` from preparation and run from the repository root.
 
-```python
-import json
+```bash
+export PYTHONPATH="$PWD/examples/hexagon:${PYTHONPATH:-}"
+python - <<'PY'
 import os
 from pathlib import Path
 
-import numpy as np
-import torch
+from sparsedrive.device import open_runner
+from sparsedrive.frames import load_frame
 
-from tilelang.hexagon.runtime.session import Session
-from sparsedrive.device import Heads
-from sparsedrive.image_conv import quant_range
-from sparsedrive.image_packed import PackedEncoder, packed_kernels
-from sparsedrive.runner import Runner
-
-weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-ranges = json.loads(Path(os.environ["RANGES"]).read_text())
-q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
-dual, workers = True, 4
-options = dict(processes=2, domains=[3, 4]) if dual else {}
-precision = dict(direct=True, byte=True, rgb8=True)
-image = packed_kernels(**precision, batch_c5=True)
-heads = Heads(weights, workers, quantization=q)
-with Session(image + heads.program.lower(), **options) as session:
-    encoder = PackedEncoder(session, os.environ["WEIGHTS"], ranges, dual=dual, **precision)
-    runner = Runner(heads.bind(session, index=len(image), encoder=encoder))
-    for frame in frames:
+root = Path(os.environ["SD_DATA"])
+with open_runner(root / "prepared.pth", root / "encoder") as runner:
+    for i in range(81):
+        frame = load_frame(root / "frames" / f"{i:03}.npz")
         result = runner.run(frame)
-        print(result.outputs["final_planning"], result.milliseconds)
+        print(i, result.outputs["final_planning"], result.milliseconds)
+PY
 ```
 
-Each frame supplies normalized FP32 RGB `img` shaped (1, 6, 3, 256, 704),
-FP32 `projection_mat` shaped (1, 6, 4, 4), a timestamp in seconds,
-a three-element route command `gt_ego_fut_cmd` and a one-element list
-`img_metas` containing `T_global` and `T_global_inv` as 4 by 4 matrices.
-Keep timestamps and transforms at source precision until computing the
-time and pose differences. Call `runner.reset()` to start a new stream.
+The input is six normalized RGB views in FP32 `img` (1, 6, 3, 256, 704),
+FP32 `projection_mat` (1, 6, 4, 4), a timestamp in seconds,
+`gt_ego_fut_cmd` (1, 3) in right, left, straight order and one
+`img_metas` record containing `T_global` and `T_global_inv` (4, 4).
+Keep timestamps and transforms in FP64 until computing the differences.
+`load_frame` also supplies the image dimensions for the upstream model.
 
-For saved features omit the encoder, bind with index zero and use
-`runner.run(frame, pyramid=features)`. Supply a contiguous (89760, 256)
-camera-major array, P2 through P5 in order within each camera. Use UINT8
-with the exact encoder scales and zero points, or FP16 with `quantization=None`.
-The checked CPU path uses `Runner(FloatHeads(model))` with an initialized
-upstream model in inference mode.
+Keep one runner for the whole stream, including the gap between the
+two mini validation scenes. Call `runner.reset()` to start a new stream.
+The signed 32-bit ID counter can use 900 IDs per frame, so reset before
+exceeding 2,386,092 frames even if all intervals are invalid.
+For identical motion logits the decoder takes the first maximum, while
+PyTorch `topk` may break the tie differently and change the selected plan.
 
-The batched C5 encoder shares filters across three views. The runner
-submits all camera stages together, then refines detections and map
-lines six times each before motion, planning and decoding.
+## Execution
 
-With one cDSP, six workers and `HEXAGON_DSP_ARCH=v79`, the batched
-byte pyramid uses four calls, in order.
+The encoder uses fitted INT8 weights, byte RGB and a byte pyramid.
+The heads use FP16 matrix products, FP32 geometry and persistent state.
+Each perception head refines its predictions six times.
+The Session requests performance mode and TURBO_L3 core and bus targets.
+The phone also requests DDR performance and 100 µs FastRPC PM QoS.
+The board keeps the driver default for PM QoS.
 
-| Item in `heads.times` | Work |
-|---|---|
-| `image_det` | All camera stages and detection rounds 1–2 |
-| `det` | Detection rounds 3–6 |
-| `map` | Map rounds 1–3 |
-| `map_joint_decoded` | Map rounds 4–6, joint prediction and decoding |
+| Target | Workers | Batch schedule |
+|---|---|---|
+| SA8650P, v73 | 4 on each of domains 3 and 4 | Image, three pairs of parallel detection and map rounds, join, motion and planning, publish, decode |
+| SM8750, v79 | 6 on domain 3 | Image with detection 1–2, detection 3–6, map 1–3, map 4–6 with motion, planning and decode |
 
-When supplying saved features, using an FP16 pyramid or running without
-batched C5 on that target, each perception call covers three rounds.
-Other single-cDSP configurations use pairs. In these cases the last
-call combines joint prediction and decoding.
+On the board the first cDSP predicts motion for object rows 0 through
+447. The second handles rows 448 through 899 and the ego vehicle.
+Both match tracks against the entire previous frame. The state swap
+happens after decoding and optional checks. A failed comparison leaves
+the previous generation available for retry. Each batch item has a
+40 ms guard. It cannot interrupt an active DSP call. If the Session
+closes on timeout, open a new runner and replay from the stream start.
+Check the grouping again for a different camera overlap or system load.
 
-With two cDSPs, detection and map run independently for two rounds per call.
-They publish their outputs before joint prediction. The first cDSP
-handles object rows 0 through 447. The second handles rows 448 through
-899 and the ego vehicle. Both match tracks against the entire previous
-frame. Each updates only its own rows. The outputs sit between the two
-resident generations of state, so one cache operation can publish the
-outputs and the new state before decoding. The runner swaps generations
-only after decoding and optional checks succeed.
-Each batch item has a 40 ms budget. The guard cannot interrupt a running
-DSP call. If an item reaches the limit, the runtime closes the Session.
-Create a fresh Session, bind the encoder and heads again and replay the
-stream from its start or a saved state. A failed comparison with a live
-Session leaves the preceding generation available for retry.
+`result.milliseconds["device"]` measures the batch on the target.
+`runner.backend.times` breaks it down by item. The total includes
+host packing, metadata, transfers, unpacking and the state swap.
+It excludes input preprocessing, setup and optional checks.
 
-`result.milliseconds["device"]` spans the batch on the device.
-`heads.times` breaks this interval down by item in milliseconds.
-`result.milliseconds["total"]` includes host packing, metadata, transfers,
-unpacking and the state swap. It excludes input preprocessing, setup and
-optional checks. Enable `intermediates=True` in `Heads` for all refinement
-outputs during golden comparisons.
+### Measured configuration
 
-Detection computes projections, masked attention and the output merge
-in one kernel. Detection, map and the 51-key motion attention use an
-FP16 approximation of the exponential. They sum the mass in FP32.
-The ten-key motion branch uses FP32 exponentials. The approximation
-changes outputs, so compare complete sequences with their own feedback.
+At application revision `e7271f5e` (integrated in `b775db3e`), a native
+ARM client measured the following times from normalized FP32 images
+and metadata in memory through decoded outputs and feedback. This
+includes ARM packing and transfers and excludes JPEG preprocessing,
+setup, file I/O and the PC connection. The Python loop above also
+incurs PC transport. We used TileLang 0.1.16, Hexagon SDK 6.6.0.0,
+Tools 19.0.07 and the power requests above. Each of four launches
+started cold and ran frames 000–015. The table pools 12 frames after
+four warm-ups per launch.
 
-## Timing the refinements
+| Device | Median wall time, ms | p10–p90, ms |
+|---|---:|---:|
+| Dual SA8650P | 77.19 | 76.44–78.15 |
+| SM8750 | 77.87 | 76.49–79.36 |
 
-With one cDSP we tested nine two-camera overlap cases on a training
-frame with the FP16 stem and byte pyramid. This table gives peak item
-times in ms rounded up across two warm-ups and seven repeats per case.
-The cases include synthetic views and calibrated camera pairs.
-Both devices used the SDK and power settings below. The phone also
-requested DDR performance. These measurements timed the perception
-rounds separately from the encoder and joint prediction.
+In a separate two-camera overlap test the longest item was 25.38 ms
+on the board and 31.33 ms on the phone, rounded up. These peaks
+include two warm-ups and seven repeats for each of nine training
+cases. Two mini validation scenes cannot establish deployment accuracy.
 
-| Device | Workers | Rounds per item | Detection | Map |
-|---|---:|---:|---:|---:|
-| SA8650P v73 | 4 | 2 | 22.74 | 25.28 |
-| SM8750 v79 | 6 | 3 | 24.47 | 25.98 |
+## Checks
 
-On the SM8750 we repeated these cases with PM QoS and the full
-pipeline. With three calls, a single call containing the last three
-detection rounds and first three map rounds reached 43.22 ms. We split
-that call and moved one detection round off the image call. The four
-calls above peaked at 29.86, 29.96, 23.07 and 30.18 ms respectively.
-These are observed peaks, rounded up, under the same overlap assumption.
+The host tests need no dataset. To check the pixel path on hardware,
+provide a trusted decoded archive for that target. It contains an ordered
+`tokens` array and 17 arrays per frame named `000.boxes_3d`, etc.
+The test compares every field of every supplied frame byte for byte.
+The same command checks intermediate activations against host convolutions.
 
-The earlier dual cDSP measurements below assume the six-camera rig
-has at most two overlapping views per point. On the SA8650P with four workers per cDSP,
-the longest batch item across 81 mini validation frames was 20.28 ms.
-These timings do not establish deployment accuracy.
-With every point visible to two cameras there are 240,000 map samples
-and 93,600 object samples per round. Isolated sampler peaks were 11.453 ms
-for map and 5.872 ms for detection, rounded up.
+```bash
+export TL_HEXAGON_DEVICE_TEST=1
+export TL_SD_FRAMES="$SD_DATA/frames" TL_SD_PREPARED="$SD_DATA/prepared.pth"
+export TL_SD_WEIGHTS="$SD_DATA/encoder" TL_SD_STEM_OUTPUTS="$DECODED_ARCHIVE"
+python -m pytest -q -rs testing/python/hexagon/test_tilelang_hexagon_sparsedrive_*.py
+```
 
-We also timed both complete refinements on the two cDSPs, including
-the other kernels. We kept the byte pyramid, weights and computed logits
-and substituted points and camera matrices at the samplers. The peak
-was 24.25 ms using calibrated overlap regions and 26.69 ms using synthetic
-views with camera pairs varying by point. Each case had two warm-ups
-and seven repeats. Peaks include warm-ups. These measurements used
-Hexagon SDK 6.6.0.0, Tools 19.0.07 and performance mode with TURBO_L3
-core and bus requests.
+Set `TL_SD_DUAL=1` on the board for the two-domain DMA check.
+The optional upstream comparisons require additional captures from an
+initialized FP32 model. Set `TL_SD_GOLDEN` to the directory containing
+`000.npz` through `003.npz` with the upstream pyramid, intermediate
+predictions, retained state and decoded arrays. These are distinct
+from the input frames. Use `compare_golden` only with `FloatHeads`
+and its upstream stage and state names. The device runner returns
+resident descriptors for intermediate results.
 
-Check the grouping again for a different rig, power mode or system
-load. For wider overlap, time one refinement per call first. In a
-six-view stress test a single map sampler took up to 26.96 ms, enough
-for two rounds to exceed the Session limit.
-
-## Golden tests
-
-Run the opt-in device suites separately. The image tests take one frame
-file in `TL_SD_GOLDEN`. For the heads, point it at the directory containing
-`000.npz` through `003.npz`. The tests below use the prepared checkpoint
-above and the four upstream captures. The two-process test runs on the
-dual board. Use a separate test invocation for the image suite.
-
-Set `TL_SD_HEAD_INPUTS` to the directory with the sampler captures for
-frame 003. Save the first deformable aggregation of each upstream head
-with the frame's incoming state restored. For each pair `(N, P)` of query
-and point counts, use `(900, 13)` for detection and `(100, 300)` for map.
-Save these FP32 NumPy arrays without the batch dimension, replacing
-`N` in the filenames with the numeric query count.
+For the sampler test also set `TL_SD_HEAD_INPUTS` to the frame 003
+capture directory. Restore the incoming state, then capture the first
+deformable aggregation of each upstream head. For detection use N = 900
+and P = 13. For map use N = 100 and P = 300. Save the following FP32
+NumPy arrays without the batch dimension. Replace N with its numeric
+value in each filename.
 
 | File | Shape | Contents |
 |---|---|---|
 | `xN.npy` | (N, P, 3) | 3D points before camera projection |
 | `wN.npy` | (N, P, 6, 4, 8) | Softmax probabilities by point, camera, level and group |
-| `yaggN.npy` | (N, 256) | Aggregation before output projection, using pyramid features rounded to FP16 |
-
-```bash
-export TL_HEXAGON_DEVICE_TEST=1
-export TL_SD_GOLDEN="$FRAME_DIRECTORY"
-export TL_SD_HEAD_INPUTS="$SAMPLER_CAPTURE_DIRECTORY"
-python -m pytest -q -rs testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{attention,dense,dual,front,geometry,heads,motion,motion_fast,perception,runner,sampler}.py
-```
-
-For the FP16 stem device regression, set `TL_HEXAGON_DEVICE_TEST=1`,
-`TL_SD_PREPARED`, `TL_SD_WEIGHTS` and `TL_SD_RANGES` for the calibrated
-model. Point `TL_SD_GOLDEN` at two consecutive input captures (`000.npz`
-and `001.npz`) and `TL_SD_STEM_OUTPUTS` at the matching decoded archive
-from a trusted run on the same target. On v73 the test runs on one cDSP
-and then both. It compares all 17 fields
-under keys such as `000.boxes_3d` and `001.final_planning` byte for byte.
+| `yaggN.npy` | (N, 256) | Aggregation before output projection with pyramid features rounded to FP16 |
