@@ -113,7 +113,7 @@ def line_attention(workers):
                         0,
                         100,
                         128,
-                        2,
+                        1,
                         256,
                         0,
                     )

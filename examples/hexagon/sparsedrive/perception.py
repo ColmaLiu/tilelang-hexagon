@@ -287,15 +287,11 @@ class Perception(Layers):
         else:
             points = self.points(module, x, anchor)
             logits = self.sampling_logits(module, x, camera=(pos, cam))
-        aggregate = self.sample(points, logits, self.p.weight(module, "logits_bias"))
-        if self.debug:
-            self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})
-        return aggregate
+        return self.sample(points, logits, self.p.weight(module, "logits_bias"))
 
-    def build(self, name, warm, debug=False, *, intermediates=True):
+    def build(self, name, warm, *, intermediates=True):
         if name not in ("det", "map"):
             raise ValueError(name)
-        self.debug = debug
         det = name == "det"
         n, k, d, classes = (900, 600, 11, 10) if det else (100, 33, 40, 3)
         self.tag = name + ".initial"

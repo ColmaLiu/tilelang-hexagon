@@ -9,13 +9,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
 from sparsedrive.device import Heads
-from sparsedrive.motion import JOINT, motion_rows
 from sparsedrive.motion_attention import small_attention
 from sparsedrive.motion_ego import ego_kernel, ego_weights
 from sparsedrive.motion_history import HISTORY, update_queue, encode_past, prepare_slots, attend_history
 from sparsedrive.motion_modes import predict_modes
 from tilelang.hexagon import language as T
-from tilelang.hexagon.runtime.sequence import Run
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -148,37 +146,37 @@ def check_short(session):
         dev = session.buffer(x.nbytes)
         dev.write(x)
         args.append(dev)
-    session.kernels[-1](*args)
+    session.kernels[-2](*args)
     got = np.frombuffer(args[0].read(), "f").reshape(q.shape)
     np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
 
 
-def check_angles(b, session):
-    # Large arguments expose reciprocal and cancellation errors that
-    # a relative norm over all features can hide.
-    wave = np.repeat(np.logspace(0, 4, 64, dtype="f"), 2)
-    positions = np.linspace(-55, 55, 1536, dtype="f").reshape(-1, 2)
-    angles = positions[:, ::-1, None] * np.float32(2 * np.pi) / wave[::2]
-    expected = np.stack([np.sin(angles), np.cos(angles)], axis=-1).reshape(-1, 256)
-    batch = (len(positions) + 17) // 18
-    coords = np.zeros((batch, 64), "f")
-    padded = np.pad(positions, ((0, batch * 18 - len(positions)), (0, 0)))
-    coords[:, :36] = padded.reshape(batch, 36)
-    jobs = []
-    fn = b.ex.kernels[(motion_rows,)]
+def angle_kernel():
+    @T.prim_func
+    def angles(out: T.Tensor((1536, 128), "float32"), positions: T.Tensor((1536,), "float32"), inv: T.Tensor((64,), "float32")):
+        with T.Kernel(4, num_workers=4) as wk:
+            T.import_source(HISTORY)
+            for i in T.serial(384):
+                r = i * 4 + wk
+                T.evaluate(T.call_extern("void", "sd_wave", T.address_of(out[r, 0]), inv.access_ptr("r"), positions[r]))
+
+    return angles
+
+
+def check_angles(session):
+    # Check the production helper before rounding each pair into a half tile.
+    wave = np.logspace(0, 4, 64, dtype="f")
+    positions = np.linspace(-55, 55, 1536, dtype="f") * np.float32(2 * np.pi)
+    angles = positions[:, None] / wave
+    expected = np.stack([np.sin(angles), np.cos(angles)], axis=-1).reshape(1536, 128)
     w = session.buffer(wave.nbytes)
-    w.write(wave)
-    inputs = session.buffer(coords.nbytes)
-    inputs.write(coords)
-    size = 18 * 256 * 4
-    outputs = session.buffer(batch * size)
-    for i in range(batch):
-        x = inputs.at(i * 256, 256)
-        args = (outputs.at(i * size, size), x, w, x, x, x, JOINT.index("Modes"), 18, 256, 1, 0, 18)
-        jobs.append(Run(fn, args))
-    session.run_sequence(jobs)
-    result = np.frombuffer(outputs.read(), "f").reshape(-1, 256)[: len(positions)]
-    np.testing.assert_allclose(result, expected, atol=1e-4, rtol=1e-5)
+    w.write(np.reciprocal(wave))
+    inputs = session.buffer(positions.nbytes)
+    inputs.write(positions)
+    out = session.buffer(expected.nbytes)
+    session.kernels[-1](out, inputs, w)
+    actual = np.frombuffer(out.read(), "f").reshape(expected.shape)
+    np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-5)
 
 
 @pytest.mark.skipif(
@@ -191,7 +189,7 @@ def test_fused_joint_device():
 
     params = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
     b = Heads(params, 6 if os.getenv("DSP_ARCH") == "v79" else 4)
-    with Session(b.program.lower() + [(short_kernel(), [0])]) as session:
+    with Session(b.program.lower() + [(short_kernel(), [0]), (angle_kernel(), [0])]) as session:
         check_short(session)
         b.bind(session)
         for i in (0, 3):
@@ -199,4 +197,4 @@ def test_fused_joint_device():
                 frozen(b, g, i)
                 check_history(b, g, i)
         check_full_queue(b)
-        check_angles(b, session)
+        check_angles(session)

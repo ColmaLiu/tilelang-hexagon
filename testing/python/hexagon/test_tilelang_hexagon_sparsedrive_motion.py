@@ -11,7 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexag
 from sparsedrive.device import Heads
 from sparsedrive.decode import DECODE, decoding_rows, unpack
 from sparsedrive.motion import JOINT, motion_rows
+from sparsedrive.motion_modes import SOURCE
 from sparsedrive.resident import metadata
+from tilelang.hexagon import language as T
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
 
@@ -170,15 +172,38 @@ def test_collision_penalty():
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
 def test_motion_modes():
     coords = np.linspace(-55, 55, 36, dtype="f").reshape(18, 2)
-    wave = np.repeat(np.logspace(0, 4, 64, dtype="f"), 2)
-    t = coords[:, ::-1, None] * np.float32(2 * np.pi) / wave[::2]
+    inv = np.reciprocal(np.logspace(0, 4, 64, dtype="f"))
+    t = coords[:, ::-1, None] * np.float32(2 * np.pi) * inv
     ref = np.stack([np.sin(t), np.cos(t)], axis=-1).reshape(18, 256)
-    with Session([(motion_rows(4), [0])]) as session:
-        out = session.buffer(ref.nbytes)
+
+    @T.prim_func
+    def modes(out: T.Tensor((64, 256), "float16"), x: T.Tensor((18, 2), "float32"), w: T.Tensor((64,), "float32")):
+        with T.Kernel(4, num_workers=4) as wk:
+            T.import_source(SOURCE)
+            if wk == 0:
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "sd_mode_tiles",
+                        out.access_ptr("w"),
+                        x.access_ptr("r"),
+                        w.access_ptr("r"),
+                        x.access_ptr("r"),
+                        x.access_ptr("r"),
+                        0,
+                        18,
+                    )
+                )
+
+    with Session([(modes, [0])]) as session:
+        out = session.buffer(64 * 256 * 2)
         x = session.buffer(coords.nbytes)
-        w = session.buffer(wave.nbytes)
+        w = session.buffer(inv.nbytes)
         x.write(coords)
-        w.write(wave)
-        session.kernels[0](out, x, w, x, x, x, JOINT.index("Modes"), 18, 256, 1, 0, 18)
-        got = np.frombuffer(out.read(), "f").reshape(ref.shape)
-        np.testing.assert_allclose(got, ref, atol=1e-4, rtol=1e-5)
+        w.write(inv)
+        session.kernels[0](out, x, w)
+        pairs = np.frombuffer(out.read(), "e").reshape(2, 8, 16, 32, 2)
+        got = pairs.transpose(0, 2, 4, 1, 3).reshape(64, 256)
+        # The production packer rounds to half after evaluating the angles.
+        np.testing.assert_allclose(got[:18], ref, atol=4e-4, rtol=1e-5)
+        np.testing.assert_array_equal(got[18:], 0)

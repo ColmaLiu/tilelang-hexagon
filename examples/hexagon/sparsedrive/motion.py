@@ -12,7 +12,7 @@ from .perception import Layers
 from .projection import rows_kernel
 from .resident import Tensor
 
-JOINT = ["Ego", "Append", "Save", "Modes", "Last"]
+JOINT = ["Ego", "Append", "Save", "Last"]
 
 
 def motion_rows(workers):
@@ -35,7 +35,7 @@ class Motion(Layers):
             params.append(self.p.constant((name, "tiles"), ego_weights(data["weight"])))
             params.append(self.p.constant((name, "float_bias"), np.asarray(data["bias"], "f")))
         out = Tensor(1, 256)
-        self.call((ego_kernel,), 0, out, x, *params, 0)
+        self.call((ego_kernel,), 0, out, x, *params)
         x = out
         a = self.op("Ego", Tensor(1, 11), self.p.weight("motion_priors", "ego"), status, self.p.pose)
         return x, a

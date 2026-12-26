@@ -23,8 +23,8 @@ sd_mode_tiles(half *dst, const float *prior, const float *inv, const float *cls,
       for (int t = 0; t < 2; t++) {
         auto xy = p + 2 * (rows == 18 ? r + t : r % 6 + t);
         float x = xy[0] * co - xy[1] * si, y = xy[0] * si + xy[1] * co;
-        sd_wave<true>(wave[t], inv, 6.283185307179586f * y);
-        sd_wave<true>(wave[t] + 128, inv, 6.283185307179586f * x);
+        sd_wave(wave[t], inv, 6.283185307179586f * y);
+        sd_wave(wave[t] + 128, inv, 6.283185307179586f * x);
       }
     }
     for (int j = 0; j < 8; j++)

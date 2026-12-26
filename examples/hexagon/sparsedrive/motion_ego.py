@@ -23,7 +23,6 @@ def ego_kernel(workers):
         b0: T.Tensor((256,), "float32"),
         w1: T.Tensor((256 * 2304,), "float16"),
         b1: T.Tensor((256,), "float32"),
-        start: T.int32,
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.import_source(source)
@@ -48,7 +47,7 @@ def ego_kernel(workers):
             if wk == 1:
                 T.dma_copy(w1, t1)
             if wk < 3:
-                T.evaluate(T.call_extern("void", "sd_ego_windows<1>", a.access_ptr("w"), x.access_ptr("r"), wk * 64, start))
+                T.evaluate(T.call_extern("void", "sd_ego_windows<1>", a.access_ptr("w"), x.access_ptr("r"), wk * 64))
             T.dma_wait()
             T.sync_grid()
             if wk < 3:
@@ -56,7 +55,7 @@ def ego_kernel(workers):
                 T.evaluate(T.call_extern("void", "sd_ego_pixels", pixels.access_ptr("w"), z.access_ptr("r"), b0.access_ptr("r"), wk * 64))
             T.sync_grid()
             if wk == 0:
-                T.evaluate(T.call_extern("void", "sd_ego_windows<2>", a.access_ptr("w"), pixels.access_ptr("r"), 0, 0))
+                T.evaluate(T.call_extern("void", "sd_ego_windows<2>", a.access_ptr("w"), pixels.access_ptr("r"), 0))
                 T.gemm(a, m1, z, transpose_B=True, clear_accum=True)
                 T.evaluate(T.call_extern("void", "sd_ego_mean", out.access_ptr("w"), z.access_ptr("r"), b1.access_ptr("r")))
 

@@ -51,7 +51,7 @@ sd_camera_input(half *out, const float *x, const float *pos, const float *cam,
 template <int N>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_store(float *out, const half *tiles, const float *bias, const float *skip,
-         int base, int rows, int m, int flags, int stride, int start) {
+         int base, int rows, int m, int residual, int stride, int start) {
   for (int i = 0; i < m && base + i < rows; i += 2) {
     auto src = reinterpret_cast<const HVX_Vector *>(tiles) +
                (i >> 5) * (N / 2) + (i & 31) / 2;
@@ -62,9 +62,7 @@ sd_store(float *out, const half *tiles, const float *bias, const float *skip,
       auto emit = [&](int off, HVX_Vector x)
                       TL_HEXAGON_IEEE_ARITHMETIC -> void {
         auto y = tl_hvx_add_sf(x, add);
-        if (flags & 1)
-          y = Q6_Vsf_vmax_VsfVsf(y, Q6_V_vzero());
-        if (flags & 2)
+        if (residual)
           y = tl_hvx_add_sf(y, tl_hvx_load<true>(skip + off));
         tl_hvx_store<true>(out + off, y);
       };

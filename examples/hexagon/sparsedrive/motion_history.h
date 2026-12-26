@@ -43,7 +43,10 @@ static inline void sd_order(int32_t *index, float *tracks, const float *scores,
       order->row[n++] = r;
   }
   if (stop == 901) {
-    out[900] = sd_track(900, scores, ids, old, pose);
+    // The ego row never moves. A long gap resets its valid period.
+    int src = pose[19] ? 900 : -1;
+    int length = src < 0 || !pose[18] ? 1 : old[900].length + 1;
+    out[900] = {-1, 1.f, length > 4 ? 4 : length, src};
     if (out[900].length > 1)
       order->row[n++] = 900;
   }

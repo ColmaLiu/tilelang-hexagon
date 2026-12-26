@@ -15,48 +15,12 @@ static inline int sd_argmax(const float *a, int n) {
   return j;
 }
 
-// Keep four slots, right justified. A vehicle may change row after every
-// refinement. Match its integer ID only against confident prior detections.
-static inline SdTrack sd_track(int r, const float *scores, const int32_t *ids,
-                               const SdTrack *prev, const float *pose) {
-  int j = -1;
-  if (r == 900) {
-    if (pose[19])
-      j = r;
-  } else if (pose[19]) {
-    for (int i = 0; i < 900; i++)
-      if (prev[i].id == ids[r] && prev[i].score > .2f) {
-        j = i;
-        break;
-      }
-  }
-  int len = j < 0 || (r == 900 && !pose[18]) ? 1 : prev[j].length + 1;
-  return {r == 900 ? -1 : ids[r],
-          r == 900 ? 1.f : sd_sigmoid(sd_max(scores + 10 * r, 10)),
-          len > 4 ? 4 : len, j};
-}
-
 // The priors use 64 frequencies per coordinate. Reduce modulo pi before
 // evaluating paired sine and cosine series on [-pi/2, pi/2].
-template <bool Reciprocal = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_wave(float *out, const float *wave, float z) {
+sd_wave(float *out, const float *inverse, float z) {
   for (int j = 0; j < 128; j += 64) {
-    HVX_Vector inv;
-    if constexpr (Reciprocal) {
-      inv = tl_hvx_load<true>(wave + j / 2);
-    } else {
-      auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(
-          tl_hvx_load<true>(wave + j + 32), tl_hvx_load<true>(wave + j), -4));
-      inv = tl_hvx_recip_vsf(frequency);
-#if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
-      // Large angles amplify a one-ulp reciprocal error. Correct it in
-      // IEEE arithmetic before subtracting the nearly equal multiple of pi.
-      auto residual = Q6_Vsf_vsub_VsfVsf(tl_hvx_splat_f(1.f),
-                                         Q6_Vsf_vmpy_VsfVsf(frequency, inv));
-      inv = Q6_Vsf_vadd_VsfVsf(inv, Q6_Vsf_vmpy_VsfVsf(inv, residual));
-#endif
-    }
+    auto inv = tl_hvx_load<true>(inverse + j / 2);
     auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), inv);
     auto x = tl_hvx_mul_sf(a, tl_hvx_splat_f(0.3183098861837907f));
     auto bias = tl_hvx_splat_f(0x1.8p23f);
@@ -87,29 +51,7 @@ sd_wave(float *out, const float *wave, float z) {
   }
 }
 
-static inline void sd_modes(float *out, int r, const float *prior,
-                            const float *wave, const float *cls,
-                            const float *box, bool ego) {
-  float xy[2];
-  if (ego) {
-    xy[0] = prior[2 * r];
-    xy[1] = prior[2 * r + 1];
-  } else {
-    int index = sd_argmax(cls + 10 * (r / 6), 10);
-    auto pos = prior + (6 * index + r % 6) * 2;
-    auto a = box + (r / 6) * 11;
-    float angle = atan2f(a[6], a[7]);
-    float co = cosf(angle), si = sinf(angle);
-    xy[0] = pos[0] * co - pos[1] * si;
-    xy[1] = pos[0] * si + pos[1] * co;
-  }
-  for (int axis = 0; axis < 2; axis++) {
-    float z = 6.283185307179586f * xy[1 - axis];
-    sd_wave(out + 128 * axis, wave, z);
-  }
-}
-
-enum SdJoint { Ego, Append, Save, Modes, Last };
+enum SdJoint { Ego, Append, Save, Last };
 static inline void sd_joint(float *y, const float *a, const float *b,
                             const float *c, const float *d, const float *e,
                             int op, int rows, int n, int k, int start,
@@ -132,9 +74,6 @@ static inline void sd_joint(float *y, const float *a, const float *b,
       break;
     case Save:
       __builtin_memcpy(out, r == rows - 1 ? b + 900 * n : a + r * n, n * 4);
-      break;
-    case Modes:
-      sd_modes(out, r, a, b, c, d, rows == 18);
       break;
     case Last:
       __builtin_memcpy(out, a + 900 * n, n * 4);

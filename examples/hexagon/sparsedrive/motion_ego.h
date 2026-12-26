@@ -3,8 +3,7 @@
 // The offline weights put channels inside the nine taps. Pack each pair
 // of pixels into adjacent half lanes so no scalar im2col is needed.
 template <int Stride>
-static inline void sd_ego_windows(half *dst, const half *image, int base,
-                                  int start) {
+static inline void sd_ego_windows(half *dst, const half *image, int base) {
   auto *out = reinterpret_cast<HVX_Vector *>(dst);
   for (int i = 0; i < 64; i += 2) {
     int p = base + i;
@@ -15,7 +14,7 @@ static inline void sd_ego_windows(half *dst, const half *image, int base,
         if (r >= 176 / (Stride * Stride) || unsigned(y) >= 8 ||
             unsigned(x) >= 22)
           return nullptr;
-        return image + (start + y * 22 + x) * 256;
+        return image + (y * 22 + x) * 256;
       };
       auto a = pixel(p), b = pixel(p + 1);
       auto *t = out + (i >> 5) * 1152 + tap * 128 + (i & 31) / 2;
