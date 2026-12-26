@@ -931,7 +931,7 @@ Rules for kernels:
   before one of them makes the next request.
 - A request with more distinct records than slots needs releases. Slots are
   given out in the order of the ids. A kernel that waits for an id without
-  releasing enough earlier ones fails after five seconds.
+  releasing enough earlier ones fails at the time limit below.
 - A hint has no answer. Its reads run when no request waits for one, never
   replace a record in use, and the rest is dropped with the next hint or the
   end of the call.
@@ -950,13 +950,19 @@ streamed buffers. A Session whose kernels do not call the helpers has none of
 this code, and a package cannot contain a pool yet.
 
 **Failures.** A wait always returns the index of a slot, so kernels need no
-error paths. When a record cannot be read, a wait takes longer than five
-seconds or the helpers are misused, the remaining waits return at once, the
-kernel runs to its end on wrong data and the call raises `PoolError` with the
+error paths. When a record cannot be read, a wait reaches its time limit or
+the helpers are misused, the remaining waits return at once, the kernel runs
+to its end on wrong data and the call raises `PoolError` with the
 cause (`SequenceError` in a sequence). Discard what the call wrote. A dynamic
 pipeline stops after the step. The Session stays usable. When a dynamic
 pipeline is cancelled, the current step still gets its records for up to one
 second, so that a normal cancel leaves a valid step. After that it fails too.
+
+The time limit of a wait is five seconds on v79 and 50 ms on v73. An SA8650
+runs a safety self-test on each cDSP every 170 ms. When kernels keep it from
+finishing within 200 ms, the board shuts the cDSP down, and only a reboot
+brings it back. So a kernel for that board should also not wait for many
+misses in one call.
 
 The pool opens the file once. A file that is removed later still works, one
 that is overwritten gives the new bytes. Do not change it while a pool uses it.

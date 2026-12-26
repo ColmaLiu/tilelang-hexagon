@@ -29,9 +29,15 @@ using tl_gang::load;
 using tl_gang::page;
 
 constexpr uint64_t ticks_per_ms = 19200;
-// Longer than the slowest read, and as long as the runtime's other waits.
+// Longer than a read takes. A kernel keeps its DSP resources while it waits.
+// The SA8650 (v73) runs a safety self-test on each cDSP every 170 ms. When that
+// cannot finish within 200 ms, the board shuts the cDSP down until a reboot.
 #ifndef TL_POOL_LIMIT_MS
+#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ < 79
+#define TL_POOL_LIMIT_MS 50
+#else
 #define TL_POOL_LIMIT_MS 5000
+#endif
 #endif
 constexpr uint64_t limit = TL_POOL_LIMIT_MS * ticks_per_ms;
 
