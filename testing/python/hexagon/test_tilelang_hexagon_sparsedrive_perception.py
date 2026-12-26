@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexag
 from sparsedrive.perception import Perception, OPS
 from sparsedrive.geometry import embed_rows
 from sparsedrive.projection import rows_kernel
-from sparsedrive.dense import anchor_part, tiles
+from sparsedrive.dense import anchor_embedding, tiles
 from sparsedrive.sampler import fused_sampler
 from sparsedrive.resident import Executor, Program, Tensor, bundle, metadata, workspace
 from tilelang.hexagon.runtime.session import Session, lower_kernels
@@ -41,10 +41,13 @@ def test_pose():
 
 
 def test_projections():
-    with pytest.raises(ValueError, match="offset"):
-        anchor_part(128, -1, 4)
-    _, s, *_ = lower_kernels([(anchor_part(128, 0, 4), [0])])[0]
-    assert "sd_anchor_layer<128,0,256>" in s and "tl_hexagon_hmx_gemm<" in s
+    with pytest.raises(ValueError, match="workers"):
+        anchor_embedding(3)
+    _, s, *_ = lower_kernels([(anchor_embedding(4), [0])])[0]
+    assert s.count("tl_grid_sync(") == 1 and s.count("tl_hexagon_dma_async_submit(") == 4
+    assert "tl_hmx_worker_scope" in s and s.count("tl_hexagon_hmx_gemm<") == 4
+    for width, offset in ((128, 0), (32, 128), (32, 160), (64, 192)):
+        assert f"sd_anchor_layer<{width},{offset},256>" in s
     assert "sd_group_norm" in s and "Q6_W_vdeal_VVR" in s
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "sd_rows(" in s and "sd_warp(" in s
@@ -87,22 +90,25 @@ def test_perception_device():
 def test_position_across_long_gap():
     """Translation can exceed FP16 range by three orders of magnitude."""
     rng = np.random.default_rng(9)
-    x = np.zeros((64, 11), "f")
-    x[:, :3] = rng.uniform(-5e7, 5e7, (64, 3))
+    x = rng.normal(size=(65, 11)).astype("f")
+    x[:, :3] = rng.uniform(-5e7, 5e7, (len(x), 3))
     x[0, :3] = [1, 2, -4]
-    w = np.zeros((128, 128), "e")
-    w[:, :3] = rng.normal(size=(128, 3))
-    bias = rng.normal(size=128).astype("f")
-    # Use identity layers after the scaled projection, each with its
-    # trained ordering of activation and normalization.
-    weights = np.stack([tiles(w)] + [tiles(np.eye(128, dtype="e"))] * 3)
-    params = np.zeros((4, 3, 128), "f")
-    params[0, 0] = bias
-    params[:, 1] = 1
-    ref = x[:, :3] @ w[:, :3].astype("f").T + bias
-    for _ in range(4):
-        ref = np.maximum(ref, 0)
-        ref = (ref - ref.mean(axis=1, keepdims=True)) / np.sqrt(ref.var(axis=1, keepdims=True) + 1e-5)
+    inputs, references = [], []
+    for start, count, width in ((0, 3, 128), (3, 3, 32), (6, 2, 32), (8, 3, 64)):
+        w = np.zeros((width, width), "e")
+        w[:, :count] = rng.normal(size=(width, count))
+        # Use identity layers after the scaled projection, each with its
+        # trained ordering of activation and normalization.
+        weights = np.stack([tiles(w)] + [tiles(np.eye(width, dtype="e"))] * 3)
+        params = np.zeros((4, 3, width), "f")
+        params[0, 0] = rng.normal(size=width)
+        params[:, 1] = 1
+        inputs.extend((weights, params))
+        ref = x[:, start : start + count] @ w[:, :count].astype("f").T + params[0, 0]
+        for _ in range(4):
+            ref = np.maximum(ref, 0)
+            ref = (ref - ref.mean(axis=1, keepdims=True)) / np.sqrt(ref.var(axis=1, keepdims=True) + 1e-5)
+        references.append(ref)
     # Use an odd number of rows, the size of the map bank. Include one
     # normal row and an extreme value in the final pair of coordinates.
     lines = rng.normal(size=(33, 40)).astype("f")
@@ -118,7 +124,8 @@ def test_position_across_long_gap():
     for _ in range(2):
         expected = np.maximum(expected, 0)
         expected = (expected - expected.mean(1, keepdims=True)) / np.sqrt(expected.var(1, keepdims=True) + 1e-5)
-    with Session([(anchor_part(128, 0, 4), [0]), (embed_rows(40, 4), [0])]) as s:
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    with Session([(anchor_embedding(workers), [0]), (embed_rows(40, workers), [0])]) as s:
 
         def upload(a):
             b = s.buffer(a.nbytes)
@@ -126,11 +133,13 @@ def test_position_across_long_gap():
             return b
 
         a = upload(x)
-        out = s.buffer(64 * 256 * 4)
-        s.kernels[0](out, a, upload(weights), upload(params), 64, 0, 3)
-        actual = np.frombuffer(out.read(), "f").reshape(64, 256)[:, :128]
-        assert np.isfinite(actual).all() and np.linalg.norm(actual - ref) < 0.002 * np.linalg.norm(ref)
-        np.testing.assert_allclose(actual[0], ref[0], atol=0.02, rtol=0.002)
+        out = s.buffer(len(x) * 256 * 4)
+        s.kernels[0](out, a, *map(upload, inputs), len(x))
+        actual = np.frombuffer(out.read(), "f").reshape(len(x), 256)
+        assert np.isfinite(actual).all()
+        for part, ref in zip(np.split(actual, (128, 160, 192), axis=1), references, strict=True):
+            assert np.linalg.norm(part - ref) < 0.002 * np.linalg.norm(ref)
+            np.testing.assert_allclose(part[0], ref[0], atol=0.02, rtol=0.002)
 
         s.kernels[1](out, upload(lines), upload(tiles(w0)), upload(tiles(w1)), upload(affine), len(lines))
         actual = np.frombuffer(out.read(expected.nbytes), "f").reshape(expected.shape)
@@ -169,6 +178,8 @@ def test_initial_queries():
     x = p.constant("queries", np.zeros((900, 256), "f"))
     a = p.constant("anchors", np.zeros((900, 11), "f"))
     g = Perception(p).initial_queries(x, a)
+    assert [key for _, key, _ in g.calls if key == (anchor_embedding,)] == [(anchor_embedding,)]
+    assert g.calls[0][2][:2] == (g.results["pos"], a)
     assert all(t.pool in {"constant", "work", "fixed"} for _, _, args in g.calls for t in args if isinstance(t, Tensor))
     logits, camera = g.results["logits"], g.results["camera"]
     assert logits.pool == camera.pool == "fixed"

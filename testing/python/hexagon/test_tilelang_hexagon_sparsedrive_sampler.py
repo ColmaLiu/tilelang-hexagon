@@ -106,9 +106,18 @@ def edge_case(byte):
 def test_byte_contract(rows, workers):
     code = lower_kernels([(fused_byte_sampler(rows, workers), [4])])[0][1]
     assert "sd_expand(" not in code
-    assert "sd_partition<true>" in code and "sd_apply<true>" in code
+    if workers == 4:
+        assert "sd_visible<true>" in code and "sd_partition<true, true>" in code
+    else:
+        assert "sd_visible(" in code and "sd_partition<true>" in code
+    assert "sd_apply<true>" in code
     assert "Q6_Wuh_vmpyacc_WuhVubRub" in code
-    assert "uint8_t*" in code and "tl_hexagon_dma_async_submit" in code
+    assert "tl_hexagon_dma_async_context<2, 2>" in code
+    assert "tl_hexagon_dma_async_wait(tl_dma_async, 1)" in code
+    transfers = [line for line in code.splitlines() if "tl_hexagon_dma_async_submit(" in line]
+    assert len(transfers) == 4
+    for pitch in (176, 88, 44, 22):
+        assert any(f"(uint32_t)3072, (uint32_t){pitch * 256}, (uint32_t)3072, (uint32_t)5, 3)" in line for line in transfers)
     assert code.count("tl_grid_sync(") == 4
 
 
@@ -203,3 +212,13 @@ def test_byte_sampler_channels_device():
         for g in range(8):
             ch = slice(32 * g, 32 * (g + 1))
             np.testing.assert_allclose(got[:, ch], ref[:, ch], atol=1.6 * quant[0, g % 4], rtol=0)
+
+        # The first half-camera can be completely empty while the second
+        # still contains live points. Their bin links must survive.
+        xyz[3:5, :, 0] = -1
+        xyz[5, :8, 0] = -1
+        args[1].write(xyz)
+        session.kernels[0](*args[:4], out, 3, 4, *args[4:])
+        tail = np.frombuffer(out.read(), "f").reshape(100, 256)[3:7]
+        np.testing.assert_array_equal(tail[:2], 0)
+        np.testing.assert_array_equal(tail[2:], got[2:])

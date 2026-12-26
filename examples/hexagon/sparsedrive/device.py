@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from tilelang.hexagon.runtime.env import current_environment
+
 from .decode import Decoding, unpack
 from .motion import Motion
 from .perception import Perception
@@ -30,8 +32,8 @@ class Heads:
         self.control = None
         image = None
         if encoder is not None:
-            if encoder.session is not session or encoder.dual != self.dual or not encoder.rgb8:
-                raise ValueError("Expected a packed RGB8 encoder on the same processes")
+            if encoder.session is not session or encoder.dual != self.dual:
+                raise ValueError("Expected a packed encoder on the same processes")
             image = encoder.arena
             quant = p.constants["pyramid_quantization"][1] if p.quant else None
             if image.nbytes != p.image.size or not np.array_equal(encoder.quantization, quant):
@@ -69,9 +71,7 @@ class Heads:
     def encode(self, images):
         if self.encoder is None:
             raise ValueError("Provide the shared pyramid or attach the image stage")
-        from .image_stem8 import pack_rgb8
-
-        self.encoder.rgb.write(pack_rgb8(images, self.encoder.q))
+        self.encoder.write_images(images)
         return self.encoder.arena
 
     def pack(self, image):
@@ -118,8 +118,6 @@ class Heads:
                 yield [op for _, op in self.encoder.stages(camera)]
 
     def paired_rounds(self, name):
-        # The two cDSPs only exchange results after all six refinements.
-        # Two rounds per call reduce waits and leave margin under 40 ms.
         groups = self.groups(name)
         for first, second in zip(groups, groups, strict=True):
             yield first + second
@@ -130,23 +128,28 @@ class Heads:
         if self.encoder is not None:
             for group in self.image_groups():
                 yield "image", group
-        if self.dual:
-            for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
-                yield "perception", session.Independent(left, right)
-            yield "join", session.Publish(self.ex.buffers["outputs"])
-        else:
+        if not self.dual:
+            # Use triples only on the measured six-worker v79 configuration.
+            triples = self.program.workers == 6 and current_environment().get("HEXAGON_DSP_ARCH") == "v79"
             for name in ("det", "map"):
-                for group in self.groups(name):
-                    yield name, group
-        if self.dual:
-            # Row-local motion layers use one private workspace per domain.
-            # Publish the new history before the next frame can match IDs.
-            left, right = (self.calls(g, rank) for rank, g in enumerate(self.joint_parts))
-            yield "joint", session.Independent(left, right)
-            yield "publish", session.Publish(self.ex.completed())
-        else:
-            for group in self.groups("joint"):
-                yield "joint", group
+                if not triples:
+                    for group in self.paired_rounds(name):
+                        yield name, group
+                    continue
+                rounds = self.groups(name)
+                for first, second, third in zip(rounds, rounds, rounds, strict=True):
+                    yield name, first + second + third
+            yield "joint_decoded", [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
+            return
+
+        for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
+            yield "perception", session.Independent(left, right)
+        yield "join", session.Publish(self.ex.buffers["outputs"])
+        # Row-local motion layers use one private workspace per domain.
+        # Publish the new history before the next frame can match IDs.
+        left, right = (self.calls(g, rank) for rank, g in enumerate(self.joint_parts))
+        yield "joint", session.Independent(left, right)
+        yield "publish", session.Publish(self.ex.completed())
         for group in self.groups("decoded"):
             yield "decoded", group
 

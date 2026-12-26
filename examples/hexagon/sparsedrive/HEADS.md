@@ -2,6 +2,8 @@
 
 Use the prepared stage 2 checkpoint with its `tilelang_weights` dictionary.
 Follow the [encoder setup](IMAGE.md) for the convolution weights and ranges.
+Use `rgb8=False` with the FP16 stem calibration or `rgb8=True` with the
+byte stem. The runner accepts the same normalized images in both cases.
 Keep one Session and one runner alive for a stream, in frame order.
 The example uses four workers per cDSP on the dual board.
 For a single cDSP set `dual = False` and use four workers on v73 or six on v79.
@@ -52,8 +54,11 @@ upstream model in inference mode.
 
 The batched C5 encoder shares filters across three views and submits
 all camera stages in a single item. The batch then runs six detection
-and map refinements, motion, planning and decoding. On the dual board,
-detection and map run independently for two refinements per call.
+and map refinements, motion, planning and decoding. With one cDSP,
+each perception item runs two refinements of one head, or three with
+six workers and `HEXAGON_DSP_ARCH=v79`. The last item combines joint
+prediction and decoding. With two cDSPs, detection and map run
+independently for two refinements per call.
 They publish their outputs before joint prediction. The first cDSP
 handles object rows 0 through 447. The second handles rows 448 through
 899 and the ego vehicle. Both match tracks against the entire previous
@@ -82,8 +87,20 @@ changes outputs, so compare complete sequences with their own feedback.
 
 ## Timing the paired refinements
 
-The two-round grouping assumes the six-camera rig has at most two
-overlapping views per point. On the SA8650P with four workers per cDSP,
+With one cDSP we tested nine two-camera overlap cases on a training
+frame with the FP16 stem and byte pyramid. The table gives peak item
+times in ms rounded up across two warm-ups and seven repeats per case.
+The cases include synthetic views and calibrated camera pairs.
+Both devices used the SDK and power settings below. The phone also
+requested DDR performance.
+
+| Device | Workers | Rounds per item | Detection | Map |
+|---|---:|---:|---:|---:|
+| SA8650P v73 | 4 | 2 | 22.74 | 25.28 |
+| SM8750 v79 | 6 | 3 | 24.47 | 25.98 |
+
+The earlier dual cDSP measurements below assume the six-camera rig
+has at most two overlapping views per point. On the SA8650P with four workers per cDSP,
 the longest batch item across 81 mini validation frames was 20.28 ms.
 These timings do not establish deployment accuracy.
 With every point visible to two cameras there are 240,000 map samples
@@ -131,3 +148,11 @@ export TL_SD_GOLDEN="$FRAME_DIRECTORY"
 export TL_SD_HEAD_INPUTS="$SAMPLER_CAPTURE_DIRECTORY"
 python -m pytest -q -rs testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{attention,dense,dual,front,geometry,heads,motion,motion_fast,perception,runner,sampler}.py
 ```
+
+For the FP16 stem device regression, set `TL_HEXAGON_DEVICE_TEST=1`,
+`TL_SD_PREPARED`, `TL_SD_WEIGHTS` and `TL_SD_RANGES` for the calibrated
+model. Point `TL_SD_GOLDEN` at two consecutive input captures (`000.npz`
+and `001.npz`) and `TL_SD_STEM_OUTPUTS` at the matching decoded archive
+from a trusted run on the same target. On v73 the test runs on one cDSP
+and then both. It compares all 17 fields
+under keys such as `000.boxes_3d` and `001.final_planning` byte for byte.

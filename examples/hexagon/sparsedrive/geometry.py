@@ -140,3 +140,106 @@ def point_projection(rows, workers):
                     )
 
     return points
+
+
+def detection_projection(workers):
+    """Share the object tile between the point and camera query projections."""
+    source = SOURCE + read("refinement")
+
+    @T.prim_func
+    def project(
+        points: T.Tensor((900, 39), "float32"),
+        x: T.Tensor((900, 256), "float32"),
+        offset: T.Tensor((64 * 256,), "float16"),
+        offset_b: T.Tensor((64,), "float32"),
+        anchor: T.Tensor((900, 11), "float32"),
+        prior: T.Tensor((7, 3), "float32"),
+        weight: T.Tensor((416 * 256,), "float16"),
+        bias: T.Tensor((416,), "float32"),
+        logits: T.Tensor((906, 416), "float32"),
+        pos: T.Tensor((900, 256), "float32"),
+        cam: T.Tensor((6, 256), "float32"),
+    ):
+        with T.Kernel(workers, num_workers=workers) as w:
+            T.import_source(source)
+            T.annotate_dma_only(offset, weight)
+            op = T.alloc_global((64 * 256,), "float16", scope="global.vtcm")
+            wp = T.alloc_global((416 * 256,), "float16", scope="global.vtcm")
+            b = T.make_tensor_from_addr(T.address_of(op[0]), (64, 256), "float16", storage_scope="shared.dyn")
+            d = T.make_tensor_from_addr(T.address_of(wp[0]), (416, 256), "float16", storage_scope="shared.dyn")
+            a = T.alloc_shared((64, 256), "float16")
+            q = T.alloc_shared((64, 256), "float16")
+            c = T.alloc_shared((64, 64), "float32")
+            z = T.alloc_shared((64, 416), "float16")
+            T.annotate_layout(
+                {
+                    a: make_hmx_activation_layout(a),
+                    q: make_hmx_activation_layout(q),
+                    b: make_hmx_weight_layout(b, True),
+                    d: make_hmx_weight_layout(d, True),
+                    z: make_hmx_output_layout(z),
+                }
+            )
+            if w == 0:
+                T.dma_copy(offset, op)
+            if w == 1:
+                T.dma_copy(weight, wp)
+            T.dma_wait()
+            T.sync_grid()
+            for i in T.serial(T.ceildiv(906, 64 * workers)):
+                r = (i * workers + w) * 64
+                if r < 906:
+                    if r + 64 <= 900:
+                        T.evaluate(
+                            T.call_extern(
+                                "void", "sd_box_inputs", a.access_ptr("w"), q.access_ptr("w"), x.access_ptr("r"), pos.access_ptr("r"), r
+                            )
+                        )
+                    else:
+                        # The last tile has four objects and six extra query rows for cameras.
+                        T.evaluate(T.call_extern("void", "sd_load<256>", a.access_ptr("w"), x.access_ptr("r"), r, 900, 64))
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_camera_input<900>",
+                                q.access_ptr("w"),
+                                x.access_ptr("r"),
+                                pos.access_ptr("r"),
+                                cam.access_ptr("r"),
+                                r,
+                                64,
+                            )
+                        )
+                    T.gemm(a, b, c, transpose_B=True, clear_accum=True)
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "sd_project_points<13>",
+                            points.access_ptr("w"),
+                            c.access_ptr("rw"),
+                            anchor.access_ptr("r"),
+                            prior.access_ptr("r"),
+                            offset_b.access_ptr("r"),
+                            r,
+                            900,
+                        )
+                    )
+                    T.gemm(q, d, z, transpose_B=True, clear_accum=True)
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "sd_store<416>",
+                            logits.access_ptr("w"),
+                            z.access_ptr("r"),
+                            bias.access_ptr("r"),
+                            x.access_ptr("r"),
+                            r,
+                            906,
+                            64,
+                            0,
+                            416,
+                            0,
+                        )
+                    )
+
+    return project

@@ -3,10 +3,10 @@
 import numpy as np
 
 from .attention_fused import detection_attention
-from .refinement import predict_branch, box_branches
-from .dense import dense, feed_forward, tiles, anchor_part, camera_projection
+from .refinement import predict_branch, fused_boxes
+from .dense import dense, feed_forward, tiles, anchor_embedding, camera_projection
 from .line_attention import line_attention
-from .geometry import embed_rows, point_projection
+from .geometry import detection_projection, embed_rows, point_projection
 from .projection import rows_kernel
 from .resident import Schedule, Tensor, align
 
@@ -49,13 +49,18 @@ class Layers(Schedule):
     def add(self, x, y):
         return self.row("Add", Tensor(x.rows, x.cols), x, y)
 
-    def feed_forward(self, module, post, x, res=None, *, projection=None, first=0, stop=None):
-        k, h = (512, 1024) if res else (256, 512)
-        out = Tensor(x.rows, 256)
+    def ffn_weights(self, module, post, k):
+        h = 2 * k
         params = [self.p.weight(module, "norm_" + key) for key in ("gamma", "beta")]
         for branch, n in (("hidden", h), ("output", 256), ("identity", 256)):
             params.extend([self.packed_weight(module, branch + "_weight", n), self.p.weight(module, branch + "_bias")])
         params.extend(self.p.weight(post, key) for key in ("gamma", "beta"))
+        return params
+
+    def feed_forward(self, module, post, x, res=None, *, projection=None, first=0, stop=None):
+        k = 512 if res else 256
+        params = self.ffn_weights(module, post, k)
+        out = Tensor(x.rows, 256)
         if res is not None:
             weight = self.packed_weight(projection, "output_weight", 256)
             bias = self.p.weight(projection, "output_bias")
@@ -90,8 +95,9 @@ class Layers(Schedule):
         if a.cols == 40:
             return self.embedding(a)
         out = output or Tensor(a.rows, 256)
-        branches = [("pos", 0, 3, 128), ("size", 3, 3, 32), ("yaw", 6, 2, 32), ("vel", 8, 3, 64)]
-        for branch, start, d, n in branches:
+        # Motion also uses these four packed weight and affine pairs independently.
+        inputs = []
+        for branch, n in (("pos", 128), ("size", 32), ("yaw", 32), ("vel", 64)):
             prefix = f"head.det_head.anchor_encoder.{branch}_fc."
             key = ("chain", prefix)
             if key not in self.p.constants:
@@ -104,8 +110,8 @@ class Layers(Schedule):
                     affine.extend([np.asarray(mod["bias"])[:n], np.asarray(norm["gamma"]), np.asarray(norm["beta"])])
                 self.p.constant(key, np.concatenate(panels))
                 self.p.constant(("params", prefix), np.stack(affine))
-            kernel = (anchor_part, n, {0: 0, 3: 128, 6: 160, 8: 192}[start])
-            self.call(kernel, 0, out, a, self.p.constants[key][0], self.p.constants["params", prefix][0], a.rows, start, d)
+            inputs.extend((self.p.constants[key][0], self.p.constants["params", prefix][0]))
+        self.call((anchor_embedding,), 0, out, a, *inputs, a.rows)
         return out
 
     def decoupled(self, module, x, pos, key, key_pos, cold, post=None):
@@ -211,7 +217,7 @@ class Perception(Layers):
         )
         return out
 
-    def boxes(self, module, x, pos, anchor, branches):
+    def boxes(self, module, x, res, pos, anchor, branches, ffn):
         keys = [(module, "boxes", branches, key) for key in ("weights", "parameters", "heads", "bias")]
         if keys[0] not in self.p.constants:
             data = self.p.params[module]
@@ -233,20 +239,24 @@ class Perception(Layers):
             for key, value in zip(keys, [np.concatenate(weights), params, np.concatenate(heads), np.stack(biases)]):
                 self.p.constant(key, value)
         out, cls, quality = (Tensor(900, n) for n in (11, 10, 2))
+        feature = Tensor(900, 256)
         self.call(
-            (box_branches, branches),
+            (fused_boxes, branches),
             0,
+            feature,
+            x,
+            res,
+            *ffn,
             out,
             cls,
             quality,
-            x,
             pos,
             anchor,
             *(self.p.constants[k][0] for k in keys),
             self.p.weight(module, "regression_scale"),
             self.p.pose,
         )
-        return out, cls, quality
+        return feature, out, cls, quality
 
     def sample(self, points, logits, bias):
         r = points.rows
@@ -284,6 +294,26 @@ class Perception(Layers):
             fixed = self.p.initial.results
             points, logits = fixed["points"], fixed["logits"]
             self.sampling_logits(module, cam, output=fixed["camera"])
+        elif x.rows == 900:
+            # Initial object queries are fixed. Only the five later rounds
+            # need both products from the same changing feature rows.
+            points = Tensor(900, 39)
+            logits = Tensor(906, 416)
+            self.call(
+                (detection_projection,),
+                0,
+                points,
+                x,
+                self.packed_weight(module, "offset_weight", 64),
+                self.p.weight(module, "offset_bias"),
+                anchor,
+                self.p.weight(module, "prior"),
+                self.packed_weight(module, "logits_weight", 416),
+                self.p.weight(module, "logits_bias"),
+                logits,
+                pos,
+                cam,
+            )
         else:
             points = self.points(module, x, anchor)
             logits = self.sampling_logits(module, x, camera=(pos, cam))
@@ -330,14 +360,18 @@ class Perception(Layers):
             res = x
             projection = layer("deformable")
             x = self.deform(projection, x, a, pos, initial=det and i == 0)
-            x = self.feed_forward(layer("ffn"), layer("norm"), x, res, projection=projection)
-            mod = layer("refine")
+            ffn, post = layer("ffn"), layer("norm")
             if det:
+                params = self.ffn_weights(ffn, post, 512)
+                params.append(self.packed_weight(projection, "output_weight", 256))
+                params.append(self.p.weight(projection, "output_bias"))
                 # Scores select fresh queries after the first refinement.
                 # Only the final refinement contributes to decoded scores.
                 branches = 3 if intermediates or i == 5 else (2 if i == 0 else 1)
-                a, cls, quality = self.boxes(mod, x, pos, a, branches)
+                x, a, cls, quality = self.boxes(layer("refine"), x, res, pos, a, branches, params)
             else:
+                x = self.feed_forward(ffn, post, x, res, projection=projection)
+                mod = layer("refine")
                 z = self.add(x, pos)
                 delta = self.prediction(mod, "regression", z, d, 2)
                 a = self.row("Refine", Tensor(n, d), a, delta, self.p.weight(mod, "regression_scale"), pose)

@@ -37,11 +37,28 @@ parameters target the UINT8 stem and outputs. Retain the original parameters
 for FP16 inference. Repack the filters and refresh the sampler's four pairs
 of scales and zero points when changing calibration.
 
+For the FP16 stem with a byte backbone and pyramid, start again with
+the original folded weights. Point `WEIGHTS` at that directory before
+running this command. Use separate destinations for this calibration.
+
+```bash
+python -m sparsedrive.image_calibrate "$WEIGHTS" "$CALIBRATION" "$HALF_RANGES" --balance "$HALF_WEIGHTS" --fp16-stem
+export WEIGHTS="$HALF_WEIGHTS"
+export RANGES="$HALF_RANGES"
+```
+
+This calibration keeps the original stem filter and bias. It keeps the
+clipped range of the pooled output without rescaling its channels.
+The remaining layers use inner and lateral equalization and byte bias
+correction as above. Set `rgb8=False` in both `packed_kernels` and
+`PackedEncoder` below and in the [heads example](HEADS.md). The stem
+uses FP16 RGB and converts its pooled output to UINT8.
+
 ## Packed INT8 encoder
 
 Set up a Hexagon Session environment for the target. Select two processes
 on domains 3 and 4 only on a board with two cDSPs. The example assumes
-`images` is normalized FP32 input shaped (1, 6, 3, 256, 704). All convolutions use
+`images` is normalized FP32 input shaped (1, 6, 3, 256, 704). With a byte stem, all convolutions use
 signed weights and unsigned activations with INT32 accumulation. The
 accelerator converts each result to bytes. Shortcut sums keep two signed
 contributions until the final rounding step.
@@ -51,7 +68,6 @@ import json
 import os
 from pathlib import Path
 from tilelang.hexagon.runtime.session import Session
-from sparsedrive.image_stem8 import pack_rgb8
 from sparsedrive.image_packed import PackedEncoder, packed_kernels
 
 dual = False
@@ -60,7 +76,7 @@ ranges = json.loads(Path(os.environ["RANGES"]).read_text())
 precision = dict(direct=True, byte=True, rgb8=True)
 with Session(packed_kernels(**precision, batch_c5=True), **options) as session:
     encoder = PackedEncoder(session, os.environ["WEIGHTS"], ranges, dual=dual, **precision)
-    encoder.rgb.write(pack_rgb8(images, encoder.q))
+    encoder.write_images(images)
     timings = encoder.run()
     # Consume encoder.arena in this Session before writing the next frame.
 ```
@@ -91,8 +107,7 @@ For UINT8, `encoder.quantization` has two FP32 rows with one column per
 level. Decode each channel as `(code - zero) * scale` with scales in row
 zero and zero points in row one. Missing pixels contribute real zero.
 Set `byte=False` to produce FP16 features from the last INT32 convolution
-of each level. To use an FP16 stem set `rgb8=False` and upload
-`image_encoder.pack_rgb(images)`. For an INT32 reference conversion in
+of each level. For an INT32 reference conversion in
 the backbone, set both `direct` and `byte` to false.
 
 ## Accuracy checks and fallback
