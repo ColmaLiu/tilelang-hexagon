@@ -7,7 +7,8 @@ import numpy as np
 
 from tilelang.hexagon.runtime.sequence import Copy
 from .fused_stem import fused_stem
-from .image_stem8 import stem8, stem_parameters
+from .image_encoder import pack_rgb
+from .image_stem8 import pack_rgb8, stem8, stem_parameters
 from .image import LEVELS, PIXELS, STARTS, ARENA_SHAPE, level_view
 from .image_conv import pack_weights, quant_range
 from .image_pyramid import lateral_size, pyramid, pyramid_parameters
@@ -84,6 +85,10 @@ class PackedEncoder:
         for rank in range(2 if dual else 1):
             # The pooled view expires before the coarsest lateral sum.
             self.scratch.append((session.buffer(lateral_size(2), processes=[rank]), session.buffer(lateral_size(3), processes=[rank])))
+
+    def write_images(self, images):
+        """Upload six normalized FP32 views in the input format of the bound stem."""
+        self.rgb.write(pack_rgb8(images, self.q) if self.rgb8 else pack_rgb(images))
 
     def camera(self, camera):
         """In batched C5 mode, every third view finishes the three pyramids."""

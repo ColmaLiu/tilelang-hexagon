@@ -178,3 +178,73 @@ def test_dual_device():
                         assert np.linalg.norm(val - ref) < 0.05 * np.linalg.norm(ref)
                 assert len(b.times["perception"]) == 3
                 assert max(b.times["perception"]) < 40
+
+
+@pytest.mark.parametrize("rgb8", [False, True])
+def test_runner_stem(rgb8, monkeypatch):
+    from sparsedrive import device
+    from sparsedrive.image_packed import PackedEncoder
+
+    session = SimpleNamespace(domains=[3])
+    encoder = PackedEncoder.__new__(PackedEncoder)
+    encoder.session, encoder.dual, encoder.rgb8 = session, False, rgb8
+    encoder.q = {"rgb": (0.5, 128)}
+    encoder.quantization = np.ones((2, 4), dtype="f")
+    encoder.arena = SimpleNamespace(nbytes=89760 * 256)
+    encoder.rgb = Mock()
+    b = Heads.__new__(Heads)
+    b.graphs = {}
+    quant = encoder.quantization.copy()
+    b.program = SimpleNamespace(
+        image=SimpleNamespace(size=encoder.arena.nbytes), quant=True, constants={"pyramid_quantization": (None, quant)}
+    )
+    monkeypatch.setattr(device, "Executor", Mock())
+    b.run_batch = Mock(return_value={"decoded": {}})
+    runner = Runner(b.bind(session, encoder=encoder))
+    images = np.zeros((1, 6, 3, 256, 704), dtype="f")
+    images[0, 5, :, 3, 4] = [-1, 0.5, 2]
+    runner.run({"img": images})
+    b.run_batch.assert_called_once_with(b.program.image, {})
+    packed = encoder.rgb.write.call_args.args[0]
+    assert packed.shape == (6, 256, 704, 3)
+    assert packed.dtype == (np.uint8 if rgb8 else np.float16)
+    np.testing.assert_array_equal(packed[5, 3, 4], [126, 129, 132] if rgb8 else [-1, 0.5, 2])
+    quant[0, 1] = 2
+    with pytest.raises(ValueError, match="scales"):
+        b.bind(session, encoder=encoder)
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1"
+    or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_PREPARED", "TL_SD_WEIGHTS", "TL_SD_RANGES", "TL_SD_STEM_OUTPUTS")),
+    reason="requires two input frames, FP16 stem calibration and same-target decoded outputs",
+)
+def test_fp16_stem_device():
+    import json
+
+    import torch
+
+    from sparsedrive.image_conv import quant_range
+    from sparsedrive.image_packed import PackedEncoder, packed_kernels
+
+    weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
+    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
+    q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
+    dual = os.environ["DSP_ARCH"] == "v73"
+    options = dict(processes=2, domains=[3, 4]) if dual else {}
+    precision = dict(direct=True, byte=True, rgb8=False)
+    image = packed_kernels(**precision, batch_c5=True)
+    heads = Heads(weights, 4 if dual else 6, quantization=q)
+    with Session(image + heads.program.lower(), **options) as session, np.load(os.environ["TL_SD_STEM_OUTPUTS"]) as expected:
+        encoder = PackedEncoder(session, os.environ["TL_SD_WEIGHTS"], ranges, dual=dual, **precision)
+        runner = Runner(heads.bind(session, index=len(image), encoder=encoder))
+        for i in (0, 1):
+            with np.load(Path(os.environ["TL_SD_GOLDEN"]) / f"{i:03}.npz") as g:
+                inputs = {k: g["input." + k] for k in ("img", "timestamp", "gt_ego_fut_cmd", "projection_mat")}
+                inputs["img_metas"] = [{k: g["input.img_metas.0." + k] for k in ("T_global", "T_global_inv")}]
+            outputs = runner.run(inputs).outputs
+            assert len(outputs) == 17
+            for name, actual in outputs.items():
+                reference = expected[f"{i:03}.{name}"]
+                assert actual.shape == reference.shape and actual.dtype == reference.dtype
+                assert actual.tobytes() == reference.tobytes(), name

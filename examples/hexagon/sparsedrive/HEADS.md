@@ -2,6 +2,8 @@
 
 Use the prepared stage 2 checkpoint with its `tilelang_weights` dictionary.
 Follow the [encoder setup](IMAGE.md) for the convolution weights and ranges.
+Use `rgb8=False` with the FP16 stem calibration or `rgb8=True` with the
+byte stem. The runner accepts the same normalized images in both cases.
 Keep one Session and one runner alive for a stream, in frame order.
 The example uses four workers per cDSP on the dual board.
 For a single cDSP set `dual = False` and use four workers on v73 or six on v79.
@@ -131,3 +133,10 @@ export TL_SD_GOLDEN="$FRAME_DIRECTORY"
 export TL_SD_HEAD_INPUTS="$SAMPLER_CAPTURE_DIRECTORY"
 python -m pytest -q -rs testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{attention,dense,dual,front,geometry,heads,motion,motion_fast,perception,runner,sampler}.py
 ```
+
+For the FP16 stem device regression, set `TL_HEXAGON_DEVICE_TEST=1`,
+`TL_SD_PREPARED`, `TL_SD_WEIGHTS` and `TL_SD_RANGES` for the calibrated
+model. Point `TL_SD_GOLDEN` at two consecutive input captures (`000.npz`
+and `001.npz`) and `TL_SD_STEM_OUTPUTS` at the matching decoded archive
+from a trusted run on the same target. The test compares all 17 fields
+under keys such as `000.boxes_3d` and `001.final_planning` byte for byte.

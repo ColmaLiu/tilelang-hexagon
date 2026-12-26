@@ -107,12 +107,13 @@ def clipped_ranges(weights, views, ranges, *, endpoints=False):
     return {name: clip_histogram(hist, *ranges[name]) for name, hist in counts.items()}
 
 
-def equalize(ranges, peaks):
+def equalize(ranges, peaks, *, fp16_stem=False):
     """Use one positive factor per channel on every branch of a lateral sum."""
     bounds = ranges.copy()
     factors = {}
     groups = [[name] for name in ranges if name.endswith(("_a", "_b"))]
-    groups.append(["pool"])
+    if not fp16_stem:
+        groups.append(["pool"])
     groups.append([f"l{i}" for i in range(2, 6)])
     for names in groups:
         # Keep the stem in its native units. Normalize the residual and lateral
@@ -151,13 +152,13 @@ def correct_bias(weight, bias, mean, sx, sy, add):
     return corrected.astype(np.float32)
 
 
-def balance(weights, output, ranges, means, peaks):
+def balance(weights, output, ranges, means, peaks, *, fp16_stem=False):
     """Keep the transformed filters and their corresponding byte scales together."""
     if set(ranges) != set(peaks) or set(means) != set(peaks):
         raise ValueError("Calibrate all activations with --endpoints")
     from .image_conv import quant_range
 
-    bounds, factors = equalize(ranges, peaks)
+    bounds, factors = equalize(ranges, peaks, fp16_stem=fp16_stem)
     quant = {name: quant_range(*v) for name, v in bounds.items()}
     dest = Path(output)
     if dest.resolve() == Path(weights).resolve():
@@ -177,8 +178,9 @@ def balance(weights, output, ranges, means, peaks):
             scale = factors[name]
             weight *= scale[:, None, None, None]
             bias *= scale
-        sx, sy = quant[layer.source][0], quant[name][0]
-        bias = correct_bias(weight, bias, mean, sx, sy, bool(layer.add))
+        if layer.name != "stem" or not fp16_stem:
+            sx, sy = quant[layer.source][0], quant[name][0]
+            bias = correct_bias(weight, bias, mean, sx, sy, bool(layer.add))
         np.savez(dest / path, weight=weight, bias=bias)
     return bounds
 
@@ -193,7 +195,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--balance", type=Path, metavar="DIR", help="Export balanced direct byte weights to DIR. Includes --clip and --endpoints."
     )
+    parser.add_argument("--fp16-stem", action="store_true", help="With --balance, preserve the original stem and pool scale")
     args = parser.parse_args()
+    if args.fp16_stem and not args.balance:
+        parser.error("--fp16-stem requires --balance")
     torch.set_num_threads(1)
     channels = {} if args.balance else None
     endpoints = args.endpoints or args.balance is not None
@@ -201,5 +206,5 @@ if __name__ == "__main__":
     if args.clip or args.balance:
         result = clipped_ranges(args.weights, training_views(args.directory), result, endpoints=endpoints)
     if args.balance:
-        result = balance(args.weights, args.balance, result, **channels)
+        result = balance(args.weights, args.balance, result, fp16_stem=args.fp16_stem, **channels)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

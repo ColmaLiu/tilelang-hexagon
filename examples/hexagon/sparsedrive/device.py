@@ -30,8 +30,8 @@ class Heads:
         self.control = None
         image = None
         if encoder is not None:
-            if encoder.session is not session or encoder.dual != self.dual or not encoder.rgb8:
-                raise ValueError("Expected a packed RGB8 encoder on the same processes")
+            if encoder.session is not session or encoder.dual != self.dual:
+                raise ValueError("Expected a packed encoder on the same processes")
             image = encoder.arena
             quant = p.constants["pyramid_quantization"][1] if p.quant else None
             if image.nbytes != p.image.size or not np.array_equal(encoder.quantization, quant):
@@ -69,9 +69,7 @@ class Heads:
     def encode(self, images):
         if self.encoder is None:
             raise ValueError("Provide the shared pyramid or attach the image stage")
-        from .image_stem8 import pack_rgb8
-
-        self.encoder.rgb.write(pack_rgb8(images, self.encoder.q))
+        self.encoder.write_images(images)
         return self.encoder.arena
 
     def pack(self, image):

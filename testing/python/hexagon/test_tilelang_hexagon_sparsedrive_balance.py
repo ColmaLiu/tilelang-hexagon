@@ -63,3 +63,24 @@ def test_calibration_statistics(monkeypatch):
     np.testing.assert_array_equal(channels["means"]["rgb"], [-1.5, 6.0])
     np.testing.assert_array_equal(channels["peaks"]["rgb"], [6, 12])
     assert image_calibrate.calibrate(None, [values, values * 2], endpoints=True) == ranges
+
+
+def test_fp16_stem_calibration(tmp_path, monkeypatch):
+    from sparsedrive import image_calibrate
+
+    stem = next(iter(image_calibrate.image_graph()))
+    monkeypatch.setattr(image_calibrate, "image_graph", lambda: [stem])
+    weight = np.arange(12, dtype="f").reshape(4, 3, 1, 1)
+    bias = np.ones(4, dtype="f")
+    np.savez(tmp_path / "stem.npz", weight=weight, bias=bias)
+    ranges = {name: [0, 16] for name in ("rgb", "pool", "c2_1_a", "l2", "l3", "l4", "l5")}
+    peaks = {name: np.array([1, 2, 4, 16], dtype="f") for name in ranges}
+    peaks["rgb"] = np.ones(3, dtype="f")
+    out = tmp_path / "balanced"
+    bounds = balance(tmp_path, out, ranges, peaks, peaks, fp16_stem=True)
+    assert bounds["pool"] == ranges["pool"]
+    assert bounds["l2"] != ranges["l2"] and bounds["c2_1_a"] != ranges["c2_1_a"]
+    with np.load(out / "stem.npz") as actual:
+        np.testing.assert_array_equal(actual["weight"], weight)
+        np.testing.assert_array_equal(actual["bias"], bias)
+    assert equalize(ranges, peaks)[0]["pool"] != ranges["pool"]
