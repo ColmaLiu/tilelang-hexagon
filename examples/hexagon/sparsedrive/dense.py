@@ -122,112 +122,145 @@ def dense(k, n, workers, *, queries=0):
     return packed
 
 
-def feed_forward(k, workers):
-    """Project the aggregate if present, normalize, then apply the MLP and skip branch."""
-    if k not in (256, 512):
-        raise ValueError("Expected a sparse head FFN")
+def feed_forward_stage(k, workers, *, prefetch=False):
+    """Process the FFN stripes, optionally starting the next box transfers."""
     m, h = 64, 2 * k
-    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
 
     @T.macro
-    def run(first, y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b):
-        with T.Kernel(workers, num_workers=workers) as wk:
-            T.import_source(source)
-            if k == 512:
-                T.annotate_dma_only(hidden, output, identity, proj)
-                wp = T.alloc_global((256 * 256,), "float16", scope="global.vtcm")
-                bp = T.make_tensor_from_addr(T.address_of(wp[0]), (256, 256), "float16", storage_scope="shared.dyn")
-                sampled = T.alloc_shared((m, 256), "float16")
-                T.annotate_layout({bp: make_hmx_weight_layout(bp, True), sampled: make_hmx_activation_layout(sampled)})
-                if wk == 3:
-                    T.dma_copy(proj, wp)
-            else:
-                T.annotate_dma_only(hidden, output, identity)
-            w0 = T.alloc_global((k * h,), "float16", scope="global.vtcm")
-            w1 = T.alloc_global((h * 256,), "float16", scope="global.vtcm")
-            w2 = T.alloc_global((k * 256,), "float16", scope="global.vtcm")
-            b0 = T.make_tensor_from_addr(T.address_of(w0[0]), (h, k), "float16", storage_scope="shared.dyn")
-            b1 = T.make_tensor_from_addr(T.address_of(w1[0]), (256, h), "float16", storage_scope="shared.dyn")
-            b2 = T.make_tensor_from_addr(T.address_of(w2[0]), (256, k), "float16", storage_scope="shared.dyn")
-            a = T.alloc_shared((m, k), "float16")
-            z = T.alloc_shared((m, h), "float16")
-            c = T.alloc_shared((m, 256), "float16")
-            skip = T.alloc_shared((m, 256), "float16")
-            T.annotate_layout(
-                {
-                    b0: make_hmx_weight_layout(b0, True),
-                    b1: make_hmx_weight_layout(b1, True),
-                    b2: make_hmx_weight_layout(b2, True),
-                    a: make_hmx_activation_layout(a),
-                    z: make_hmx_activation_layout(z),
-                    c: make_hmx_output_layout(c),
-                    skip: make_hmx_output_layout(skip),
-                }
-            )
-            if wk == 0:
-                T.dma_copy(hidden, w0)
-            if wk == 1:
-                T.dma_copy(output, w1)
-            if wk == 2:
-                T.dma_copy(identity, w2)
-            T.dma_wait()
-            T.sync_grid()
-            for i in T.serial(T.ceildiv(rows - first, m * workers)):
-                base = first + (i * workers + wk) * m
-                if base < rows:
-                    if k == 512:
-                        T.evaluate(T.call_extern("void", "sd_load<256>", sampled.access_ptr("w"), x.access_ptr("r"), base, rows, m))
-                        T.gemm(sampled, bp, c, transpose_B=True, clear_accum=True)
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_projected_ffn",
-                                a.access_ptr("w"),
-                                c.access_ptr("r"),
-                                proj_b.access_ptr("r"),
-                                res.access_ptr("r"),
-                                gamma.access_ptr("r"),
-                                beta.access_ptr("r"),
-                                base,
-                                rows,
-                                m,
-                            )
-                        )
-                    else:
-                        T.evaluate(
-                            T.call_extern(
-                                "void",
-                                "sd_ffn_inputs",
-                                a.access_ptr("w"),
-                                x.access_ptr("r"),
-                                gamma.access_ptr("r"),
-                                beta.access_ptr("r"),
-                                base,
-                                rows,
-                                m,
-                            )
-                        )
-                    T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
-                    T.evaluate(T.call_extern("void", f"sd_hidden<{h}>", z.access_ptr("rw"), bias.access_ptr("r"), m))
-                    T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
-                    T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
+    def stage(
+        bx,
+        first,
+        y,
+        x,
+        res,
+        gamma,
+        beta,
+        hidden,
+        bias,
+        output,
+        out_bias,
+        identity,
+        id_bias,
+        post_g,
+        post_b,
+        rows,
+        proj,
+        proj_b,
+        weights=None,
+        shared=None,
+        last=None,
+        heads=None,
+    ):
+        if k == 512:
+            wp = T.alloc_global((256 * 256,), "float16", scope="global.vtcm")
+            bp = T.make_tensor_from_addr(T.address_of(wp[0]), (256, 256), "float16", storage_scope="shared.dyn")
+            sampled = T.alloc_shared((m, 256), "float16")
+            T.annotate_layout({bp: make_hmx_weight_layout(bp, True), sampled: make_hmx_activation_layout(sampled)})
+            if bx == 3:
+                T.dma_copy(proj, wp)
+        w0 = T.alloc_global((k * h,), "float16", scope="global.vtcm")
+        w1 = T.alloc_global((h * 256,), "float16", scope="global.vtcm")
+        w2 = T.alloc_global((k * 256,), "float16", scope="global.vtcm")
+        b0 = T.make_tensor_from_addr(T.address_of(w0[0]), (h, k), "float16", storage_scope="shared.dyn")
+        b1 = T.make_tensor_from_addr(T.address_of(w1[0]), (256, h), "float16", storage_scope="shared.dyn")
+        b2 = T.make_tensor_from_addr(T.address_of(w2[0]), (256, k), "float16", storage_scope="shared.dyn")
+        a = T.alloc_shared((m, k), "float16")
+        z = T.alloc_shared((m, h), "float16")
+        c = T.alloc_shared((m, 256), "float16")
+        skip = T.alloc_shared((m, 256), "float16")
+        T.annotate_layout(
+            {
+                b0: make_hmx_weight_layout(b0, True),
+                b1: make_hmx_weight_layout(b1, True),
+                b2: make_hmx_weight_layout(b2, True),
+                a: make_hmx_activation_layout(a),
+                z: make_hmx_activation_layout(z),
+                c: make_hmx_output_layout(c),
+                skip: make_hmx_output_layout(skip),
+            }
+        )
+        if bx == 0:
+            T.dma_copy(hidden, w0)
+        if bx == 1:
+            T.dma_copy(output, w1)
+        if bx == 2:
+            T.dma_copy(identity, w2)
+        T.dma_wait()
+        T.sync_grid()
+        if prefetch:
+            # The next box weights occupy separate global tiles. Leave
+            # both copies outstanding through the feed-forward work.
+            if bx == 0:
+                T.dma_copy(weights, shared)
+            if bx == 1:
+                T.dma_copy(last, heads)
+        for i in T.serial(T.ceildiv(rows - first, m * workers)):
+            base = first + (i * workers + bx) * m
+            if base < rows:
+                if k == 512:
+                    T.evaluate(T.call_extern("void", "sd_load<256>", sampled.access_ptr("w"), x.access_ptr("r"), base, rows, m))
+                    T.gemm(sampled, bp, c, transpose_B=True, clear_accum=True)
                     T.evaluate(
                         T.call_extern(
                             "void",
-                            "sd_residual",
-                            y.access_ptr("w"),
+                            "sd_projected_ffn",
+                            a.access_ptr("w"),
                             c.access_ptr("r"),
-                            skip.access_ptr("r"),
-                            out_bias.access_ptr("r"),
-                            id_bias.access_ptr("r"),
-                            post_g.access_ptr("r"),
-                            post_b.access_ptr("r"),
+                            proj_b.access_ptr("r"),
+                            res.access_ptr("r"),
+                            gamma.access_ptr("r"),
+                            beta.access_ptr("r"),
                             base,
                             rows,
                             m,
                         )
                     )
+                else:
+                    T.evaluate(
+                        T.call_extern(
+                            "void",
+                            "sd_ffn_inputs",
+                            a.access_ptr("w"),
+                            x.access_ptr("r"),
+                            gamma.access_ptr("r"),
+                            beta.access_ptr("r"),
+                            base,
+                            rows,
+                            m,
+                        )
+                    )
+                T.gemm(a, b0, z, transpose_B=True, clear_accum=True)
+                T.evaluate(T.call_extern("void", f"sd_hidden<{h}>", z.access_ptr("rw"), bias.access_ptr("r"), m))
+                T.gemm(a, b2, skip, transpose_B=True, clear_accum=True)
+                T.gemm(z, b1, c, transpose_B=True, clear_accum=True)
+                T.evaluate(
+                    T.call_extern(
+                        "void",
+                        "sd_residual",
+                        y.access_ptr("w"),
+                        c.access_ptr("r"),
+                        skip.access_ptr("r"),
+                        out_bias.access_ptr("r"),
+                        id_bias.access_ptr("r"),
+                        post_g.access_ptr("r"),
+                        post_b.access_ptr("r"),
+                        base,
+                        rows,
+                        m,
+                    )
+                )
 
+    return stage
+
+
+def feed_forward(k, workers):
+    """Project the aggregate if present, normalize, then apply the MLP and skip branch."""
+    if k not in (256, 512):
+        raise ValueError("Expected a sparse head FFN")
+    h = 2 * k
+    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
+
+    stage = feed_forward_stage(k, workers)
     if k == 512:
 
         @T.prim_func
@@ -249,7 +282,10 @@ def feed_forward(k, workers):
             proj: T.Tensor((256 * 256,), "float16"),
             proj_b: T.Tensor((256,), "float32"),
         ):
-            run(0, y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b)
+            with T.Kernel(workers, num_workers=workers) as bx:
+                T.import_source(source)
+                T.annotate_dma_only(hidden, output, identity, proj)
+                stage(bx, 0, y, x, res, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, proj, proj_b)
 
         return projected
 
@@ -270,7 +306,12 @@ def feed_forward(k, workers):
         first: T.int32,
         rows: T.int32,
     ):
-        run(first, y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, identity, id_bias)
+        with T.Kernel(workers, num_workers=workers) as bx:
+            T.import_source(source)
+            T.annotate_dma_only(hidden, output, identity)
+            stage(
+                bx, first, y, x, x, gamma, beta, hidden, bias, output, out_bias, identity, id_bias, post_g, post_b, rows, identity, id_bias
+            )
 
     return block
 
