@@ -32,13 +32,13 @@ class Layers(Schedule):
             return self.p.constants[key][0]
         return self.p.constant(key, tiles(np.asarray(self.p.params[module][name])[:n]))
 
-    def fc(self, module, x, name):
+    def fc(self, module, x, name, *, output=None):
         n = self.p.params[module][name + "_weight"].shape[0]
         if name == "logits":
-            n = 416 if x.rows == 906 else 9600
+            n = 416 if module.startswith("head.det_head.") else 9600
         if x.cols != 256 or n not in (256, 416, 9600):
             raise ValueError("Invalid camera projection")
-        y = Tensor(x.rows, n)
+        y = output or Tensor(x.rows, n)
         w = self.packed_weight(module, name + "_weight", n)
         b = self.p.weight(module, name + "_bias")
         self.call((dense, 256, n), 3, x, w, b, y, y.rows)
@@ -87,10 +87,10 @@ class Layers(Schedule):
         self.call((embed_rows, x.cols), 0, out, x, *weights, vec, x.rows)
         return out
 
-    def encode(self, a):
+    def encode(self, a, *, output=None):
         if a.cols == 40:
             return self.embedding(a)
-        out = Tensor(a.rows, 256)
+        out = output or Tensor(a.rows, 256)
         branches = [("pos", 0, 3, 128), ("size", 3, 3, 32), ("yaw", 6, 2, 32), ("vel", 8, 3, 64)]
         for branch, start, d, n in branches:
             prefix = f"head.det_head.anchor_encoder.{branch}_fc."
@@ -263,16 +263,41 @@ class Perception(Layers):
         self.call((self.p.sampler, r), 4, self.p.image, points, logits, self.p.camera, aggregate, 0, r, bias, *extra)
         return aggregate
 
-    def deform(self, module, x, anchor, pos):
+    def points(self, module, x, anchor, *, output=None):
         r = x.rows
         p = 13 if r == 900 else 300
-        points = Tensor(r, p * 3)
+        points = output or Tensor(r, p * 3)
         w = self.packed_weight(module, "offset_weight", 64 if p == 13 else 640)
         self.call((point_projection, r), 0, points, x, w, self.p.weight(module, "offset_bias"), anchor, self.p.weight(module, "prior"))
+        return points
+
+    def initial_queries(self, x, anchor):
+        """Only the camera term of the first detection projection varies by frame."""
+        module = "head.det_head.layers.0"
+        p = self.p
+        pos = self.encode(anchor, output=p.reserve(900, 256, "fixed"))
+        points = self.points(module, x, anchor, output=p.reserve(900, 39, "fixed"))
+        # The sampler consumes the query rows followed by the six camera rows.
+        query = p.reserve(900, 416, "fixed")
+        camera = p.reserve(6, 416, "fixed")
+        assert camera.offset == query.offset + query.size
+        self.fc(module, self.add(x, pos), "logits", output=query)
+        logits = Tensor(906, 416, pool="fixed", offset=query.offset)
+        self.results = dict(pos=pos, points=points, logits=logits, camera=camera)
+        return self.finish()
+
+    def deform(self, module, x, anchor, pos, *, initial=False):
+        r = x.rows
         cam = self.embedding(self.p.camera, module)
-        base = Tensor(r + 6, 256)
-        self.call((factors, r), 0, base, x, pos, cam)
-        logits = self.fc(module, base, "logits")
+        if initial:
+            fixed = self.p.initial.results
+            points, logits = fixed["points"], fixed["logits"]
+            self.fc(module, cam, "logits", output=fixed["camera"])
+        else:
+            points = self.points(module, x, anchor)
+            base = Tensor(r + 6, 256)
+            self.call((factors, r), 0, base, x, pos, cam)
+            logits = self.fc(module, base, "logits")
         aggregate = self.sample(points, logits, self.p.weight(module, "logits_bias"))
         if self.debug:
             self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})
@@ -291,7 +316,9 @@ class Perception(Layers):
         pose = self.p.pose
         x = self.p.weight(name, "feature")
         a = self.p.weight(name, "anchor")
-        pos = self.encode(a)
+        if det and self.p.initial is None:
+            self.p.initial = Perception(self.p).initial_queries(x, a)
+        pos = self.p.initial.results["pos"] if det else self.encode(a)
         if warm:
             warped = self.row("Warp", Tensor(k, d), old_anchor, pose)
             temp_pos = self.encode(warped)
@@ -316,7 +343,7 @@ class Perception(Layers):
                     x = self.attend(layer("gnn"), x, pos)
                     x = self.norm(layer("norm"), x)
             res = x
-            x = self.deform(layer("deformable"), x, a, pos)
+            x = self.deform(layer("deformable"), x, a, pos, initial=det and i == 0)
             x = self.feed_forward(layer("ffn"), layer("norm"), x, res)
             mod = layer("refine")
             if det:

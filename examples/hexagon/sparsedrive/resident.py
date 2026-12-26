@@ -63,7 +63,8 @@ class Program:
         self.constants = {}
         self.workers = workers
         self.sampler = fused_byte_sampler if quantization is not None else fused_sampler
-        self.sizes = {"old": 0, "new": 0, "input": 0, "constant": 0, "image": 0, "outputs": 0}
+        self.sizes = {"old": 0, "new": 0, "input": 0, "constant": 0, "image": 0, "outputs": 0, "fixed": 0}
+        self.initial = None
         self.kernels = {}
         self.state = {}
         self.exports = {}
@@ -154,7 +155,10 @@ class Executor:
         self.process = process
         self.kernels = dict(zip(p.kernels, session.kernels[kernel_start:]))
         self.p = p
-        sizes = p.sizes | {"work": max(g.work_size for g in schedules)}
+        work = max(g.work_size for g in schedules)
+        if p.initial is not None:
+            work = max(work, p.initial.work_size)
+        sizes = p.sizes | {"work": work}
         if image is not None:
             del sizes["image"]
         self.buffers = {name: session.buffer(size, processes=[process] if name == "work" else None) for name, size in sizes.items() if size}
@@ -162,6 +166,8 @@ class Executor:
             self.buffers["image"] = image
         self.buffers["constant"].write(p.weights())
         self.buffers["old"].write(bytes(sizes["old"]))
+        if p.initial is not None:
+            self.run(p.initial, [len(p.initial.calls)])
 
     def bind(self, x):
         return self.buffers[x.pool].at(x.offset, x.size) if isinstance(x, Tensor) else x

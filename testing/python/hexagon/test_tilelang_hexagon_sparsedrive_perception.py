@@ -122,3 +122,31 @@ def test_sampling_interface(rows, points):
     out = g.sample(xyz, logits, bias)
     assert g.calls == [("", (fused_sampler, rows), (p.image, xyz, logits, p.camera, out, 0, rows, bias))]
     assert out.rows == rows and out.cols == 256 and out.dtype == "f"
+
+
+def test_initial_queries():
+    module = "head.det_head.layers.0"
+    data = {
+        module: dict(
+            offset_weight=np.zeros((64, 256), "e"),
+            offset_bias=np.zeros(64, "f"),
+            prior=np.zeros((7, 3), "f"),
+            logits_weight=np.zeros((416, 256), "e"),
+            logits_bias=np.zeros(416, "f"),
+        )
+    }
+    for name, width in (("pos", 128), ("size", 32), ("yaw", 32), ("vel", 64)):
+        for layer in range(4):
+            prefix = f"head.det_head.anchor_encoder.{name}_fc."
+            data[prefix + str(3 * layer)] = dict(weight=np.zeros((width, width), "e"), bias=np.zeros(width, "f"))
+            data[prefix + str(3 * layer + 2)] = dict(gamma=np.ones(width, "f"), beta=np.zeros(width, "f"))
+    p = Program(dict(modules=data, frame_graph={}), 4)
+    x = p.constant("queries", np.zeros((900, 256), "f"))
+    a = p.constant("anchors", np.zeros((900, 11), "f"))
+    g = Perception(p).initial_queries(x, a)
+    assert all(t.pool in {"constant", "work", "fixed"} for _, _, args in g.calls for t in args if isinstance(t, Tensor))
+    logits, camera = g.results["logits"], g.results["camera"]
+    assert logits.pool == camera.pool == "fixed"
+    assert camera.offset == logits.offset + 900 * 416 * 4
+    assert logits.offset + logits.size == camera.offset + camera.size == p.sizes["fixed"]
+    assert g.calls[-1][2][-1] == 900
