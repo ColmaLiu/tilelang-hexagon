@@ -8,7 +8,7 @@ from .motion_attention import small_attention
 from .motion_modes import mode_weights, predict_modes
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
-from .perception import Layers, stripes
+from .perception import Layers
 from .projection import rows_kernel
 from .resident import Tensor
 
@@ -20,10 +20,9 @@ def motion_rows(workers):
 
 
 class Motion(Layers):
-    def op(self, name, out, *inputs, k=0, limit=10000):
+    def op(self, name, out, *inputs):
         args = inputs + (inputs[0],) * (5 - len(inputs))
-        for start, count in stripes(out.rows, limit):
-            self.call((motion_rows,), 0, out, *args, JOINT.index(name), out.rows, out.cols, k, start, count)
+        self.call((motion_rows,), 0, out, *args, JOINT.index(name), out.rows, out.cols, 0, 0, out.rows)
         return out
 
     def ego(self, status):

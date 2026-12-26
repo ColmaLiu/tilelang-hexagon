@@ -13,11 +13,6 @@ from .resident import Schedule, Tensor, align
 OPS = ["Norm", "Add", "Refine", "Warp", "Select", "Insert", "Keep", "Ids"]
 
 
-def stripes(n, limit):
-    for i in range(0, n, limit):
-        yield i, min(n - i, limit)
-
-
 class Layers(Schedule):
     def row(self, name, y, *inputs, n=None, k=0, rows=None, count=None, start=0):
         args = inputs + (inputs[0],) * (5 - len(inputs))

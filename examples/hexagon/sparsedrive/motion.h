@@ -89,7 +89,7 @@ sd_wave(float *out, const float *wave, float z) {
 
 static inline void sd_modes(float *out, int r, const float *prior,
                             const float *wave, const float *cls,
-                            const float *box, bool ego, bool vectorized) {
+                            const float *box, bool ego) {
   float xy[2];
   if (ego) {
     xy[0] = prior[2 * r];
@@ -105,15 +105,7 @@ static inline void sd_modes(float *out, int r, const float *prior,
   }
   for (int axis = 0; axis < 2; axis++) {
     float z = 6.283185307179586f * xy[1 - axis];
-    if (vectorized) {
-      sd_wave(out + 128 * axis, wave, z);
-      continue;
-    }
-    for (int j = 0; j < 128; j += 2) {
-      float t = z / wave[j];
-      out[128 * axis + j] = sinf(t);
-      out[128 * axis + j + 1] = cosf(t);
-    }
+    sd_wave(out + 128 * axis, wave, z);
   }
 }
 
@@ -142,7 +134,7 @@ static inline void sd_joint(float *y, const float *a, const float *b,
       __builtin_memcpy(out, r == rows - 1 ? b + 900 * n : a + r * n, n * 4);
       break;
     case Modes:
-      sd_modes(out, r, a, b, c, d, rows == 18, k);
+      sd_modes(out, r, a, b, c, d, rows == 18);
       break;
     case Last:
       __builtin_memcpy(out, a + 900 * n, n * 4);

@@ -52,7 +52,8 @@ upstream model in inference mode.
 
 The batched C5 encoder shares filters across three views and submits
 all camera stages in a single item. The batch then runs six detection
-and map refinements, motion, planning and decoding. On the dual board, detection and map run independently
+and map refinements, motion, planning and decoding. On the dual board,
+detection and map run independently
 for two refinements per call. They publish their outputs before joint
 prediction. Both generations of tracking and motion state remain resident.
 The runner swaps them only after decoding and optional checks succeed.
