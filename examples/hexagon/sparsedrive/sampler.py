@@ -7,16 +7,13 @@ from tilelang.hexagon import language as T
 SOURCE = Path(__file__).with_suffix(".h").read_text()
 
 
-def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
+def fused_sampler(rows=900, workers=4, *, byte=False):
     """Sample rows [first, first + count) from an aligned DMA-only pyramid.
 
     The packed image uses six consecutive P2..P5 pyramids, 256 channels per
-    pixel. Points, probabilities, projection and output are float32. Pass
-    probabilities before masking invalid views. With byte=True, append a
-    float32 (2, 4) tensor of scales and integer zero points in level order.
-    With fused=True, replace probabilities by FP32 logits for the
-    queries followed by the six cameras, and append their FP32 bias
-    after count, before the optional quantization buffer.
+    pixel. Use FP32 logits for the queries followed by the six cameras.
+    Append their FP32 bias after count, before the optional (2,4) array
+    of per-level scales and zero points for unsigned byte features.
     The image must be visible in DDR before invoking this kernel.
     """
     if rows not in (900, 100) or workers not in (4, 6):
@@ -30,9 +27,8 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
     # Bound the private record array on six workers. A very dense
     # camera drains in batches of whole vectors, with no visibility cap.
     block = n if workers == 4 else ((n + 63) // 64) * 32
-    # Each vector holds the 32 weights of two points. Reserve 25%
-    # over the point count for overlapping cameras on the ordinary path.
-    pairs = (rows + 6) * ((p + 1) // 2) if fused else n * 20 // 32
+    # Each vector holds the 32 weights of two points.
+    pairs = (rows + 6) * ((p + 1) // 2)
     dtype = "uint8" if byte else "float16"
 
     @T.macro
@@ -46,39 +42,38 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
             taps = T.alloc_shared((block * 4,), "int32")
             jobs = T.alloc_shared((1024,), "int32")
             tile = T.alloc_shared((2, height, width, 256), dtype)
-            if fused:
-                # Before projection these buffers hold the camera table
-                # (p*8 vectors) and a single query's p vectors per worker.
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_camera_table",
-                        points.access_ptr("w"),
-                        weight.access_ptr("r"),
-                        bias.access_ptr("r"),
-                        rows,
-                        p,
-                        worker,
-                        workers,
-                    )
+            # Before projection these buffers hold the camera table
+            # (p*8 vectors) and a single query's p vectors per worker.
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "sd_camera_table",
+                    points.access_ptr("w"),
+                    weight.access_ptr("r"),
+                    bias.access_ptr("r"),
+                    rows,
+                    p,
+                    worker,
+                    workers,
                 )
-                T.sync_grid()
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_factors_for_samples",
-                        packed.access_ptr("w"),
-                        points.access_ptr("r"),
-                        taps.access_ptr("w"),
-                        weight.access_ptr("r"),
-                        first,
-                        count,
-                        p,
-                        worker,
-                        workers,
-                    )
+            )
+            T.sync_grid()
+            T.evaluate(
+                T.call_extern(
+                    "void",
+                    "sd_factors_for_samples",
+                    packed.access_ptr("w"),
+                    points.access_ptr("r"),
+                    taps.access_ptr("w"),
+                    weight.access_ptr("r"),
+                    first,
+                    count,
+                    p,
+                    worker,
+                    workers,
                 )
-                T.sync_grid()
+            )
+            T.sync_grid()
             T.evaluate(
                 T.call_extern(
                     "void",
@@ -96,23 +91,6 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
             )
             T.evaluate(T.call_extern("void", "sd_init", T.address_of(partial[worker, 0, 0]), count))
             T.sync_grid()
-            if not fused:
-                T.evaluate(
-                    T.call_extern(
-                        "void",
-                        "sd_stage",
-                        packed.access_ptr("w"),
-                        points.access_ptr("rw"),
-                        weight.access_ptr("r"),
-                        n,
-                        pairs,
-                        first,
-                        p,
-                        worker,
-                        workers,
-                    )
-                )
-                T.sync_grid()
             T.evaluate(T.call_extern("void", "sd_assign", jobs.access_ptr("w"), points.access_ptr("r"), n, worker, workers))
             for t in T.serial(jobs[1023]):
                 cam = jobs[960 + t * 2]
@@ -162,16 +140,11 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
                                         T.address_of(partial[worker, 0, 0]),
                                         expanded.access_ptr("r"),
                                         taps.access_ptr("r"),
-                                        weight.access_ptr("r"),
                                         jobs[(i - 1) * 2 + 3],
                                         cam,
                                         level,
-                                        first,
                                         p,
                                         packed.access_ptr("r"),
-                                        T.if_then_else(fused, -1, points[cam, 1]),
-                                        part * block,
-                                        1 if fused else 0,
                                     )
                                 )
                             else:
@@ -182,16 +155,11 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
                                         T.address_of(partial[worker, 0, 0]),
                                         T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
                                         taps.access_ptr("r"),
-                                        weight.access_ptr("r"),
                                         jobs[(i - 1) * 2 + 3],
                                         cam,
                                         level,
-                                        first,
                                         p,
                                         packed.access_ptr("r"),
-                                        T.if_then_else(fused, -1, points[cam, 1]),
-                                        part * block,
-                                        1 if fused else 0,
                                     )
                                 )
             T.sync_grid()
@@ -206,11 +174,10 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
                     rows,
                     worker,
                     workers,
-                    1 if fused else 0,
                 )
             )
 
-    if fused and byte:
+    if byte:
 
         @T.prim_func
         def bytes_with_logits(
@@ -228,65 +195,21 @@ def patch_sampler(rows=900, workers=4, *, byte=False, fused=False):
 
         return bytes_with_logits
 
-    if fused:
-
-        @T.prim_func
-        def with_logits(
-            image: T.Tensor((89760, 256), "float16"),
-            xyz: T.Tensor((rows, p, 3), "float32"),
-            logits: T.Tensor((rows + 6, p * 32), "float32"),
-            proj: T.Tensor((6, 4, 4), "float32"),
-            out: T.Tensor((rows, 256), "float32"),
-            first: T.int32,
-            count: T.int32,
-            bias: T.Tensor((p * 32,), "float32"),
-        ):
-            run(image, xyz, logits, proj, out, first, count, proj, bias)
-
-        return with_logits
-
-    if byte:
-
-        @T.prim_func
-        def sample_bytes(
-            image: T.Tensor((89760, 256), "uint8"),
-            xyz: T.Tensor((rows, p, 3), "float32"),
-            weight: T.Tensor((rows, p, 6, 4, 8), "float32"),
-            proj: T.Tensor((6, 4, 4), "float32"),
-            out: T.Tensor((rows, 256), "float32"),
-            first: T.int32,
-            count: T.int32,
-            quant: T.Tensor((2, 4), "float32"),
-        ):
-            run(image, xyz, weight, proj, out, first, count, quant, proj)
-
-        return sample_bytes
-
     @T.prim_func
-    def sample(
+    def with_logits(
         image: T.Tensor((89760, 256), "float16"),
         xyz: T.Tensor((rows, p, 3), "float32"),
-        weight: T.Tensor((rows, p, 6, 4, 8), "float32"),
+        logits: T.Tensor((rows + 6, p * 32), "float32"),
         proj: T.Tensor((6, 4, 4), "float32"),
         out: T.Tensor((rows, 256), "float32"),
         first: T.int32,
         count: T.int32,
+        bias: T.Tensor((p * 32,), "float32"),
     ):
-        run(image, xyz, weight, proj, out, first, count, proj, proj)
+        run(image, xyz, logits, proj, out, first, count, proj, bias)
 
-    return sample
-
-
-def byte_sampler(rows=900, workers=4):
-    """Factory for the heads program when its image buffer holds unsigned bytes."""
-    return patch_sampler(rows, workers, byte=True)
-
-
-def fused_sampler(rows=900, workers=4):
-    """Use the affine query and camera logits and append their bias."""
-    return patch_sampler(rows, workers, fused=True)
+    return with_logits
 
 
 def fused_byte_sampler(rows=900, workers=4):
-    """Use affine logits and append the bias, then byte quantization."""
-    return patch_sampler(rows, workers, byte=True, fused=True)
+    return fused_sampler(rows, workers, byte=True)

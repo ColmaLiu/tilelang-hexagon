@@ -19,9 +19,9 @@ from tilelang.hexagon.runtime.session import Session, lower_kernels
 def test_logits_contract():
     weights = dict(modules={}, frame_graph={})
     with pytest.raises(ValueError):
-        Program(weights, 4, optimized=True, sampler_logits=True)
+        Program(weights, 5)
     q = np.ones((2, 4), "f")
-    p = Program(weights, 4, fused=True, sampler=object(), quantization=q, sampler_logits=True)
+    p = Program(weights, 4, quantization=q)
     g = Perception(p)
     points = Tensor(100, 900)
     logits = Tensor(106, 9600)
@@ -37,7 +37,7 @@ def test_embedded_source():
         assert src.count("tl_hexagon_hmx_gemm<") == count
         assert "tl_hexagon_dma_async_submit" in src
     assert "sd_project_points<13>" in sources[2] and "sd_project_points<300>" in sources[3]
-    assert "tl_hvx_sigmoid_vsf(x)" in sources[2] and "sd_points<true>" in sources[2]
+    assert "tl_hvx_sigmoid_vsf(x)" in sources[2] and "sd_points(" in sources[2]
     assert "sd_attention_rows<128,128,32>" in sources[4]
 
 
@@ -137,13 +137,13 @@ def test_packed_attention_source():
         assert "sd_copy_tiles((&" in b[1]
 
 
-def test_softmax_targets():
-    from sparsedrive.camera import distribution
-    from sparsedrive.projection import rows_kernel
+def test_sampler_softmax_targets():
+    from sparsedrive.sampler import fused_byte_sampler
     import re
 
-    for _, src, *_ in lower_kernels([(distribution(100, 4), [0]), (rows_kernel(4), [0])]):
-        assert re.search(r"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline void\s+sd_(distribution|probability)\(", src)
+    src = lower_kernels([(fused_byte_sampler(900, 4), [4])])[0][1]
+    for name in ["sd_camera_table", "sd_factors_for_samples"]:
+        assert re.search(rf"TL_HEXAGON_IEEE_ARITHMETIC\s+static inline void\s+{name}\(", src)
 
 
 def test_detection_refinement_source():
@@ -161,7 +161,7 @@ def test_half_conversion_targets():
     import re
 
     folder = Path(__file__).resolve().parents[3] / "examples" / "hexagon" / "sparsedrive"
-    for file in ("attention_io", "attention_rows", "dense", "ffn", "geometry", "line_attention", "linear", "normalize", "refinement"):
+    for file in ("attention_io", "attention_rows", "dense", "ffn", "geometry", "line_attention", "center", "normalize", "refinement"):
         src = (folder / (file + ".h")).read_text()
         for block in src.split("\n}"):
             if "tl_hvx_convert_" in block:

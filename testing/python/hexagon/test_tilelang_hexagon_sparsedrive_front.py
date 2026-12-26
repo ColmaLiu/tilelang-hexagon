@@ -19,14 +19,13 @@ def test_quantization():
     q = np.array([[0.2, 0.3, 0.4, 0.5], [40, 50, 60, 70]], "f")
     for invalid in (q.T, q.astype("e"), q * 0, q + 0.5):
         with pytest.raises(ValueError):
-            Program(weights, 4, sampler=object(), quantization=invalid)
-    with pytest.raises(ValueError):
-        Program(weights, 4, quantization=q)
-    p = Program(weights, 4, sampler=object(), quantization=q)
+            Program(weights, 4, quantization=invalid)
+    p = Program(weights, 4, quantization=q)
     assert p.image.size == 89760 * 256 and p.quant.size == 32
     graph = Perception(p)
-    graph.sample(Tensor(100, 900), Tensor(100, 57600))
-    assert graph.calls[-1][-1][-3:] == (0, 100, p.quant)
+    bias = Tensor(1, 9600)
+    graph.sample(Tensor(100, 900), Tensor(106, 9600), bias)
+    assert graph.calls[-1][-1][-4:] == (0, 100, bias, p.quant)
 
 
 def test_p5_source():

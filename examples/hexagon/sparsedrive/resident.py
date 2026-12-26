@@ -7,6 +7,8 @@ import numpy as np
 
 from tilelang.hexagon.runtime.sequence import Run
 
+from .sampler import fused_byte_sampler, fused_sampler
+
 
 def align(x, n=128):
     return (x + n - 1) // n * n
@@ -54,16 +56,13 @@ def workspace(calls, retained):
 class Program:
     """Bind prepared tensors without modifying weights or their layout."""
 
-    def __init__(self, prepared, workers, *, optimized=False, sampler=None, fused=False, quantization=None, sampler_logits=False):
+    def __init__(self, prepared, workers, *, quantization=None):
+        if workers not in (4, 6):
+            raise ValueError("Expected four or six workers")
         self.params = prepared["modules"] | prepared["frame_graph"]
         self.constants = {}
         self.workers = workers
-        self.optimized = optimized or fused
-        self.fused = fused
-        self.sampler = sampler
-        if sampler_logits and (sampler is None or not self.optimized):
-            raise ValueError("Logits require a sampler and affine camera projections")
-        self.sampler_logits = sampler_logits
+        self.sampler = fused_byte_sampler if quantization is not None else fused_sampler
         self.sizes = {"old": 0, "new": 0, "input": 0, "constant": 0, "image": 0, "outputs": 0}
         self.kernels = {}
         self.state = {}
@@ -72,8 +71,7 @@ class Program:
         if quantization is not None:
             q = np.asarray(quantization)
             if (
-                sampler is None
-                or q.dtype != np.float32
+                q.dtype != np.float32
                 or q.shape != (2, 4)
                 or not np.isfinite(q).all()
                 or not np.all(q[0] > 0)
@@ -86,8 +84,6 @@ class Program:
         self.image = self.reserve(89760, 256, "image", "B" if self.quant else "e")
         self.pose = self.reserve(1, 32, "input")
         self.camera = self.reserve(6, 16, "input")
-        if self.optimized:
-            self.clock = self.reserve(workers, 64 * 8, "input", "int64")
 
     def reserve(self, rows, cols, pool, dtype="f"):
         x = Tensor(rows, cols, dtype, pool, self.sizes[pool])

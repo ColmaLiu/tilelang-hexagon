@@ -13,7 +13,7 @@ def predict_branch(depth, norm, workers):
         raise ValueError("Expected one or two layers before each norm")
     h = 2 * depth
     source = (
-        Path(__file__).with_name("linear.h").read_text()
+        Path(__file__).with_name("center.h").read_text()
         + SOURCE
         + Path(__file__).with_name("ffn.h").read_text()
         + Path(__file__).with_name("refinement.h").read_text()
@@ -88,7 +88,7 @@ def box_branches(branches, workers):
         raise ValueError("Expected one to three box branches")
     layers = 2 + 2 * branches
     source = (
-        Path(__file__).with_name("linear.h").read_text()
+        Path(__file__).with_name("center.h").read_text()
         + SOURCE
         + Path(__file__).with_name("ffn.h").read_text()
         + Path(__file__).with_name("refinement.h").read_text()

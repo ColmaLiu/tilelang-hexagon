@@ -101,8 +101,7 @@ enum SdDecode {
 static inline void sd_decode(float *y, const float *a, const float *b,
                              const float *c, const float *d, const float *e,
                              int op, int rows, int n, int k, int start,
-                             int count, int worker, int workers,
-                             void *scratch) {
+                             int count, int worker, int workers) {
   for (int r = worker; r < rows; r += workers) {
     auto out = y + r * n;
     switch (op) {

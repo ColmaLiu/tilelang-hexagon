@@ -69,8 +69,8 @@ sd_project_points(float *dst, float *tile, const float *anchor,
                              tl_hvx_load<true>(bias));
       tl_hvx_store<true>(
           offsets, tl_hvx_sub_sf(tl_hvx_sigmoid_vsf(x), tl_hvx_splat_f(.5f)));
-      sd_points<true>(dst + (base + i) * 39, anchor + (base + i) * 11, offsets,
-                      prior, 13);
+      sd_points(dst + (base + i) * 39, anchor + (base + i) * 11, offsets,
+                prior);
     }
   }
 }

@@ -119,7 +119,7 @@ def merge_heads(workers, *, packed=False, normalize=False):
     source = IO
     if normalize:
         source += (
-            Path(__file__).with_name("linear.h").read_text()
+            Path(__file__).with_name("center.h").read_text()
             + Path(__file__).with_name("ffn.h").read_text()
             + Path(__file__).with_name("normalize.h").read_text()
         )

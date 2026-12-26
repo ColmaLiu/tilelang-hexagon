@@ -9,7 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
 from sparsedrive.perception import Perception, OPS
-from sparsedrive.projection import linear, rows_kernel
+from sparsedrive.projection import rows_kernel
+from sparsedrive.dense import anchor_part, tiles
+from sparsedrive.sampler import fused_sampler
 from sparsedrive.resident import Executor, Program, Tensor, bundle, metadata, workspace
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -38,8 +40,8 @@ def test_pose():
 
 
 def test_projections():
-    _, s, *_ = lower_kernels([(linear(256, 4), [4])])[0]
-    assert "sd_weight(" in s and "tl_hexagon_hmx_gemm<" in s
+    _, s, *_ = lower_kernels([(anchor_part(128, 0, 4), [0])])[0]
+    assert "sd_anchor_layer<128,0>" in s and "tl_hexagon_hmx_gemm<" in s
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "sd_rows(" in s and "sd_warp(" in s
     enum = s.split("enum SdRow")[1].split("{")[1].split("}")[0]
@@ -50,12 +52,11 @@ def test_projections():
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not os.getenv("TL_SD_PREPARED") or not os.getenv("TL_SD_GOLDEN"),
     reason="requires device, prepared weights and golden captures",
 )
-@pytest.mark.parametrize("fused", [False, True])
-def test_perception_device(fused):
+def test_perception_device():
     import torch
 
     weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-    p = Program(weights, 6 if os.getenv("DSP_ARCH") == "v79" else 4, fused=fused)
+    p = Program(weights, 6 if os.getenv("DSP_ARCH") == "v79" else 4)
     plans = [Perception(p).build(name, False) for name in ("det", "map")]
     with np.load(Path(os.environ["TL_SD_GOLDEN"]) / "000.npz") as ref, Session(p.lower()) as s:
         ex = Executor(p, plans, s)
@@ -88,8 +89,17 @@ def test_position_across_long_gap():
     w = np.zeros((128, 128), "e")
     w[:, :3] = rng.normal(size=(128, 3))
     bias = rng.normal(size=128).astype("f")
+    # Use identity layers after the scaled projection, each with its
+    # trained ordering of activation and normalization.
+    weights = np.stack([tiles(w)] + [tiles(np.eye(128, dtype="e"))] * 3)
+    params = np.zeros((4, 3, 128), "f")
+    params[0, 0] = bias
+    params[:, 1] = 1
     ref = x[:, :3] @ w[:, :3].astype("f").T + bias
-    with Session([(linear(128, 4), [4])]) as s:
+    for _ in range(4):
+        ref = np.maximum(ref, 0)
+        ref = (ref - ref.mean(axis=1, keepdims=True)) / np.sqrt(ref.var(axis=1, keepdims=True) + 1e-5)
+    with Session([(anchor_part(128, 0, 4), [0])]) as s:
 
         def upload(a):
             b = s.buffer(a.nbytes)
@@ -97,19 +107,18 @@ def test_position_across_long_gap():
             return b
 
         a = upload(x)
-        out = s.buffer(ref.nbytes)
-        s.kernels[0](a, upload(w), upload(bias), a, out, 64, 11, 0, 3, 128, 4, 0, 2)
-        actual = np.frombuffer(out.read(), "f").reshape(ref.shape)
+        out = s.buffer(64 * 256 * 4)
+        s.kernels[0](out, a, upload(weights), upload(params), 64, 0, 3)
+        actual = np.frombuffer(out.read(), "f").reshape(64, 256)[:, :128]
         assert np.isfinite(actual).all() and np.linalg.norm(actual - ref) < 0.002 * np.linalg.norm(ref)
         np.testing.assert_allclose(actual[0], ref[0], atol=0.02, rtol=0.002)
 
 
 @pytest.mark.parametrize("rows,points", [(100, 300), (900, 13)])
 def test_sampling_interface(rows, points):
-    marker = object()
-    p = Program({"modules": {}, "frame_graph": {}}, 4, sampler=marker)
+    p = Program({"modules": {}, "frame_graph": {}}, 4)
     g = Perception(p)
-    xyz, prob = Tensor(rows, points * 3), Tensor(rows, points * 192)
-    out = g.sample(xyz, prob)
-    assert g.calls == [("", (marker, rows), (p.image, xyz, prob, p.camera, out, 0, rows))]
+    xyz, logits, bias = Tensor(rows, points * 3), Tensor(rows + 6, points * 32), Tensor(1, points * 32)
+    out = g.sample(xyz, logits, bias)
+    assert g.calls == [("", (fused_sampler, rows), (p.image, xyz, logits, p.camera, out, 0, rows, bias))]
     assert out.rows == rows and out.cols == 256 and out.dtype == "f"

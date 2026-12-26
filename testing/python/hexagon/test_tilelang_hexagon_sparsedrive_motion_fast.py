@@ -190,7 +190,7 @@ def test_fused_joint_device():
     from test_tilelang_hexagon_sparsedrive_motion import frozen
 
     params = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-    b = Heads(params, 6 if os.getenv("DSP_ARCH") == "v79" else 4, fused=True)
+    b = Heads(params, 6 if os.getenv("DSP_ARCH") == "v79" else 4)
     with Session(b.program.lower() + [(short_kernel(), [0])]) as session:
         check_short(session)
         b.bind(session)

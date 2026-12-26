@@ -12,7 +12,7 @@ from .perception import Layers, stripes
 from .projection import rows_kernel
 from .resident import Tensor
 
-JOINT = ["Window", "Pool", "Ego", "Tracks", "History", "Append", "Save", "Short", "Modes", "Expand", "Last", "Widen"]
+JOINT = ["Ego", "Append", "Save", "Modes", "Last"]
 
 
 def motion_rows(workers):
@@ -27,27 +27,17 @@ class Motion(Layers):
         return out
 
     def ego(self, status):
-        x = self.p.image
-        if self.p.sampler:
-            x = Tensor(176, 256, "e")
-            self.call((front_p5, self.p.quant is not None), 0, x, self.p.image, self.p.quant or self.p.pose)
-        if self.p.fused:
-            params = []
-            for i in range(2):
-                name = f"ego_conv_{i}"
-                data = self.p.params[name]
-                params.append(self.p.constant((name, "tiles"), ego_weights(data["weight"])))
-                params.append(self.p.constant((name, "float_bias"), np.asarray(data["bias"], "f")))
-            out = Tensor(1, 256)
-            self.call((ego_kernel,), 0, out, x, *params, 0 if self.p.sampler else 14784)
-            x = out
-        else:
-            for i, m in enumerate((176, 44)):
-                module = f"ego_conv_{i}"
-                windows = self.op("Window", Tensor(m, 2304), x, k=0 if i == 0 and self.p.sampler else i + 1)
-                b = self.op("Widen", Tensor(1, 256), self.p.weight(module, "bias"))
-                x = self.fc(module, windows, bias=b, relu=bool(i))
-            x = self.op("Pool", Tensor(1, 256), x)
+        x = Tensor(176, 256, "e")
+        self.call((front_p5, self.p.quant is not None), 0, x, self.p.image, self.p.quant or self.p.pose)
+        params = []
+        for i in range(2):
+            name = f"ego_conv_{i}"
+            data = self.p.params[name]
+            params.append(self.p.constant((name, "tiles"), ego_weights(data["weight"])))
+            params.append(self.p.constant((name, "float_bias"), np.asarray(data["bias"], "f")))
+        out = Tensor(1, 256)
+        self.call((ego_kernel,), 0, out, x, *params, 0)
+        x = out
         a = self.op("Ego", Tensor(1, 11), self.p.weight("motion_priors", "ego"), status, self.p.pose)
         return x, a
 
@@ -128,26 +118,16 @@ class Motion(Layers):
         return values, keys, index
 
     def temporal(self, module, x, pos, hist, hpos, stats):
-        if self.p.fused:
-            out = Tensor(901, 256)
-            params = []
-            for key in ("q", "k", "v", "output", "after"):
-                params.extend(
-                    [self.packed_weight(module, key + "_weight", 256 if key == "after" else 512), self.p.weight(module, key + "_bias")]
-                )
-            self.call((attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
-            return out
-        query = self.add(x, pos, True)
-        q = self.fc(module, query, "q")
-        k = self.fc(module, self.add(hist, hpos, True), "k")
-        v = self.fc(module, self.fc(module, hist, "value_pre"), "v")
-        # One to four valid keys per row. The short inner products stay FP32.
-        values = self.op("Short", Tensor(901, 512), q, k, v, stats)
-        return self.fc(module, self.fc(module, values, "output", skip=query), "after")
+        out = Tensor(901, 256)
+        params = []
+        for key in ("q", "k", "v", "output", "after"):
+            params.extend(
+                [self.packed_weight(module, key + "_weight", 256 if key == "after" else 512), self.p.weight(module, key + "_bias")]
+            )
+        self.call((attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
+        return out
 
     def cross(self, module, norm, x, pos, key, key_pos):
-        if not self.p.fused:
-            return self.norm(norm, self.attend(module, x, pos, key, key_pos))
         objects = key.rows == 51
         n = 512 if objects else 256
         out = Tensor(901, 256)
@@ -166,9 +146,6 @@ class Motion(Layers):
         return out
 
     def trajectories(self, module, name, features, width):
-        if not self.p.fused:
-            mode = self.modes(name == "plan", features)
-            return self.branch(module, name + "_cls", mode, 1), self.branch(module, name + "_reg", mode, width, norm=False)
         rows = 18 if name == "plan" else 5400
         logits = Tensor(rows, 1)
         paths = Tensor(rows, width)
@@ -196,43 +173,19 @@ class Motion(Layers):
         )
         return logits, paths
 
-    def modes(self, ego, features):
-        name = "plan" if ego else "motion"
-        count = 18 if ego else 5400
-        prior = self.p.weight("motion_priors", name)
-        wave = self.p.weight("motion_priors", "wavelength")
-        enc = "head.motion_plan_head." + name + "_anchor_encoder."
-        x = self.op(
-            "Modes",
-            Tensor(count, 256),
-            prior,
-            wave,
-            self.p.exports["det.classification.5"],
-            self.p.exports["det.prediction.5"],
-            limit=432,
-        )
-        x = self.norm(enc + "2", self.fc(enc + "0", x, relu=True))
-        return self.op("Expand", Tensor(count, 256), self.fc(enc + "3", x), features)
-
     def build(self):
         self.tag = "history"
         t = self.p.exports
         old_status, new_status = self.p.history("status", 1, 10)
-        old_tracks, tracks = self.p.history("tracks", 901, 4)
-        old_hist, new_hist = self.p.history("features", 3604, 256)
-        old_box, history_box = self.p.history("boxes", 3604, 11)
+        self.p.history("tracks", 901, 4)
+        _, new_hist = self.p.history("features", 3604, 256)
+        self.p.history("boxes", 3604, 11)
         ego, ego_box = self.ego(old_status)
         ego_pos = self.encode(ego_box)
         x = self.append(t["det.instance_feature"], ego)
         pos = self.append(t["det.anchor_embed"], ego_pos)
         boxes = self.append(t["det.prediction.5"], ego_box)
-        if self.p.fused:
-            hist, hpos, tracks = self.compact(x, boxes, pos)
-        else:
-            self.op("Tracks", tracks, t["det.classification.5"], t["det.instance_id"], old_tracks, self.p.pose)
-            hist = self.op("History", Tensor(3604, 256), x, old_hist, tracks, self.p.pose)
-            self.op("History", history_box, boxes, old_box, tracks, self.p.pose)
-            hpos = self.encode(history_box)
+        hist, hpos, tracks = self.compact(x, boxes, pos)
         det_key, det_pos = self.selected("det", 50)
         det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
         map_key, map_pos = self.selected("map", 10)
@@ -245,20 +198,17 @@ class Motion(Layers):
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
             x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
-            x = self.fused(layer(5), layer(6), x) if self.p.optimized else self.norm(layer(6), self.ffn(layer(5), x))
+            x = self.feed_forward(layer(5), layer(6), x)
         self.tag = "modes"
-        if self.p.fused:
-            # Only the post-attention ego feature replaces the queued observation.
-            self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
-        else:
-            self.op("Save", new_hist, hist, x)
+        # Only the post-attention ego feature replaces the queued observation.
+        self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
         both = self.add(x, pos)
         mod = "head.motion_plan_head.layers.21"
         for i, name in enumerate(("motion", "plan")):
             logits, paths = self.trajectories(mod, name, both, 12 if i else 24)
             self.results[f"joint.{i}.classification.0"] = logits
             self.results[f"joint.{i}.prediction.0"] = paths
-        status = self.branch(mod, "plan_status", self.op("Last", Tensor(1, 256), both), 10, norm=False)
+        status = self.prediction(mod, "plan_status", self.op("Last", Tensor(1, 256), both), 10, norm=False)
         self.op("Append", new_status, status, status)
         self.results["joint.1.status.0"] = status
         return self.finish()

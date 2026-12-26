@@ -10,7 +10,7 @@ def read(*names):
     return "".join(Path(__file__).with_name(name + ".h").read_text() for name in names)
 
 
-SOURCE = read("linear", "dense", "ffn", "heads", "perception", "geometry")
+SOURCE = read("center", "dense", "ffn", "heads", "perception", "geometry")
 
 
 def embed_rows(stride, workers):

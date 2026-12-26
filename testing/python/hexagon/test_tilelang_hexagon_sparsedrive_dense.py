@@ -9,10 +9,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
 from sparsedrive.dense import dense, feed_forward, tiles
-from sparsedrive.camera import distribution, shared_distribution
+from sparsedrive.camera import factors
 from sparsedrive.attention_io import project_heads, merge_heads
 from sparsedrive.attention_rows import attention_rows
-from sparsedrive.bench_heads import checks
 from sparsedrive.refinement import predict_branch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -30,7 +29,7 @@ def test_weight_tiles():
 
 @pytest.mark.parametrize("k", [256, 512])
 def test_dense_source(k):
-    plain, ffn = lower_kernels([(dense(k, k, False, 4), [4]), (feed_forward(k, 4), [0])])
+    plain, ffn = lower_kernels([(dense(k, k, 4), [3]), (feed_forward(k, 4), [0])])
     assert "tl_hexagon_hmx_gemm<" in plain[1]
     assert "tl_hexagon_dma_" in plain[1] and "tl_grid_sync" in plain[1]
     assert f"sd_load<{k}>" in plain[1]
@@ -40,37 +39,28 @@ def test_dense_source(k):
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
-@pytest.mark.parametrize("method", [distribution, shared_distribution])
-def test_camera_device(method):
+def test_camera_device():
     rng = np.random.default_rng(55)
-    with Session([(method(r, 4), [0]) for r in (100, 900)]) as session:
-        for kernel, (r, p) in zip(session.kernels, [(100, 300), (900, 13)]):
-            x = rng.normal(size=(r + 6, p * 32)).astype("f")
-            b = rng.normal(size=(p * 32,)).astype("f")
+    with Session([(factors(r, 4), [0]) for r in (100, 900)]) as session:
+        for kernel, r in zip(session.kernels, (100, 900)):
+            x, pos, cam = [rng.standard_normal((n, 256), dtype=np.float32) for n in (r, r, 6)]
+            expected = np.concatenate([x + pos, cam])
+            out = session.buffer(expected.nbytes)
 
             def upload(a):
                 buf = session.buffer(a.nbytes)
                 buf.write(a)
                 return buf
 
-            out = session.buffer(r * p * 192 * 4)
-            kernel(out, upload(x), upload(b), 0, 4)
-            ref = (x[:4, None] + (x[r:] - b)).reshape(4, -1, 8)
-            ref = np.exp(ref - ref.max(axis=1, keepdims=True))
-            ref /= ref.sum(axis=1, keepdims=True)
-            ref = ref.reshape(4, 24, p, 8).transpose(0, 2, 1, 3)
-            actual = np.frombuffer(out.read(ref.nbytes), "f").reshape(ref.shape)
-            np.testing.assert_allclose(actual, ref, atol=1e-6, rtol=1e-4)
+            kernel(out, upload(x), upload(pos), upload(cam))
+            np.testing.assert_allclose(np.frombuffer(out.read(), "f").reshape(-1, 256), expected, atol=1e-6, rtol=1e-6)
 
 
 def test_fused_source():
-    first, last, branch, prob = lower_kernels(
-        [(k, [0]) for k in (project_heads(4), merge_heads(4), predict_branch(2, True, 4), shared_distribution(100, 4))]
-    )
+    first, last, branch = lower_kernels([(k, [0]) for k in (project_heads(4), merge_heads(4), predict_branch(2, True, 4))])
     assert first[1].count("tl_hexagon_hmx_gemm<") == 4
     assert last[1].count("tl_hexagon_hmx_gemm<") == 2
     assert "sd_prediction(" in branch[1] and "sd_next_layer(" in branch[1]
-    assert "sd_weight_row(" in prob[1] and "tl_grid_sync" in prob[1]
 
 
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
@@ -126,7 +116,7 @@ def test_decoupled_device():
 def test_attention_row_source(keys, workers):
     _, s, *_ = lower_kernels([(attention_rows(900, keys, workers), [4])])[0]
     assert s.count("tl_hexagon_hmx_gemm<") == 2
-    assert f"sd_attention_rows<{(keys + 63) // 64 * 64}>" in s
+    assert f"sd_attention_rows<{(keys + 63) // 64 * 64},64,64,0>" in s
     assert "tl_hvx_exp_vsf(" in s
 
 
@@ -151,4 +141,6 @@ def test_attention_rows_device():
             ref = get("y")
             out = session.buffer(ref.nbytes)
             fn(*args, out)
-            checks(f"attention{n}", np.frombuffer(out.read(), "f"), ref)
+            got, expected = [a.reshape(8, 960, 64)[:, :900].ravel() for a in (np.frombuffer(out.read(), "f"), ref)]
+            assert np.linalg.norm(got - expected) <= 0.05 * np.linalg.norm(expected)
+            assert got @ expected >= 0.999 * np.linalg.norm(got) * np.linalg.norm(expected)

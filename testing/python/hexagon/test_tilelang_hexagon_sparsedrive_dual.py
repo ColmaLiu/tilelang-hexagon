@@ -36,7 +36,7 @@ def test_dual_device():
     import torch
 
     weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-    b = DualHeads(weights, 4, optimized=True)
+    b = DualHeads(weights, 4)
     with Session(b.program.lower(), processes=2, domains=[3, 4]) as session:
         runner = Runner(b.bind(session))
         for i in (0, 1):

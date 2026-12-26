@@ -285,46 +285,6 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
   jobs[0] = size;
 }
 
-// Read the probabilities of each visible point once for all four levels.
-// Each vector holds a pair of complete rows, interleaved by group.
-// Round up to pairs using the padding left by sd_visible. An unusually
-// dense camera can use the direct path without overflowing the cache.
-TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_stage(void *dest, int32_t *points, const float *weight, int n, int capacity,
-         int first, int p, int id, int workers) {
-  int offset = 0;
-  for (int c = 0; c < 6; ++c) {
-    auto head = points + c * (3 * n + 32);
-    auto hits = reinterpret_cast<const SdVisible *>(head + 32);
-    int pairs = (head[0] + 1) / 2;
-    bool fits = offset + pairs <= capacity;
-    if (id == 0)
-      head[1] = fits ? offset : -1;
-    if (!fits)
-      continue;
-    auto row = [&](int i) __attribute__((always_inline)) {
-      int index = hits[i / 32].index[i % 32] & 65535;
-      return reinterpret_cast<const HVX_Vector *>(weight) +
-             (index + first * p) * 6 + c;
-    };
-    auto prefetch = [&](int i) __attribute__((always_inline)) {
-      uint64_t shape = (uint64_t(128) << 32) | (128 << 16) | 1;
-      asm volatile("l2fetch(%0,%1)" ::"r"(row(2 * i)), "r"(shape));
-      asm volatile("l2fetch(%0,%1)" ::"r"(row(2 * i + 1)), "r"(shape));
-    };
-    int begin = pairs * id / workers, end = pairs * (id + 1) / workers;
-    for (int j = begin; j < begin + 8 && j < end; ++j)
-      prefetch(j);
-    for (int j = begin; j < end; ++j) {
-      if (j + 8 < end)
-        prefetch(j + 8);
-      static_cast<HVX_Vector *>(dest)[offset + j] =
-          Q6_Vhf_vcvt_VsfVsf(*row(2 * j), *row(2 * j + 1));
-    }
-    offset += pairs;
-  }
-}
-
 // Camera logits contribute exp(C - max(C)) separately for each point,
 // level and group. The softmax denominator uses the sum over all cameras.
 // Bias was already included once in each of the two affine projections.
@@ -412,27 +372,14 @@ sd_factors_for_samples(void *dest, const void *memory, void *scratch,
 }
 
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_apply(float *partial, const void *tile, const void *scratch,
-         const float *weights, int entry, int cam, int level, int first, int p,
-         const void *packed, int start, int index, int fused) {
+sd_apply(float *partial, const void *tile, const void *scratch, int entry,
+         int cam, int level, int p, const void *packed) {
   auto taps = static_cast<const SdSample *>(scratch);
   // Each 128-byte row holds all 4x8 weights. Duplicate converted
   // half lanes for vlut16. Each pair of groups shares one vector.
   auto lookup = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), Q6_Vh_vsplat_R(0x0200),
                               Q6_Vh_vsplat_R(0x0301));
   lookup = Q6_Vb_vadd_VbVb(lookup, Q6_Vb_vsplat_R(level * 8));
-  // Lists are in reverse point order. The next probability row
-  // usually belongs to another query, several cache lines away.
-  int ahead = fused || start >= 0 ? 0 : entry;
-  auto prefetch = [&]() __attribute__((always_inline)) {
-    auto &a = taps[ahead - 1];
-    auto address = weights + ((first * p + a.point) * 6 + cam) * 32;
-    uint64_t shape = (uint64_t(128) << 32) | (128 << 16) | 1;
-    asm volatile("l2fetch(%0,%1)" ::"r"(address), "r"(shape));
-    ahead = a.prev;
-  };
-  for (int i = 0; i < 9 && ahead; ++i)
-    prefetch();
   HVX_Vector out[8];
   int row = -1;
   auto write = [&]() __attribute__((always_inline)) {
@@ -442,8 +389,6 @@ sd_apply(float *partial, const void *tile, const void *scratch,
       dest[j] = out[j];
   };
   while (entry) {
-    if (ahead)
-      prefetch();
     int local = entry - 1;
     // Keep both halves in scalar register pairs. Without this constraint
     // Clang extracts the fields with eight separate halfword loads from
@@ -466,32 +411,19 @@ sd_apply(float *partial, const void *tile, const void *scratch,
       for (int j = 0; j < 8; j++)
         out[j] = src[j];
     }
-    HVX_Vector values;
-    if (fused || start >= 0) {
-      auto v = static_cast<const HVX_Vector *>(packed);
-      int j;
-      if (fused) {
-        int stride = (p + 1) / 2;
-        j = a.point - a.row * p;
-        auto camera = v[cam * stride + j / 2];
-        auto query = v[(6 + a.row) * stride + j / 2];
+    auto factors = static_cast<const HVX_Vector *>(packed);
+    int stride = (p + 1) / 2;
+    int j = a.point - a.row * p;
+    auto camera = factors[cam * stride + j / 2];
+    auto query = factors[(6 + a.row) * stride + j / 2];
 #if __HVX_ARCH__ < 79
-        values = Q6_Vhf_vmpy_VhfVhf(query, camera);
+    auto values = Q6_Vhf_vmpy_VhfVhf(query, camera);
 #else
-        values = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(query, camera));
+    auto values = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(query, camera));
 #endif
-      } else {
-        j = local + index;
-        values = v[start + j / 2];
-      }
-      // Select the even or odd point, then repeat for both table halves.
-      values = Q6_V_vror_VR(values, 2 * (j & 1));
-      values = Q6_Vh_vshuffe_VhVh(values, values);
-    } else {
-      auto w = reinterpret_cast<const HVX_Vector *>(
-          weights)[(first * p + a.point) * 6 + cam];
-      values = Q6_Vhf_vcvt_VsfVsf(w, w);
-    }
+    // Select the even or odd point, then repeat for both table halves.
+    values = Q6_V_vror_VR(values, 2 * (j & 1));
+    values = Q6_Vh_vshuffe_VhVh(values, values);
     auto a01 = Q6_Wh_vlut16_VbVhR_nomatch(lookup, values, level >> 1);
     auto a23 = Q6_Wh_vlut16_VbVhR_nomatch(
         Q6_Vb_vadd_VbVb(lookup, Q6_Vb_vsplat_R(4)), values, level >> 1);
@@ -533,7 +465,7 @@ sd_apply(float *partial, const void *tile, const void *scratch,
 
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_combine(float *output, const float *part, int first, int count, int rows,
-           int id, int workers, int fused) {
+           int id, int workers) {
   for (int r = id; r < count; r += workers) {
     auto dst = reinterpret_cast<HVX_Vector *>(output) + (first + r) * 8;
     auto src = reinterpret_cast<const HVX_Vector *>(part) + r * 8;
@@ -549,11 +481,9 @@ sd_combine(float *output, const float *part, int first, int count, int rows,
         b = tl_hvx_add_sf(b, t[k + 1]);
 #endif
       }
-      if (fused) {
-        auto scale = tl_hvx_splat_f(0x1p-14f);
-        a = tl_hvx_mul_sf(a, scale);
-        b = tl_hvx_mul_sf(b, scale);
-      }
+      auto scale = tl_hvx_splat_f(0x1p-14f);
+      a = tl_hvx_mul_sf(a, scale);
+      b = tl_hvx_mul_sf(b, scale);
       auto pair = Q6_W_vshuff_VVR(b, a, -4);
       dst[k] = Q6_V_lo_W(pair);
       dst[k + 1] = Q6_V_hi_W(pair);

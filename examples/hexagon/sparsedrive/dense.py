@@ -16,7 +16,7 @@ def tiles(weight):
     return np.ascontiguousarray(weight.reshape(n // 32, 32, k // 32, 16, 2).transpose(0, 2, 3, 1, 4)).reshape(n, k)
 
 
-def dense(k, n, profile, workers):
+def dense(k, n, workers):
     m = 64
     width = 960 if n == 9600 else n
     if k % 32 or n % 32 or k * width > 1024 * 512:
@@ -27,11 +27,8 @@ def dense(k, n, profile, workers):
         x: T.Tensor((1,), "float32"),
         w: T.Tensor((n * k,), "float16"),
         bias: T.Tensor((n,), "float32"),
-        skip: T.Tensor((1,), "float32"),
         y: T.Tensor((1,), "float32"),
         rows: T.int32,
-        flags: T.int32,
-        times: T.Tensor((workers, 64, 8), "int64"),
     ):
         with T.Kernel(workers, num_workers=workers) as wk:
             T.import_source(SOURCE)
@@ -42,25 +39,15 @@ def dense(k, n, profile, workers):
             c = T.alloc_shared((m, width), "float16")
             T.annotate_layout({a: make_hmx_activation_layout(a), b: make_hmx_weight_layout(b, True), c: make_hmx_output_layout(c)})
             for j in T.serial(n // width):
-                if profile:
-                    times[wk, 0, 0] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                 if wk == 0:
                     T.dma_copy(w[j * width * k : (j + 1) * width * k], panel)
                 T.dma_wait()
                 T.sync_grid()
-                if profile:
-                    times[wk, 0, 1] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                 for i in T.serial(T.ceildiv(rows, m * workers)):
                     base = (i * workers + wk) * m
                     if base < rows:
-                        if profile:
-                            times[wk, i, 2] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                         T.evaluate(T.call_extern("void", f"sd_load<{k}>", a.access_ptr("w"), x.access_ptr("r"), base, rows, m))
-                        if profile:
-                            times[wk, i, 3] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                         T.gemm(a, b, c, transpose_B=True, clear_accum=True)
-                        if profile:
-                            times[wk, i, 4] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                         T.evaluate(
                             T.call_extern(
                                 "void",
@@ -68,17 +55,15 @@ def dense(k, n, profile, workers):
                                 y.access_ptr("w"),
                                 c.access_ptr("r"),
                                 bias.access_ptr("r"),
-                                skip.access_ptr("r"),
+                                x.access_ptr("r"),
                                 base,
                                 rows,
                                 m,
-                                flags,
+                                0,
                                 n,
                                 j * width,
                             )
                         )
-                        if profile:
-                            times[wk, i, 5] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                 if width < n:
                     T.sync_grid()
 
@@ -182,18 +167,13 @@ def feed_forward(k, workers):
     return block
 
 
-def anchor_branch(width, workers):
-    """Four linear, ReLU and normalization triples for one box slice."""
-    return anchor_part(width, -1, workers)
-
-
 def anchor_part(width, offset, workers):
     """Write one embedding branch into the final aligned feature rows."""
     if offset != -1 and (offset < 0 or offset % 32 or offset + width > 256):
         raise ValueError("Invalid anchor feature offset")
     if width not in (32, 64, 128):
         raise ValueError("Unexpected anchor branch")
-    source = Path(__file__).with_name("linear.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
+    source = Path(__file__).with_name("center.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
     m = 64
 
     @T.prim_func
