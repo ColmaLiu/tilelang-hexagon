@@ -58,14 +58,14 @@ static inline void sd_neighbors_general(uint8_t *dst, const uint8_t *src,
         HVX_Vector center = a[j * 16];
         HVX_Vector before = x ? prev[j * 16] : fill;
         HVX_Vector after = have_next ? next[j * 16] : fill;
-        HVX_Vector left = Q6_V_vor_VV(Q6_Vw_vasl_VwR(center, 8),
-                                      Q6_Vuw_vlsr_VuwR(before, 24));
+        HVX_Vector left =
+            Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(before, 24), center, 8);
         HVX_Vector right =
-            Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(center, 8), Q6_Vw_vasl_VwR(after, 24));
+            Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(center, 8), after, 24);
         if (down) {
           HVX_Vector odd = Q6_Vuw_vlsr_VuwR(after, 8);
-          HVX_Vector al = Q6_V_vor_VV(Q6_Vw_vasl_VwR(after, 8),
-                                      Q6_Vuw_vlsr_VuwR(center, 24));
+          HVX_Vector al =
+              Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(center, 24), after, 8);
           left = sd_even(left, al);
           center = sd_even(center, after);
           right = sd_even(right, odd);
@@ -97,13 +97,17 @@ static inline void sd_row(HVX_Vector *__restrict dst,
 #pragma clang loop unroll(full)
     for (int i = 0; i < 16; ++i) {
       HVX_Vector next = *sd_group(plane, start + i + 1, Panels * 32);
-      HVX_Vector before = (x + i == 0 || x + i == Pitch) ? fill : previous;
-      HVX_Vector after = (x + i + 1 == Pitch) ? fill : next;
-      row[i] =
-          Q6_V_vor_VV(Q6_Vw_vasl_VwR(center, 8), Q6_Vuw_vlsr_VuwR(before, 24));
+      HVX_Vector before =
+          (x + i == 0 || x + i == Pitch || (Pitch < 16 && x + i == 2 * Pitch))
+              ? fill
+              : previous;
+      HVX_Vector after =
+          (x + i + 1 == Pitch || (Pitch < 16 && x + i + 1 == 2 * Pitch)) ? fill
+                                                                         : next;
+      row[i] = Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(before, 24), center, 8);
       row[Panels * 16 + i] = center;
       row[2 * Panels * 16 + i] =
-          Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(center, 8), Q6_Vw_vasl_VwR(after, 24));
+          Q6_Vw_vaslacc_VwVwR(Q6_Vuw_vlsr_VuwR(center, 8), after, 24);
       previous = center;
       center = next;
     }
@@ -125,7 +129,7 @@ static inline void sd_wide(uint8_t *dst, const uint8_t *src, int tile,
 static inline void sd_neighbors(uint8_t *dst, const uint8_t *src, int tile,
                                 int down, int height, int width, int channels,
                                 int zero) {
-  // A wide tile crosses at most one row boundary. Allow an extra
+  // A tile crosses at most two row boundaries. Allow an extra
   // four-site group at either end for the horizontal look-ahead.
   int pitch = width / 4;
   if (!down && tile * 16 > pitch && tile * 16 + 16 + pitch < height * pitch) {
@@ -135,6 +139,8 @@ static inline void sd_neighbors(uint8_t *dst, const uint8_t *src, int tile,
       return sd_wide<44, 2>(dst, src, tile, zero);
     if (width == 88 && channels == 256)
       return sd_wide<22, 8>(dst, src, tile, zero);
+    if (width == 44 && channels == 256)
+      return sd_wide<11, 8>(dst, src, tile, zero);
     if (width == 88 && channels == 128)
       return sd_wide<22, 4>(dst, src, tile, zero);
   }
@@ -144,14 +150,16 @@ static inline void sd_neighbors(uint8_t *dst, const uint8_t *src, int tile,
 // Convert directly from the exact T.gemm result to the next activation
 // tile. Multiply bounds include the residual, bias and rounding offset.
 static inline void sd_epilogue(uint8_t *dst, const int32_t *acc,
-                               const uint8_t *parameters, int n, int add) {
+                               const uint8_t *parameters, int n, int add,
+                               int full = 0) {
   auto *out = reinterpret_cast<HVX_Vector *>(dst);
   auto *p = reinterpret_cast<const HVX_Vector *>(parameters);
   auto *a = reinterpret_cast<const HVX_Vector *>(acc);
   int panel = n / 32;
+  int pitch = full ? full / 32 : panel;
   for (int j = 0; j < panel; ++j) {
-    HVX_Vector mul = p[j], bias = p[panel + j], skip = p[panel * 2 + j],
-               shift = p[panel * 3 + j];
+    HVX_Vector mul = p[j], bias = p[pitch + j], skip = p[pitch * 2 + j],
+               shift = p[pitch * 3 + j];
     for (int i = 0; i < 16; ++i) {
       HVX_Vector prior = add ? out[j * 16 + i] : Q6_V_vzero();
       HVX_Vector packed = Q6_V_vzero();
@@ -183,14 +191,11 @@ static inline void sd_upsample(uint8_t *dst, const uint8_t *src, int tile,
     int group = tile * 16 + i;
     int y = group / (width / 4), x = group % (width / 4);
     auto *higher = sd_group(in, (y / 2) * ((width + 7) / 8) + x / 2, 256);
+    // Each delta control byte is the source index XOR the destination.
+    // Within each word select 0,0,1,1 or 2,2,3,3.
+    HVX_Vector select = Q6_V_vsplat_R((x & 1) ? 0x00010302 : 0x02030100);
     for (int j = 0; j < 8; ++j) {
-      HVX_Vector v = higher[j * 16];
-      if (x & 1)
-        v = Q6_Vuw_vlsr_VuwR(v, 16);
-      HVX_Vector lo = Q6_V_vand_VV(v, Q6_V_vsplat_R(255));
-      HVX_Vector hi = Q6_V_vand_VV(v, Q6_V_vsplat_R(0xff00));
-      HVX_Vector pair = Q6_V_vor_VV(lo, Q6_Vw_vasl_VwR(hi, 8));
-      out[j * 16 + i] = Q6_V_vor_VV(pair, Q6_Vw_vasl_VwR(pair, 8));
+      out[j * 16 + i] = Q6_V_vdelta_VV(higher[j * 16], select);
     }
   }
 }

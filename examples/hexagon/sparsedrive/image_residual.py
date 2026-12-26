@@ -87,7 +87,10 @@ def parameters(weights, ranges, level=4, direct=False):
     return np.frombuffer(b"".join(data[:2]), np.uint8).reshape(projection), np.frombuffer(blocks, np.uint8).reshape(DEPTH[level - 2], block)
 
 
-def residual(level, direct=False):
+def residual(level, direct=False, *, cameras=1):
+    if cameras != 1 and (not direct or level != 5 or cameras != 3):
+        raise ValueError("Only direct C5 can share filters across three views")
+
     from tilelang.hexagon import language as T
     from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
     from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
@@ -99,7 +102,19 @@ def residual(level, direct=False):
     down = int(level > 2)
     src_tiles = h * w * (4 if down else 1) // 64
     tiles = h * ((w + 3) // 4 * 4) // 64
+    # The input dies with the projection. Overlay that space with the
+    # block filters, with a second filter bank for the smaller stages.
+    src_per_view, tiles_per_view = src_tiles, tiles
+    src_tiles *= cameras
+    tiles *= cameras
+    prefetch = direct and level < 5
+    # Deep activations must start on a 2048-byte tile boundary.
+    inputs = (projection + 2047) // 2048 * 2048
+    page = max(inputs + src_tiles * 64 * c, block_size)
+    storage = (page + (block_size if prefetch else 0) + 2047) // 2048 * 2048
     out = n * 4
+    parts = 2 if cameras > 1 else 1
+    chunk = out // parts
     k = n * 9
     w0 = out * (c + 16)
     wb = n * (out + 16)
@@ -113,10 +128,10 @@ def residual(level, direct=False):
         T.gemm(x, w, acc, transpose_B=True, clear_accum=True)
 
     @T.macro
-    def put(dest, idx, acc, weights, offset, n, add):
+    def put(dest, idx, acc, weights, offset, n, add, full):
         T.evaluate(
             T.call_extern(
-                "void", "sd_epilogue", T.address_of(dest[idx * 64 * n]), acc.access_ptr("r"), T.address_of(weights[offset]), n, add
+                "void", "sd_epilogue", T.address_of(dest[idx * 64 * n]), acc.access_ptr("r"), T.address_of(weights[offset]), n, add, full
             )
         )
 
@@ -127,8 +142,11 @@ def residual(level, direct=False):
         if direct:
             if add:
                 if weights[offset + width * (inner + 20)] == 0 and weights[offset + width * (inner + 20) + 1] == 0:
-                    product(x, xoff, weights, offset, width, inner, scratch)
-                    put(dst, idx, scratch, weights, offset + width * inner, width, add)
+                    # For grouped C5, split the INT32 fallback in two.
+                    # Filters are contiguous, coefficients retain the full pitch.
+                    for part in T.serial(parts):
+                        product(x, xoff, weights, offset + part * chunk * inner, chunk, inner, scratch)
+                        put(dst, idx * parts + part, scratch, weights, offset + width * inner + part * chunk * 4, chunk, add, width)
                 else:
                     T.evaluate(
                         T.call_extern(
@@ -159,7 +177,7 @@ def residual(level, direct=False):
                 )
         else:
             product(x, xoff, weights, offset, width, inner, scratch)
-            put(dst, idx, scratch, weights, offset + width * inner, width, add)
+            put(dst, idx, scratch, weights, offset + width * inner, width, add, width)
 
     @T.prim_func
     def stage(
@@ -172,46 +190,69 @@ def residual(level, direct=False):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(source)
             T.annotate_dma_only(X, Proj, Blocks, Y)
-            x = T.alloc_global((src_tiles * 64 * c,), "uint8", scope="global.vtcm")
             a = T.alloc_global((src_tiles * 64 * n,), "uint8", scope="global.vtcm")
             y = T.alloc_global((tiles * 64 * out,), "uint8", scope="global.vtcm")
-            weights = T.alloc_global((block_size,), "uint8", scope="global.vtcm")
+            weights = T.alloc_global((storage,), "uint8", scope="global.vtcm")
             window = T.alloc_shared((64 * k,), "uint8", align=2048)
             b = T.alloc_shared((64 * n,), "uint8", align=2048)
-            acc = T.alloc_shared((64, n), "int32")
-            wide = T.alloc_shared((64, out), "int32", align=2048)
+            acc = T.alloc_shared((64, 32 if direct else n), "int32")
+            wide = T.alloc_shared((64, chunk), "int32", align=2048)
             if worker == 0:
-                T.dma_copy(X, x)
+                T.dma_copy(X, weights[inputs : inputs + src_tiles * 64 * c])
                 T.dma_wait(0)
             if worker == 1:
                 T.dma_copy(Proj, weights[:projection])
                 T.dma_wait(0)
             T.sync_grid()
+            if prefetch:  # noqa: SIM102 - specialize the DMA schedule before testing worker IDs
+                if worker == 0:
+                    T.dma_copy(Blocks[0, wb:], weights[page + wb : page + block_size])
             for i in T.serial(T.ceildiv(src_tiles, workers)):
                 t = i * workers + worker
                 if t < src_tiles:
-                    project(a, t, x, t * 64 * c, weights, w0, n, c, 0, acc)
+                    project(a, t, weights, inputs + t * 64 * c, weights, w0, n, c, 0, acc)
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
                     if down:
-                        T.evaluate(T.call_extern("void", "sd_down", window.access_ptr("w"), x.access_ptr("r"), t, w, c))
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_down",
+                                window.access_ptr("w"),
+                                T.address_of(weights[inputs + (t // tiles_per_view) * src_per_view * 64 * c]),
+                                t % tiles_per_view,
+                                w,
+                                c,
+                            )
+                        )
                         project(y, t, window, 0, weights, 0, out, c, 0, wide)
                     else:
-                        project(y, t, x, t * 64 * c, weights, 0, out, c, 0, wide)
-            # Reuse the projection scratch. C5 needs 4.5 MB for one block.
+                        project(y, t, weights, inputs + t * 64 * c, weights, 0, out, c, 0, wide)
+            if prefetch:  # noqa: SIM102 - static specialization
+                if worker == 0:
+                    T.dma_wait(0)
             T.sync_grid()
             for block in T.serial(depth):
                 if block == 0 or block < steps:
-                    if worker == 0:
-                        T.dma_copy(Blocks[block, :], weights)
-                        T.dma_wait(0)
-                    T.sync_grid()
+                    base = ((block + 1) % 2) * page if prefetch else 0
+                    if prefetch:
+                        if worker == 0 and block + 1 < steps and block + 1 < depth:
+                            T.dma_copy(Blocks[block + 1, :], weights[block % 2 * page : block % 2 * page + block_size])
+                    else:
+                        if worker == 0:
+                            # The first reduction is already in Proj.
+                            if block == 0:
+                                T.dma_copy(Blocks[block, wb:], weights[wb:block_size])
+                            else:
+                                T.dma_copy(Blocks[block, :], weights[:block_size])
+                            T.dma_wait(0)
+                        T.sync_grid()
                     if block > 0:
                         for i in T.serial(T.ceildiv(tiles, workers)):
                             t = i * workers + worker
                             if t < tiles:
-                                project(a, t, y, t * 64 * out, weights, 0, n, out, 0, acc)
+                                project(a, t, y, t * 64 * out, weights, base, n, out, 0, acc)
                     T.sync_grid()
                     for i in T.serial(T.ceildiv(tiles, workers)):
                         t = i * workers + worker
@@ -221,8 +262,10 @@ def residual(level, direct=False):
                                     "void",
                                     "sd_neighbors",
                                     window.access_ptr("w"),
-                                    a.access_ptr("r"),
-                                    t,
+                                    T.address_of(
+                                        a[(t // tiles_per_view) * T.if_then_else(block == 0, src_per_view, tiles_per_view) * 64 * n]
+                                    ),
+                                    t % tiles_per_view,
                                     down * T.Cast("int32", block == 0),
                                     h,
                                     w,
@@ -230,8 +273,11 @@ def residual(level, direct=False):
                                     0,
                                 )
                             )
-                            project(b, 0, window, 0, weights, wb, n, k, 0, acc)
-                            project(y, t, b, 0, weights, wc, out, n, 1, wide)
+                            project(b, 0, window, 0, weights, base + wb, n, k, 0, acc)
+                            project(y, t, b, 0, weights, base + wc, out, n, 1, wide)
+                    if prefetch:  # noqa: SIM102 - static specialization
+                        if worker == 0:
+                            T.dma_wait(0)
                     T.sync_grid()
             if worker == 0:
                 T.dma_copy(y, Y)

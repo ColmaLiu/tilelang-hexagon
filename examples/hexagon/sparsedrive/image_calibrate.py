@@ -56,8 +56,11 @@ def activations(weights, rgb, *, endpoints=False):
         features = {key: v for key, v in features.items() if key in future}
 
 
-def calibrate(weights, views, *, endpoints=False):
+def calibrate(weights, views, *, endpoints=False, channels=None):
+    """Optionally collect per-channel means and absolute peaks in this pass."""
     ranges = {}
+    means, peaks = {}, {}
+    count = 0
     for rgb in views:
         for key, tensor in activations(weights, rgb, endpoints=endpoints):
             lo, hi = ranges.get(key, (0.0, 0.0))
@@ -65,6 +68,14 @@ def calibrate(weights, views, *, endpoints=False):
             if not np.isfinite([float(lower), float(upper)]).all():
                 raise ValueError(f"Non-finite activation {key}")
             ranges[key] = min(lo, float(lower)), max(hi, float(upper))
+            if channels is not None:
+                means[key] = means.get(key, 0) + tensor.mean((0, 2, 3)).numpy().astype(np.float64)
+                peaks[key] = np.maximum(peaks.get(key, 0), tensor.abs().amax((0, 2, 3)).numpy())
+        count += 1
+    if channels is not None:
+        if not count:
+            raise ValueError("Expected training views")
+        channels.update(means={key: total / count for key, total in means.items()}, peaks=peaks)
     return ranges
 
 
@@ -96,6 +107,82 @@ def clipped_ranges(weights, views, ranges, *, endpoints=False):
     return {name: clip_histogram(hist, *ranges[name]) for name, hist in counts.items()}
 
 
+def equalize(ranges, peaks):
+    """Use one positive factor per channel on every branch of a lateral sum."""
+    bounds = ranges.copy()
+    factors = {}
+    groups = [[name] for name in ranges if name.endswith(("_a", "_b"))]
+    groups.append(["pool"])
+    groups.append([f"l{i}" for i in range(2, 6)])
+    for names in groups:
+        # Keep the stem in its native units. Normalize the residual and lateral
+        # peaks by their fitted ranges before applying the floor.
+        if names == ["pool"]:
+            relative = peaks["pool"]
+        else:
+            relative = np.maximum.reduce([peaks[n] / np.float32(max(map(abs, ranges[n]))) for n in names])
+        target = np.median(relative)
+        if target == 0:
+            continue
+        scale = np.sqrt(target / np.maximum(relative, 1e-5)).clip(0.25, 4.0)
+        for name in names:
+            factors[name] = scale
+            peak = peaks[name]
+            if peak.max():
+                ratio = float((peak * scale).max() / peak.max())
+                bounds[name] = [a * ratio for a in ranges[name]]
+    return bounds, factors
+
+
+def correct_bias(weight, bias, mean, sx, sy, add):
+    """Cancel the expected dot-product error for a spatially constant mean."""
+    step = np.maximum(abs(weight).max((1, 2, 3)).astype(np.float64) / 127, sy / sx * 2.0**-18)
+    sw = step[:, None, None, None]
+    delta = weight - np.rint(weight / sw) * sw
+    corrected = bias + delta.sum((2, 3)) @ mean
+    if add:
+        # The final shift rounds sums with five fractional bits half up.
+        corrected -= sy / 64
+    else:
+        # HMX truncates to four fractional bits before the mantissa multiply.
+        scale = step * (sx / sy)
+        mantissa = np.ldexp(scale, -np.floor(np.log2(scale)).astype(np.int64))
+        corrected += mantissa * (sy / 32)
+    return corrected.astype(np.float32)
+
+
+def balance(weights, output, ranges, means, peaks):
+    """Keep the transformed filters and their corresponding byte scales together."""
+    if set(ranges) != set(peaks) or set(means) != set(peaks):
+        raise ValueError("Calibrate all activations with --endpoints")
+    from .image_conv import quant_range
+
+    bounds, factors = equalize(ranges, peaks)
+    quant = {name: quant_range(*v) for name, v in bounds.items()}
+    dest = Path(output)
+    if dest.resolve() == Path(weights).resolve():
+        raise ValueError("Use a separate directory for the transformed weights")
+    dest.mkdir(parents=True, exist_ok=True)
+    for layer in image_graph():
+        name = "pool" if layer.name == "stem" else layer.name
+        path = f"{layer.name}.npz"
+        with np.load(Path(weights) / path) as data:
+            weight, bias = data["weight"], data["bias"]
+        mean = means[layer.source]
+        if layer.source in factors:
+            scale = factors[layer.source]
+            weight /= scale[None, :, None, None]
+            mean = mean * scale
+        if name in factors:
+            scale = factors[name]
+            weight *= scale[:, None, None, None]
+            bias *= scale
+        sx, sy = quant[layer.source][0], quant[name][0]
+        bias = correct_bias(weight, bias, mean, sx, sy, bool(layer.add))
+        np.savez(dest / path, weight=weight, bias=bias)
+    return bounds
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("weights", type=Path)
@@ -103,9 +190,16 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--clip", action="store_true", help="Use a second training pass to fit histogram clipping ranges")
     parser.add_argument("--endpoints", action="store_true", help="Include RGB and the four pyramid outputs for byte I/O")
+    parser.add_argument(
+        "--balance", type=Path, metavar="DIR", help="Export balanced direct byte weights to DIR. Includes --clip and --endpoints."
+    )
     args = parser.parse_args()
     torch.set_num_threads(1)
-    result = calibrate(args.weights, training_views(args.directory), endpoints=args.endpoints)
-    if args.clip:
-        result = clipped_ranges(args.weights, training_views(args.directory), result, endpoints=args.endpoints)
+    channels = {} if args.balance else None
+    endpoints = args.endpoints or args.balance is not None
+    result = calibrate(args.weights, training_views(args.directory), endpoints=endpoints, channels=channels)
+    if args.clip or args.balance:
+        result = clipped_ranges(args.weights, training_views(args.directory), result, endpoints=endpoints)
+    if args.balance:
+        result = balance(args.weights, args.balance, result, **channels)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

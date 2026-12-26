@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.image import image_graph, LEVELS  # noqa: E402
+from sparsedrive.image import image_graph, LEVELS, STARTS  # noqa: E402
 from sparsedrive.image_hmx import direct_coefficients, direct_data  # noqa: E402
 from sparsedrive.image_residual import unpack  # noqa: E402
 
@@ -220,3 +220,56 @@ def test_rgb8_input_order():
     assert packed.flags.c_contiguous and packed.dtype == np.uint8
     np.testing.assert_array_equal(packed[3, -1, -1], [0, 98, 255])
     assert np.all(packed[0] == 100)
+
+
+def test_grouped_residual_lowering():
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from sparsedrive.image_residual import residual
+
+    with pytest.raises(ValueError):
+        residual(4, direct=True, cameras=3)
+    with pytest.raises(ValueError):
+        residual(5, cameras=3)
+    programs = [(residual(4, direct=True), [3]), (residual(5, direct=True, cameras=3), [3])]
+    c4, c5 = lower_kernels(programs)
+    for _, source, _, _ in (c4, c5):
+        # The direct helper also needs HMX enabled on all issuing workers.
+        assert "tl_parallel_for<tl_hmx_worker_scope" in source
+        assert "sd_hmx_output(" in source
+    assert "tl_hexagon_dma_async_submit(" in c4[1]
+    assert tuple(c5[2][0].shape) == (3 * 16 * 44 * 1024,)
+    assert tuple(c5[2][3].shape) == (3 * 8 * 24 * 2048,)
+    assert "tl_hexagon_hmx_gemm_int<true, true>(64, 1024, 512" in c5[1]
+
+
+@pytest.mark.skipif(
+    os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS", "TL_SD_RANGES")),
+    reason="requires a device, input frame, folded weights and endpoint calibration",
+)
+def test_grouped_device():
+    from tilelang.hexagon.runtime.session import Session
+    from sparsedrive.image_packed import PackedEncoder, packed_kernels
+    from sparsedrive.image_stem8 import pack_rgb8
+
+    weights = Path(os.environ["TL_SD_WEIGHTS"])
+    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
+    options = dict(direct=True, byte=True, rgb8=True)
+    with Session(packed_kernels(batch_c5=True, **options)) as session:
+        encoder = PackedEncoder(session, weights, ranges, **options)
+        with np.load(os.environ["TL_SD_GOLDEN"]) as g:
+            rgb = pack_rgb8(g["input.img"], encoder.q)
+
+        def read(images):
+            encoder.rgb.write(np.ascontiguousarray(images))
+            encoder.run(dma_consumers=True)
+            return np.frombuffer(encoder.arena.read(), np.uint8).reshape(6, -1, 256)
+
+        original = read(rgb)
+        # Move every camera to a different slot, including across group boundaries.
+        np.testing.assert_array_equal(read(rgb[::-1]), original[::-1])
+
+    for name, reference in hmx_reference(rgb[:1], weights, encoder.q):
+        if name.startswith("p") and len(name) == 2:
+            start = STARTS[int(name[1]) - 2]
+            values = reference.reshape(-1, 256)
+            np.testing.assert_array_equal(original[0, start : start + len(values)], values, err_msg=name)

@@ -11,8 +11,10 @@ static inline void sd_hmx_output(uint8_t *dst, const uint8_t *a,
   auto *out = reinterpret_cast<HVX_Vector *>(dst);
   auto *planes = reinterpret_cast<HVX_Vector *>(scratch);
   auto *config = reinterpret_cast<const HVX_Vector *>(weights + k * n);
+  // Keep a full tile of both byte planes so the HMX unit changes owner
+  // once per output tile, before the vector shortcut sum.
+  tl_hmx_unit_acquire();
   for (int j = 0; j < n / 64; ++j) {
-    tl_hmx_unit_acquire();
     tl_hmx_int_mac<true>(
         k, a, reinterpret_cast<const int8_t *>(weights) + j * 64 * k);
     for (int group = 0; group < 2; ++group) {
@@ -20,24 +22,26 @@ static inline void sd_hmx_output(uint8_t *dst, const uint8_t *a,
       auto *p = config + channel * 4;
       tl_hmx_int_bias(p, 0, 0);
       if (add) {
-        tl_hmx_int_convert(planes + group * 32, 0, true);
+        tl_hmx_int_convert(planes + j * 64 + group * 32, 0, true);
         tl_hmx_int_bias(p, 1, 0);
       }
-      auto *v = add ? planes + group * 32 + 16 : out + channel * 16;
+      auto *v = add ? planes + j * 64 + group * 32 + 16 : out + channel * 16;
       if (rows)
         Q6_mxmem_AR_after_cm_sat_ub(v, 0xf00);
       else
         Q6_mxmem_AR_after_sat_ub(v, 0xf00);
     }
-    tl_hmx_unit_release();
-    if (add) {
-      auto *scale = config + n / 8;
-      HVX_Vector factor =
-          Q6_Vh_vsplat_R(reinterpret_cast<const int32_t *>(scale + n / 32)[0]);
+  }
+  tl_hmx_unit_release();
+  if (add) {
+    auto *scale = config + n / 8;
+    HVX_Vector factor =
+        Q6_Vh_vsplat_R(reinterpret_cast<const int32_t *>(scale + n / 32)[0]);
+    for (int j = 0; j < n / 64; ++j) {
       for (int group = 0; group < 2; ++group) {
         HVX_Vector gain = scale[2 * j + group];
         for (int i = 0; i < 16; ++i) {
-          auto *t = planes + group * 32 + i;
+          auto *t = planes + j * 64 + group * 32 + i;
           HVX_Vector lo = t[0], hi = Q6_V_vxor_VV(t[16], Q6_Vb_vsplat_R(128));
           HVX_Vector *d = out + (2 * j + group) * 16 + i;
           HVX_Vector even = Q6_Vb_vshuffe_VbVb(hi, lo);

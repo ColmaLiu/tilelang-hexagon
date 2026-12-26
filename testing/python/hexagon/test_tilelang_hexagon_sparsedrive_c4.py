@@ -136,6 +136,7 @@ def test_camera_offsets(byte, rgb8):
 
     encoder = PackedEncoder.__new__(PackedEncoder)
     encoder.dual = True
+    encoder.batch_c5 = False
     encoder.pixel_bytes = 256 if byte else 512
     encoder.rgb8 = rgb8
     encoder.exact_stem = False
@@ -167,6 +168,19 @@ def test_camera_offsets(byte, rgb8):
                     assert args[1][0] is not args[-3][0]
     with pytest.raises(ValueError):
         encoder.stages(3)
+
+    encoder.batch_c5 = True
+    stages = [stage for i in range(3) for stage in encoder.stages(i)]
+    assert [n for n, _ in stages] == ["stem", "c2", "c3", "c4"] * 3 + ["c5"] + ["p5", "p4", "p3", "p2"] * 3
+    for rank, (_, owner, args) in enumerate(stages[12][1]):
+        assert owner == rank
+        for level, buf in ((4, args[0]), (5, args[1])):
+            size = encoder.backbone[level].nbytes // 2
+            assert buf == (encoder.backbone[level], rank * size, size)
+    for view in range(3):
+        for rank, (_, owner, args) in enumerate(stages[13 + 4 * view][1]):
+            assert owner == rank
+            assert args[-2][1] == ((rank * 3 + view) * PIXELS + STARTS[3]) * encoder.pixel_bytes
 
 
 @pytest.mark.skipif(

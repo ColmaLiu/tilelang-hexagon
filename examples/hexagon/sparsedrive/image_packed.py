@@ -14,10 +14,10 @@ from .image_pyramid import lateral_size, pyramid, pyramid_parameters
 from .image_residual import DEPTH, geometry, parameters, residual, unpack
 
 
-def packed_kernels(*, direct=False, byte=False, rgb8=False):
+def packed_kernels(*, direct=False, byte=False, rgb8=False, batch_c5=False):
     direct = direct or byte
     kernels = [(stem8(), [2])] if rgb8 else [(fused_stem(True, packed=True), [3])]
-    kernels.extend((residual(level, direct), [3]) for level in range(2, 6))
+    kernels.extend((residual(level, direct, cameras=3 if batch_c5 and level == 5 else 1), [3]) for level in range(2, 6))
     kernels.extend((pyramid(level, direct, byte), [4, 5] if level > 2 else [5]) for level in range(5, 1, -1))
     return kernels
 
@@ -45,6 +45,7 @@ class PackedEncoder:
             raise ValueError("Wrong stem input type")
         if self.fn[1].plans[2].nbytes != geometry(2, direct)[-1] * DEPTH[0]:
             raise ValueError("Wrong bottleneck parameters")
+        self.batch_c5 = self.fn[4].plans[0].nbytes == 3 * lateral_size(4) * 4
         self.q = {key: quant_range(*value) for key, value in ranges.items()}
         if self.q["pool"][1]:
             raise ValueError("Pool input must have zero point zero")
@@ -85,6 +86,7 @@ class PackedEncoder:
             self.scratch.append((session.buffer(lateral_size(2), processes=[rank]), session.buffer(lateral_size(3), processes=[rank])))
 
     def camera(self, camera):
+        """In batched C5 mode, every third view finishes the three pyramids."""
         if not 0 <= camera < 6:
             raise ValueError("Expected camera 0 to 5")
         rank = camera // 3 if self.dual else 0
@@ -95,18 +97,34 @@ class PackedEncoder:
             yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, self.q["rgb"][1], int(self.exact_stem)))
         else:
             yield "stem", (self.fn[0], rank, (rgb, *self.stem, x, 1.0 / self.q["pool"][0]))
-        features = {}
-        for level in range(2, 6):
+        for level in range(2, 5):
             buf = self.backbone[level]
             size = buf.nbytes // 6
             y = buf.at(camera * size, size)
             yield f"c{level}", (self.fn[level - 1], rank, (x, *self.res[level], y, DEPTH[level - 2]))
-            x = features[level] = y
+            x = y
+
+        # Keep each domain's three views together. C4 is resident for all
+        # cameras, so one C5 call can reuse the filters for three inputs.
+        count = 3 if self.batch_c5 else 1
+        if (camera + 1) % count:
+            return
+        first = camera + 1 - count
+        src, dst = self.backbone[4], self.backbone[5]
+        x = src.at(first * (src.nbytes // 6), count * (src.nbytes // 6))
+        y = dst.at(first * (dst.nbytes // 6), count * (dst.nbytes // 6))
+        yield "c5", (self.fn[4], rank, (x, *self.res[5], y, DEPTH[3]))
+        for view in range(first, camera + 1):
+            yield from self._pyramid(view, rank, scratch)
+
+    def _pyramid(self, camera, rank, scratch):
         hi = scratch[0].at(0, lateral_size(6))
         for level in range(5, 1, -1):
             lo = scratch[level % 2].at(0, lateral_size(level))
             dst = self.arena.at((camera * PIXELS + STARTS[level - 2]) * self.pixel_bytes, prod(LEVELS[level - 2]) * self.pixel_bytes)
-            yield f"p{level}", (self.fn[10 - level], rank, (features[level], hi, *self.pyr[level], lo, dst, self.q[f"l{level}"][1]))
+            size = self.backbone[level].nbytes // 6
+            features = self.backbone[level].at(camera * size, size)
+            yield f"p{level}", (self.fn[10 - level], rank, (features, hi, *self.pyr[level], lo, dst, self.q[f"l{level}"][1]))
             hi = lo
 
     def stages(self, camera):
@@ -117,10 +135,12 @@ class PackedEncoder:
         return list(self.camera(camera))
 
     def run(self, *, profile=False, dma_consumers=False):
-        """Device agent timings in ms. Bundle one view or pair per call."""
+        """Device agent timings in ms. Batched C5 submits the entire frame at once."""
         times = []
-        for camera in range(3 if self.dual else 6):
-            stages = self.stages(camera)
+        cameras = 3 if self.dual else 6
+        group = cameras if self.batch_c5 and not profile else 1
+        for first in range(0, cameras, group):
+            stages = [stage for camera in range(first, first + group) for stage in self.stages(camera)]
             bundles = [(name, [op]) for name, op in stages] if profile else [("image", [op for _, op in stages])]
             for name, ops in bundles:
                 result = self.session.pipeline(ops, 1)
