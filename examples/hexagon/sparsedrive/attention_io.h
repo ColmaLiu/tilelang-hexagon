@@ -9,12 +9,9 @@ static inline void sd_copy_tiles(half *dst, const half *src, int base) {
 }
 
 // A decoupled attention input concatenates a feature and its embedding.
-// A joined result instead gathers one consecutive pair of lanes per head.
-template <bool Join>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_attention_input(half *dst, const float *x, const float *pos, int base,
                    int rows) {
-  int stride = (rows + 63) & ~63;
   for (int i = 0; i < 64; i += 2) {
     auto target =
         reinterpret_cast<HVX_Vector *>(dst) + (i >> 5) * 256 + (i & 31) / 2;
@@ -22,9 +19,6 @@ sd_attention_input(half *dst, const float *x, const float *pos, int base,
       auto read = [&](int r) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
         if (r >= rows)
           return Q6_V_vzero();
-        if (Join)
-          return tl_hvx_load<true>(x + (j / 2 * stride + r) * 64 +
-                                   (j % 2) * 32);
         return tl_hvx_load<true>((j < 8 ? x : pos) + r * 256 + (j % 8) * 32);
       };
       target[j * 16] =

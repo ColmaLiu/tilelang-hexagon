@@ -10,8 +10,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
 from sparsedrive.dense import dense, feed_forward, tiles
 from sparsedrive.camera import factors
-from sparsedrive.attention_io import project_heads, merge_heads
-from sparsedrive.attention_rows import attention_rows
+from sparsedrive.attention_io import project_heads, merge_tiles
+from sparsedrive.attention_rows import attention_tiles
 from sparsedrive.refinement import predict_branch
 from tilelang.hexagon.runtime.session import Session, lower_kernels
 
@@ -57,7 +57,7 @@ def test_camera_device():
 
 
 def test_fused_source():
-    first, last, branch = lower_kernels([(k, [0]) for k in (project_heads(4), merge_heads(4), predict_branch(2, True, 4))])
+    first, last, branch = lower_kernels([(k, [0]) for k in (project_heads(4), merge_tiles(4), predict_branch(2, True, 4))])
     assert first[1].count("tl_hexagon_hmx_gemm<") == 4
     assert last[1].count("tl_hexagon_hmx_gemm<") == 2
     assert "sd_prediction(" in branch[1] and "sd_next_layer(" in branch[1]
@@ -70,7 +70,7 @@ def test_decoupled_device():
     def random(shape):
         return rng.standard_normal(shape, dtype=np.float32) * 0.08
 
-    with Session([(project_heads(4), [0]), (merge_heads(4), [0])]) as session:
+    with Session([(project_heads(4), [0]), (merge_tiles(4), [0])]) as session:
 
         def upload(a):
             b = session.buffer(a.nbytes)
@@ -107,16 +107,18 @@ def test_decoupled_device():
         values = random((69, 512))
         y = post(project(values) + pair)
         result = session.buffer(y.nbytes)
-        session.kernels[1](result, upload(np.ascontiguousarray(heads(values))), u, w, *ow, *aw, 69)
+        padded = np.pad(values, ((0, 128 - len(values)), (0, 0))).astype("e")
+        packed = padded.reshape(4, 16, 2, 16, 32).transpose(0, 3, 1, 4, 2)
+        session.kernels[1](result, upload(np.ascontiguousarray(packed)), u, w, *ow, *aw, 69)
         got = np.frombuffer(result.read(), "f").reshape(y.shape)
         assert np.linalg.norm(got - y) < 0.003 * np.linalg.norm(y)
 
 
 @pytest.mark.parametrize("keys,workers", [(600, 4), (900, 6), (51, 4)])
 def test_attention_row_source(keys, workers):
-    _, s, *_ = lower_kernels([(attention_rows(900, keys, workers), [4])])[0]
+    _, s, *_ = lower_kernels([(attention_tiles(900, keys, workers), [4])])[0]
     assert s.count("tl_hexagon_hmx_gemm<") == 2
-    assert f"sd_attention_rows<{(keys + 63) // 64 * 64},64,64,0>" in s
+    assert f"sd_attention_rows<{(keys + 63) // 64 * 64},64,64,1>" in s
     assert "tl_hvx_exp_vsf(" in s
 
 
@@ -126,7 +128,7 @@ def test_attention_row_source(keys, workers):
 def test_attention_rows_device():
     root = Path(os.environ["TL_SD_HEAD_INPUTS"])
     workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
-    with Session([(attention_rows(900, n, workers), [4]) for n in (900, 600)]) as session:
+    with Session([(attention_tiles(900, n, workers), [4]) for n in (900, 600)]) as session:
         for fn, n in zip(session.kernels, (900, 600)):
 
             def get(k, n=n):
@@ -139,8 +141,10 @@ def test_attention_rows_device():
                 buf.write(data)
                 args.append(buf)
             ref = get("y")
-            out = session.buffer(ref.nbytes)
+            out = session.buffer(960 * 512 * 2)
             fn(*args, out)
-            got, expected = [a.reshape(8, 960, 64)[:, :900].ravel() for a in (np.frombuffer(out.read(), "f"), ref)]
+            packed = np.frombuffer(out.read(), "e").reshape(30, 16, 16, 32, 2)
+            got = packed.transpose(0, 2, 4, 1, 3).reshape(960, 512)[:900].astype("f").ravel()
+            expected = ref.reshape(8, 960, 64)[:, :900].transpose(1, 0, 2).ravel()
             assert np.linalg.norm(got - expected) <= 0.05 * np.linalg.norm(expected)
             assert got @ expected >= 0.999 * np.linalg.norm(got) * np.linalg.norm(expected)

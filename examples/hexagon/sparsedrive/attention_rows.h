@@ -7,10 +7,15 @@
 template <int Width, int Rows = 64, int Depth = 64, bool Packed = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_attention_rows(half *scores, const float *bias, float *inverse,
-                  float *scratch) {
+                  float *scratch, int valid = Rows) {
   auto v = reinterpret_cast<HVX_Vector *>(scratch);
   auto inv = tl_hvx_splat_f(Depth == 64 ? .125f : .17677669529663688f);
-  for (int i = 0; i < Rows; i += 2) {
+  // Padded queries have no consumer. Set their scale to zero for the
+  // fixed-size output projection and skip the softmax on those pairs.
+  if constexpr (Packed)
+    for (int r = valid; r < Rows; ++r)
+      tl_hvx_store<true>(inverse + r * 32, Q6_V_vzero());
+  for (int i = 0; i < valid; i += 2) {
     auto src = reinterpret_cast<HVX_Vector *>(scores) + (i >> 5) * (Width / 2) +
                (i & 31) / 2;
     HVX_Vector peak[2] = {tl_hvx_splat_f(-3e38f), tl_hvx_splat_f(-3e38f)};
@@ -45,9 +50,10 @@ sd_attention_rows(half *scores, const float *bias, float *inverse,
       // All channels must use the same lane of the reduction. Materialize
       // the broadcast here so the epilogue does only aligned vector loads.
       auto mass = Q6_R_vextract_VR(scale, 0);
-      if constexpr (Packed)
-        tl_hvx_store<true>(inverse + (i + t) * 32, Q6_V_vsplat_R(mass));
-      else
+      if constexpr (Packed) {
+        if (i + t < valid)
+          tl_hvx_store<true>(inverse + (i + t) * 32, Q6_V_vsplat_R(mass));
+      } else
         inverse[i + t] = __builtin_bit_cast(float, mass);
     }
   }
@@ -72,14 +78,4 @@ sd_attention_tiles(half *out, const half *term, const float *inverse, int start,
   }
 }
 
-static inline void sd_attention_result(float *out, const float *term,
-                                       const float *inverse) {
-  for (int i = 0; i < 64; i++) {
-    auto scale = tl_hvx_splat_f(inverse[i]);
-    for (int j = 0; j < 64; j += 32) {
-      auto x = tl_hvx_load<true>(term + i * 64 + j);
-      tl_hvx_store<true>(out + i * 64 + j, tl_hvx_mul_sf(x, scale));
-    }
-  }
-}
 #endif

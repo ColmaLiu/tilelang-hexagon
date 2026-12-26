@@ -6,15 +6,9 @@ from tilelang.hexagon.intrinsics.crouton import make_hmx_output_layout
 
 
 def attention_tiles(queries, keys, workers):
-    return attention_rows(queries, keys, workers, packed=True)
-
-
-def attention_rows(queries, keys, workers, *, packed=False):
     if workers not in (4, 6) or not 0 < keys <= 900 or not 0 < queries <= 901:
         raise ValueError("Unsupported attention shape")
     source = Path(__file__).with_suffix(".h").read_text()
-    output_dtype = "float16" if packed else "float32"
-    inverse_width = 32 if packed else 1
     groups = 3 if workers == 6 else 1
     nq, nk = (queries + 63) // 64 * 64, (keys + 63) // 64 * 64
     blocks = (nq // 64 + groups - 1) // groups
@@ -25,7 +19,7 @@ def attention_rows(queries, keys, workers, *, packed=False):
         k: T.Tensor((8 * nk, 64), "float16"),
         v: T.Tensor((8 * nk, 64), "float16"),
         bias: T.Tensor((nk,), "float32"),
-        out: T.Tensor((8 * nq, 64), output_dtype),
+        out: T.Tensor((8 * nq, 64), "float16"),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(source)
@@ -35,12 +29,11 @@ def attention_rows(queries, keys, workers, *, packed=False):
             b = T.alloc_shared((nk, 64), "float16")
             c = T.alloc_shared((nk, 64), "float16")
             scores = T.alloc_shared((64, nk), "float16")
-            result = T.alloc_shared((64, 64), output_dtype)
+            result = T.alloc_shared((64, 64), "float16")
             scratch = T.alloc_shared((2, nk), "float32")
-            inv = T.alloc_shared((64, inverse_width), "float32")
+            inv = T.alloc_shared((64, 32), "float32")
             T.annotate_layout({scores: make_hmx_output_layout(scores)})
-            if packed:
-                T.annotate_layout({result: make_hmx_output_layout(result)})
+            T.annotate_layout({result: make_hmx_output_layout(result)})
             for batch in T.serial(8 * groups // workers):
                 index = worker + batch * workers
                 head = index // groups
@@ -57,31 +50,25 @@ def attention_rows(queries, keys, workers, *, packed=False):
                         T.evaluate(
                             T.call_extern(
                                 "void",
-                                f"sd_attention_rows<{nk},64,64,{int(packed)}>",
+                                f"sd_attention_rows<{nk},64,64,1>",
                                 scores.access_ptr("rw"),
                                 bias.access_ptr("r"),
                                 inv.access_ptr("w"),
                                 scratch.access_ptr("w"),
+                                T.min(queries - start, 64),
                             )
                         )
                         T.gemm(scores, c, result, clear_accum=True)
-                        if packed:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void",
-                                    "sd_attention_tiles",
-                                    out.access_ptr("w"),
-                                    result.access_ptr("r"),
-                                    inv.access_ptr("r"),
-                                    start,
-                                    head,
-                                )
+                        T.evaluate(
+                            T.call_extern(
+                                "void",
+                                "sd_attention_tiles",
+                                out.access_ptr("w"),
+                                result.access_ptr("r"),
+                                inv.access_ptr("r"),
+                                start,
+                                head,
                             )
-                        else:
-                            T.evaluate(
-                                T.call_extern(
-                                    "void", "sd_attention_result", T.address_of(out[row, 0]), result.access_ptr("r"), inv.access_ptr("r")
-                                )
-                            )
+                        )
 
     return attend_all
