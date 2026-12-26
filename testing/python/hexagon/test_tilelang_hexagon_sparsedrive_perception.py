@@ -42,6 +42,7 @@ def test_pose():
 def test_projections():
     _, s, *_ = lower_kernels([(anchor_part(128, 0, 4), [0])])[0]
     assert "sd_anchor_layer<128,0>" in s and "tl_hexagon_hmx_gemm<" in s
+    assert "sd_group_norm" in s and "Q6_W_vdeal_VVR" in s
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "sd_rows(" in s and "sd_warp(" in s
     enum = s.split("enum SdRow")[1].split("{")[1].split("}")[0]
