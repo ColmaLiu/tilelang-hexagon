@@ -125,7 +125,7 @@ static inline void sd_anchor_input(half *dst, float *scales, const float *x,
   }
 }
 
-template <int N>
+template <int N, int Offset = -1>
 static inline void sd_anchor_layer(half *dst, float *out, const half *x,
                                    const float *scales, const float *params,
                                    int base, int rows, int m, int layer,
@@ -140,7 +140,7 @@ static inline void sd_anchor_layer(half *dst, float *out, const half *x,
       auto bias = tl_hvx_load<true>(b + 32 * j);
       for (int t = 0; t < 2; t++) {
         auto y = t ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
-        if (!layer)
+        if (!layer && scales)
           y = tl_hvx_mul_sf(y, tl_hvx_splat_f(scales[i + t]));
         values[t][j] = Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(y, bias), Q6_V_vzero());
       }
@@ -151,7 +151,9 @@ static inline void sd_anchor_layer(half *dst, float *out, const half *x,
       if (last) {
         for (int t = 0; t < 2; t++)
           if (base + i + t < rows)
-            tl_hvx_store<true>(out + (base + i + t) * N + j * 32, values[t][j]);
+            tl_hvx_store<true>(out + (base + i + t) * (Offset < 0 ? N : 256) +
+                                   (Offset < 0 ? 0 : Offset) + j * 32,
+                               values[t][j]);
       } else {
         reinterpret_cast<HVX_Vector *>(dst)[off + j * 16] =
             tl_hvx_convert_sf_to_hf(values[0][j], values[1][j]);

@@ -5,9 +5,9 @@
 
 // For each point, scale, and group, store exp(camera - max_camera),
 // the maximum minus the repeated bias and the sum over cameras.
-static inline void sd_camera_terms(float *table, const float *logits,
-                                   const float *bias, int points, int worker,
-                                   int workers) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_camera_terms(float *table, const float *logits, const float *bias,
+                int points, int worker, int workers) {
   auto terms = reinterpret_cast<HVX_Vector *>(table);
   for (int t = worker; t < points; t += workers) {
     HVX_Vector v[6];
@@ -27,8 +27,9 @@ static inline void sd_camera_terms(float *table, const float *logits,
   }
 }
 
-static inline void sd_weight_row(float *out, const float *features,
-                                 const float *table, float *scratch, int p) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_weight_row(float *out, const float *features, const float *table,
+              float *scratch, int p) {
   auto q = reinterpret_cast<HVX_Vector *>(scratch);
   auto terms = reinterpret_cast<const HVX_Vector *>(table);
   auto peak = tl_hvx_splat_f(-3e38f);

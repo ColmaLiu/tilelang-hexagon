@@ -4,12 +4,13 @@
 
 // Compute the maximum and mass of each whole attention row once. The
 // numerator occupies the same tile layout as the input to the value GEMM.
-template <int Width>
-static inline void sd_attention_rows(half *scores, const float *bias,
-                                     float *inverse, float *scratch) {
+template <int Width, int Rows = 64, int Depth = 64>
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_attention_rows(half *scores, const float *bias, float *inverse,
+                  float *scratch) {
   auto v = reinterpret_cast<HVX_Vector *>(scratch);
-  auto inv = tl_hvx_splat_f(.125f);
-  for (int i = 0; i < 64; i += 2) {
+  auto inv = tl_hvx_splat_f(Depth == 64 ? .125f : .17677669529663688f);
+  for (int i = 0; i < Rows; i += 2) {
     auto src = reinterpret_cast<HVX_Vector *>(scores) + (i >> 5) * (Width / 2) +
                (i & 31) / 2;
     HVX_Vector peak[2] = {tl_hvx_splat_f(-3e38f), tl_hvx_splat_f(-3e38f)};

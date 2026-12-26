@@ -54,13 +54,16 @@ def workspace(calls, retained):
 class Program:
     """Bind prepared tensors without modifying weights or their layout."""
 
-    def __init__(self, prepared, workers, *, optimized=False, sampler=None, fused=False, quantization=None):
+    def __init__(self, prepared, workers, *, optimized=False, sampler=None, fused=False, quantization=None, sampler_logits=False):
         self.params = prepared["modules"] | prepared["frame_graph"]
         self.constants = {}
         self.workers = workers
         self.optimized = optimized or fused
         self.fused = fused
         self.sampler = sampler
+        if sampler_logits and (sampler is None or not self.optimized):
+            raise ValueError("Logits require a sampler and affine camera projections")
+        self.sampler_logits = sampler_logits
         self.sizes = {"old": 0, "new": 0, "input": 0, "constant": 0, "image": 0, "outputs": 0}
         self.kernels = {}
         self.state = {}

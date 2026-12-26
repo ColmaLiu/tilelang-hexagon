@@ -5,7 +5,9 @@ import numpy as np
 from .attention_io import project_heads, merge_heads
 from .attention_rows import attention_rows
 from .refinement import predict_branch
-from .dense import dense, feed_forward, tiles, anchor_branch
+from .dense import dense, feed_forward, tiles, anchor_branch, anchor_part
+from .line_attention import line_attention
+from .geometry import embed_rows, point_projection
 from .camera import distribution, factors, shared_distribution
 from .heads import attention, query_sampler
 from .projection import linear, rows_kernel
@@ -36,6 +38,8 @@ def stripes(n, limit):
 
 
 class Layers(Schedule):
+    direct_embeddings = False
+
     def row(self, name, y, *inputs, n=None, k=0, rows=None, count=None, start=0):
         args = inputs + (inputs[0],) * (5 - len(inputs))
         self.call((rows_kernel,), 0, y, *args, OPS.index(name), rows or y.rows, y.cols if n is None else n, k, start, count or y.rows)
@@ -111,8 +115,33 @@ class Layers(Schedule):
         skip = self.fc(module, norm, "identity")
         return self.fc(module, self.fc(module, norm, "hidden", relu=True), "output", skip=skip)
 
+    def embedding(self, x, module=None):
+        if module is None:
+            prefix = "head.map_head.anchor_encoder.pos_fc."
+            modules = [(prefix + str(i), "", prefix + str(i + 2), "") for i in (0, 3)]
+        else:
+            modules = [(module, f"camera{i}_", module, f"norm{i}_") for i in range(2)]
+        weights = []
+        params = []
+        for name, affine, norm, suffix in modules:
+            weights.append(self.packed_weight(name, affine + "weight", 256))
+            params.extend(
+                (
+                    np.asarray(self.p.params[name][affine + "bias"]),
+                    np.asarray(self.p.params[norm][suffix + "gamma"]),
+                    np.asarray(self.p.params[norm][suffix + "beta"]),
+                )
+            )
+        vec = self.p.constant(("embedding", module), np.stack(params))
+        out = Tensor(x.rows, 256)
+        self.call((embed_rows, x.cols), 0, out, x, *weights, vec, x.rows)
+        return out
+
     def encode(self, a):
         det = a.cols == 11
+        combined = Tensor(a.rows, 256) if self.p.fused and self.direct_embeddings else None
+        if combined and not det:
+            return self.embedding(a)
         branches = [("pos", 0, 3, 128), ("size", 3, 3, 32), ("yaw", 6, 2, 32), ("vel", 8, 3, 64)] if det else [("pos", 0, 40, 256)]
         out = []
         for branch, start, d, n in branches:
@@ -129,8 +158,9 @@ class Layers(Schedule):
                         affine.extend([np.asarray(mod["bias"])[:n], np.asarray(norm["gamma"]), np.asarray(norm["beta"])])
                     self.p.constant(key, np.concatenate(panels))
                     self.p.constant(("params", prefix), np.stack(affine))
-                z = Tensor(a.rows, n)
-                self.call((anchor_branch, n), 0, z, a, self.p.constants[key][0], self.p.constants["params", prefix][0], a.rows, start, d)
+                z = combined or Tensor(a.rows, n)
+                kernel = (anchor_part, n, {0: 0, 3: 128, 6: 160, 8: 192}[start]) if combined else (anchor_branch, n)
+                self.call(kernel, 0, z, a, self.p.constants[key][0], self.p.constants["params", prefix][0], a.rows, start, d)
                 out.append(z)
                 continue
             z = a
@@ -138,6 +168,8 @@ class Layers(Schedule):
                 z = self.fc(prefix + str(3 * i), z, width=n, relu=True, offset=start if i == 0 else 0, depth=d if i == 0 else n)
                 z = self.norm(prefix + str(3 * i + 2), z)
             out.append(z)
+        if combined:
+            return combined
         return self.row("Embed", Tensor(a.rows, 256), *out) if det else out[0]
 
     def decoupled(self, module, x, pos, key, key_pos, cold):
@@ -245,12 +277,42 @@ class Layers(Schedule):
 
 
 class Perception(Layers):
-    def sample(self, points, prob):
+    direct_embeddings = True
+
+    def attend(self, module, x, pos, key=None, key_pos=None, *, cold=False):
+        if x.rows != 100 or not self.p.fused:
+            return super().attend(module, x, pos, key, key_pos, cold=cold)
+        data = self.p.params[module]
+        parts = ("q", "k", "v", "output")
+        if (module, "panels") not in self.p.constants:
+            self.p.constant((module, "panels"), np.concatenate([tiles(np.asarray(data[k + "_weight"])) for k in parts]))
+            self.p.constant((module, "bias"), np.stack([np.asarray(data[k + "_bias"]) for k in parts]))
+        n = key.rows if key else x.rows
+        mask = self.p.constant(("line_mask", n), np.where(np.arange(128) < n, 0, -1.0e30).astype("f"))
+        out = Tensor(x.rows, 256)
+        self.call(
+            (line_attention,),
+            0,
+            out,
+            x,
+            pos,
+            key or x,
+            key_pos or pos,
+            self.p.constants[module, "panels"][0],
+            self.p.constants[module, "bias"][0],
+            mask,
+            n,
+        )
+        return out
+
+    def sample(self, points, prob, bias=None):
         """The injected sampler accepts a complete query range and no tuning arguments."""
         r = points.rows
         aggregate = Tensor(r, 256)
         if self.p.sampler is not None:
             extra = (self.p.quant,) if self.p.quant else ()
+            if bias is not None:
+                extra = (bias,) + extra
             self.call((self.p.sampler, r), 4, self.p.image, points, prob, self.p.camera, aggregate, 0, r, *extra)
         else:
             for start, count in stripes(r, 300 if r == 900 else (18 if self.p.workers == 6 else 16)):
@@ -260,28 +322,39 @@ class Perception(Layers):
     def deform(self, module, x, anchor, pos):
         r = x.rows
         p = 13 if r == 900 else 300
-        off = self.fc(module, x, "offset", 18 if p == 13 else 600)
-        points = self.row("Points", Tensor(r, p * 3), anchor, off, self.p.weight(module, "prior"), k=p)
-        cam = self.p.camera
-        for i in range(2):
-            cam = self.fc(module, cam, f"camera{i}", relu=True, depth=12 if i == 0 else 256)
-            cam = self.norm(module, cam, f"norm{i}")
+        if self.p.fused:
+            points = Tensor(r, p * 3)
+            w = self.packed_weight(module, "offset_weight", 64 if p == 13 else 640)
+            self.call((point_projection, r), 0, points, x, w, self.p.weight(module, "offset_bias"), anchor, self.p.weight(module, "prior"))
+            cam = self.embedding(self.p.camera, module)
+        else:
+            off = self.fc(module, x, "offset", 18 if p == 13 else 600)
+            points = self.row("Points", Tensor(r, p * 3), anchor, off, self.p.weight(module, "prior"), k=p)
+            cam = self.p.camera
+            for i in range(2):
+                cam = self.fc(module, cam, f"camera{i}", relu=True, depth=12 if i == 0 else 256)
+                cam = self.norm(module, cam, f"norm{i}")
+        camera_bias = None
         if self.p.optimized:
             base = Tensor(r + 6, 256)
             self.call((factors, r), 0, base, x, pos, cam)
             logits = self.fc(module, base, "logits", 32 * p)
-            prob = Tensor(r, 192 * p)
             bias = self.p.weight(module, "logits_bias")
-            method = shared_distribution if self.p.fused else distribution
-            for start, count in stripes(r, r if self.p.fused else (300 if p == 13 else 24)):
-                self.call((method, r), 0, prob, logits, bias, start, count)
+            if self.p.sampler_logits:
+                camera_bias = bias
+                prob = logits
+            else:
+                prob = Tensor(r, 192 * p)
+                method = shared_distribution if self.p.fused else distribution
+                for start, count in stripes(r, r if self.p.fused else (300 if p == 13 else 24)):
+                    self.call((method, r), 0, prob, logits, bias, start, count)
         else:
             base = self.row("Camera", Tensor(6 * r, 256), self.add(x, pos), cam)
             logits = self.fc(module, base, "logits", 32 * p)
             prob = Tensor(r, 192 * p)
             for start, count in stripes(r, 300 if p == 13 else 24):
                 self.row("Probability", prob, logits, k=p, start=start, count=count)
-        aggregate = self.sample(points, prob)
+        aggregate = self.sample(points, prob, camera_bias)
         if self.debug:
             self.results.update({self.tag + "." + key: v for key, v in (("points", points), ("aggregate", aggregate))})
         out = self.fc(module, aggregate, "output")

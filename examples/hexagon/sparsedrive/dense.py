@@ -184,6 +184,13 @@ def feed_forward(k, workers):
 
 def anchor_branch(width, workers):
     """Four linear, ReLU and normalization triples for one box slice."""
+    return anchor_part(width, -1, workers)
+
+
+def anchor_part(width, offset, workers):
+    """Write one embedding branch into the final aligned feature rows."""
+    if offset != -1 and (offset < 0 or offset % 32 or offset + width > 256):
+        raise ValueError("Invalid anchor feature offset")
     if width not in (32, 64, 128):
         raise ValueError("Unexpected anchor branch")
     source = Path(__file__).with_name("linear.h").read_text() + SOURCE + Path(__file__).with_name("ffn.h").read_text()
@@ -237,7 +244,7 @@ def anchor_branch(width, workers):
                         T.evaluate(
                             T.call_extern(
                                 "void",
-                                f"sd_anchor_layer<{width}>",
+                                f"sd_anchor_layer<{width},{offset}>",
                                 a.access_ptr("w"),
                                 out.access_ptr("w"),
                                 z.access_ptr("r"),
