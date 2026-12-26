@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED
+from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
 from .perception import Layers, stripes
 from .projection import rows_kernel
@@ -28,12 +29,23 @@ class Motion(Layers):
         if self.p.sampler:
             x = Tensor(176, 256, "e")
             self.call((front_p5, self.p.quant is not None), 0, x, self.p.image, self.p.quant or self.p.pose)
-        for i, m in enumerate((176, 44)):
-            module = f"ego_conv_{i}"
-            windows = self.op("Window", Tensor(m, 2304), x, k=0 if i == 0 and self.p.sampler else i + 1)
-            b = self.op("Widen", Tensor(1, 256), self.p.weight(module, "bias"))
-            x = self.fc(module, windows, bias=b, relu=bool(i))
-        x = self.op("Pool", Tensor(1, 256), x)
+        if self.p.fused:
+            params = []
+            for i in range(2):
+                name = f"ego_conv_{i}"
+                data = self.p.params[name]
+                params.append(self.p.constant((name, "tiles"), ego_weights(data["weight"])))
+                params.append(self.p.constant((name, "float_bias"), np.asarray(data["bias"], "f")))
+            out = Tensor(1, 256)
+            self.call((ego_kernel,), 0, out, x, *params, 0 if self.p.sampler else 14784)
+            x = out
+        else:
+            for i, m in enumerate((176, 44)):
+                module = f"ego_conv_{i}"
+                windows = self.op("Window", Tensor(m, 2304), x, k=0 if i == 0 and self.p.sampler else i + 1)
+                b = self.op("Widen", Tensor(1, 256), self.p.weight(module, "bias"))
+                x = self.fc(module, windows, bias=b, relu=bool(i))
+            x = self.op("Pool", Tensor(1, 256), x)
         a = self.op("Ego", Tensor(1, 11), self.p.weight("motion_priors", "ego"), status, self.p.pose)
         return x, a
 
