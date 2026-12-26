@@ -26,7 +26,7 @@ q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
 dual, workers = True, 4
 options = dict(processes=2, domains=[3, 4]) if dual else {}
 precision = dict(direct=True, byte=True, rgb8=True)
-image = packed_kernels(**precision)
+image = packed_kernels(**precision, batch_c5=True)
 heads = Heads(weights, workers, quantization=q)
 with Session(image + heads.program.lower(), **options) as session:
     encoder = PackedEncoder(session, os.environ["WEIGHTS"], ranges, dual=dual, **precision)
@@ -50,12 +50,14 @@ with the exact encoder scales and zero points, or FP16 with `quantization=None`.
 The checked CPU path uses `Runner(FloatHeads(model))` with an initialized
 upstream model in inference mode.
 
-The batch runs six detection and map refinements, motion and planning,
+The batched C5 encoder shares filters across three views and submits
+all camera stages in a single item. The batch then runs six detection
+and map refinements, motion and planning,
 and decoding. On the dual board, detection and map run independently
 for two refinements per call. They publish their outputs before joint
 prediction. Both generations of tracking and motion state remain resident.
-The runner swaps them only
-after decoding and optional checks succeed. Each item has a 40 ms budget.
+The runner swaps them only after decoding and optional checks succeed.
+Each item has a 40 ms budget.
 This guard cannot interrupt a running DSP call.
 
 `result.milliseconds["device"]` spans the batch on the device.

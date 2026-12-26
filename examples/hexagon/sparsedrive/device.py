@@ -34,7 +34,7 @@ class Heads:
             if image.nbytes != p.image.size or not np.array_equal(encoder.quantization, quant):
                 raise ValueError("Image and heads must agree on the pyramid format and scales")
             if self.dual:
-                self.control = session.buffer(session.control_bytes(len(encoder.stages(0))))
+                self.control = session.buffer(session.control_bytes(max(map(len, self.image_groups()))))
         self.ex = Executor(p, sum(self.graphs.values(), []), session, kernel_start=index, image=image)
         if self.dual:
             self.map_workspace = session.buffer(max(g.work_size for g in self.graphs["map"]), processes=[1])
@@ -100,6 +100,15 @@ class Heads:
             yield [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls[start:end]]
             start = end
 
+    def image_groups(self):
+        cameras = range(3 if self.dual else 6)
+        if self.encoder.batch_c5:
+            # The third view finishes all three pyramids in this group.
+            yield [op for camera in cameras for _, op in self.encoder.stages(camera)]
+        else:
+            for camera in cameras:
+                yield [op for _, op in self.encoder.stages(camera)]
+
     def paired_rounds(self, name):
         # The two cDSPs only exchange results after all six refinements.
         # Two rounds per call reduce waits and leave margin under 40 ms.
@@ -111,8 +120,8 @@ class Heads:
         """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
         if self.encoder is not None:
-            for camera in range(3 if self.dual else 6):
-                yield "image", [op for _, op in self.encoder.stages(camera)]
+            for group in self.image_groups():
+                yield "image", group
         if self.dual:
             for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
                 yield "perception", session.Independent(left, right)

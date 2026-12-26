@@ -17,6 +17,23 @@ from tilelang.hexagon.runtime.session import Session
 
 
 @pytest.mark.parametrize("dual", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_image_groups(dual, batched):
+    b = Heads.__new__(Heads)
+    b.dual = dual
+    counts = (4, 4, 17) if batched else (9, 9, 9)
+    cameras = range(3 if dual else 6)
+
+    def stages(camera):
+        return [("stage", (camera, i)) for i in range(counts[camera % 3])]
+
+    b.encoder = SimpleNamespace(batch_c5=batched, stages=stages)
+    groups = list(b.image_groups())
+    assert [len(group) for group in groups] == ([25 if dual else 50] if batched else [9] * len(cameras))
+    assert [op for group in groups for op in group] == [op for camera in cameras for _, op in stages(camera)]
+
+
+@pytest.mark.parametrize("dual", [False, True])
 def test_batch(dual):
     b = Heads.__new__(Heads)
     b.dual = dual
