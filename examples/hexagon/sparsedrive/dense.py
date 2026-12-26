@@ -277,7 +277,7 @@ def feed_forward(k, workers):
 
 def anchor_part(width, offset, workers):
     """Write one embedding branch into the final aligned feature rows."""
-    if offset != -1 and (offset < 0 or offset % 32 or offset + width > 256):
+    if offset < 0 or offset % 32 or offset + width > 256:
         raise ValueError("Invalid anchor feature offset")
     if width not in (32, 64, 128):
         raise ValueError("Unexpected anchor branch")
@@ -332,7 +332,7 @@ def anchor_part(width, offset, workers):
                         T.evaluate(
                             T.call_extern(
                                 "void",
-                                f"sd_anchor_layer<{width},{offset}>",
+                                f"sd_anchor_layer<{width},{offset},256>",
                                 a.access_ptr("w"),
                                 out.access_ptr("w"),
                                 z.access_ptr("r"),

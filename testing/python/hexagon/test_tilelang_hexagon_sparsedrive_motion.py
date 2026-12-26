@@ -28,11 +28,14 @@ def test_unpack():
         for key, shape in dict(rank=(300, 5), objects=(301, 51), traj=(300, 150), lines=(100, 42), paths=(18, 12), chosen=(1, 30)).items()
     }
     x["objects"][-1, -1] = 17
-    x["rank"][0] = [453, 0.51, 7, 881, 0.85]
+    x["rank"][0] = [453, 0.51, 7, 0, 0.85]
+    ids = [2**24, 2**24 + 1, -1, 2**31 - 1]
+    x["rank"][:4, 3].view(np.int32)[:] = ids
     for length in range(1, 5):
         row = unpack(x, length)
         assert row["ego_anchor_queue"][0, -1, -1] == 17 and row["anchor_queue"].shape == (300, length, 10)
-        assert row["instance_ids"].dtype == np.int64 and row["instance_ids"][0] == 881
+        assert row["instance_ids"].dtype == np.int64
+        np.testing.assert_array_equal(row["instance_ids"][:4], ids)
         assert row["cls_scores"][0] == np.float32(0.85) and row["scores_3d"][0] == np.float32(0.51)
     with pytest.raises(ValueError):
         unpack(x, 5)
@@ -124,7 +127,34 @@ def test_collision_penalty():
             b.write(x)
             return b
 
+        # Compare all six collision flags with HierarchicalPlanningDecoder.rescore
+        # on one moving agent. Both examples change mode zero at step two if
+        # the sine offset reads flattened row seven instead of row six.
+        directions = np.array([[0, 3], [0.9, 1.5], [-1, 4], [2, 1], [-3, 2], [4, 5]], "f")
+        plans = directions[:, None, :] * np.arange(1, 7, dtype="f")[None, :, None]
+        ego = s.buffer(6 * 30 * 4)
+        trajectories = upload(plans)
+        command = upload(pose)
+        s.kernels[0](ego, trajectories, command, command, command, command, DECODE.index("EgoBoxes"), 6, 30, 0, 0, 6)
         y = s.buffer(128)
+        for x, pos_y, speed, expected in [(0, 3, 1, [0, 1, 1, 1, 0, 1]), (1, 9, -2, [1, 0, 1, 0, 0, 0])]:
+            box = np.zeros(11, "f")
+            box[:2], box[3:5], box[7] = (x, pos_y), np.log([4.6, 1.9]), 1
+            motion = np.zeros((6, 12, 2), "f")
+            motion[0, :, 0] = speed
+            score = upload(np.arange(6, 0, -1, dtype="f"))
+            track = upload(np.array([0, 0.95, 0, 0], "f"))
+            s.kernels[0](y, ego, upload(box), score, upload(motion), track, DECODE.index("Collision"), 1, 6, 0, 0, 1)
+            np.testing.assert_array_equal(np.frombuffer(y.read(24), "f"), expected)
+
+        ids = np.arange(900, dtype="i") + 2**24
+        quality = upload(np.zeros((900, 2), "f"))
+        scores = np.zeros((900, 10), "f")
+        scores[:3, 0] = [3, 2, 1]
+        rank = s.buffer(300 * 5 * 4)
+        s.kernels[0](rank, upload(scores), quality, upload(ids), quality, quality, DECODE.index("Rank"), 1, 5, 0, 0, 1)
+        np.testing.assert_array_equal(np.frombuffer(rank.read(60), "i").reshape(3, 5)[:, 3], ids[:3])
+
         scores = upload(logits)
         for collisions in (1, 6):
             flags[0, -collisions:] = 1

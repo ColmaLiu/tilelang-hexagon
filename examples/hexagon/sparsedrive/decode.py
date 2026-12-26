@@ -57,7 +57,7 @@ def unpack(values, length):
         scores_3d=rank[:, 1],
         labels_3d=rank[:, 2].astype(np.int64),
         cls_scores=rank[:, 4],
-        instance_ids=rank[:, 3].astype(np.int64),
+        instance_ids=rank[:, 3].view(np.int32).astype(np.int64),
         vectors=lines[:, :40].reshape(100, 20, 2),
         scores=lines[:, 40],
         labels=lines[:, 41].astype(np.int64),

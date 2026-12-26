@@ -187,4 +187,6 @@ class Heads:
         return unpack({k: self.ex.read(v) for k, v in result.items()}, min(self.length + 1, 4))
 
     def state(self):
-        return {key: self.ex.read(pair[1]) for key, pair in self.program.state.items()}
+        """Read the pending frame during a check, or the committed frame after the swap."""
+        index = 1 if self.pending is not None else 0
+        return {key: self.ex.read(pair[index]) for key, pair in self.program.state.items()}

@@ -223,7 +223,7 @@ sd_anchor_input(half *dst, float *scales, const float *x, int base, int rows,
                                 tl_hvx_load_bytes(src, size * 4), Q6_V_vzero());
       // Only the center branch has width 128 and can receive a long-gap pose.
       if constexpr (Width == 128) {
-        float scale = sd_center_scale(src);
+        float scale = sd_position_scale<3>(src);
         tl_hvx_store<true>(scales + (i + t) * 32, tl_hvx_splat_f(scale));
         if (scale > 1)
           vals = tl_hvx_mul_sf(vals, tl_hvx_splat_f(1.f / scale));
@@ -236,7 +236,7 @@ sd_anchor_input(half *dst, float *scales, const float *x, int base, int rows,
   }
 }
 
-template <int N, int Offset = -1>
+template <int N, int Offset = 0, int Stride = N>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_anchor_layer(half *dst, float *out, const half *x, const float *scales,
                 const float *params, int base, int rows, int m, int layer,
@@ -257,7 +257,7 @@ sd_anchor_layer(half *dst, float *out, const half *x, const float *scales,
           auto y = t ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
           // Keep the unit multiply for qfloat rounding on narrow branches.
           if (!layer && scales) {
-            auto scale = N == 128 ? tl_hvx_load<true>(scales + (i + a + t) * 32)
+            auto scale = N >= 128 ? tl_hvx_load<true>(scales + (i + a + t) * 32)
                                   : tl_hvx_splat_f(1.f);
             y = tl_hvx_mul_sf(y, scale);
           }
@@ -272,8 +272,7 @@ sd_anchor_layer(half *dst, float *out, const half *x, const float *scales,
       for (int t = 0; t < R; ++t)
         if (base + i + t < rows)
           for (int j = 0; j < N / 32; ++j)
-            tl_hvx_store<true>(out + (base + i + t) * (Offset < 0 ? N : 256) +
-                                   (Offset < 0 ? 0 : Offset) + j * 32,
+            tl_hvx_store<true>(out + (base + i + t) * Stride + Offset + j * 32,
                                values[t][j]);
     } else {
 #pragma unroll

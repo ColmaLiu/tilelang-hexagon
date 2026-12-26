@@ -18,7 +18,11 @@ class Result:
 
 
 class Runner:
-    """Commit a generation only after decoding and any requested checks succeed."""
+    """Commit a generation only after decoding and any requested checks succeed.
+
+    A failed check leaves the preceding generation available. A batch timeout
+    closes the Hexagon Session. Rebuild it and its bound runner before replay.
+    """
 
     def __init__(self, backend):
         self.backend = backend

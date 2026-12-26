@@ -61,8 +61,11 @@ frame. Each updates only its own rows. The outputs sit between the two
 resident generations of state, so one cache operation can publish the
 outputs and the new state before decoding. The runner swaps generations
 only after decoding and optional checks succeed.
-Each item has a 40 ms budget.
-This guard cannot interrupt a running DSP call.
+Each batch item has a 40 ms budget. The guard cannot interrupt a running
+DSP call. If an item reaches the limit, the runtime closes the Session.
+Create a fresh Session, bind the encoder and heads again and replay the
+stream from its start or a saved state. A failed comparison with a live
+Session leaves the preceding generation available for retry.
 
 `result.milliseconds["device"]` spans the batch on the device.
 `heads.times` breaks this interval down by item in milliseconds.

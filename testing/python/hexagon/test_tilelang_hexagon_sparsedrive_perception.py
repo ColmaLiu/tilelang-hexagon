@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
 from sparsedrive.perception import Perception, OPS
+from sparsedrive.geometry import embed_rows
 from sparsedrive.projection import rows_kernel
 from sparsedrive.dense import anchor_part, tiles
 from sparsedrive.sampler import fused_sampler
@@ -40,8 +41,10 @@ def test_pose():
 
 
 def test_projections():
+    with pytest.raises(ValueError, match="offset"):
+        anchor_part(128, -1, 4)
     _, s, *_ = lower_kernels([(anchor_part(128, 0, 4), [0])])[0]
-    assert "sd_anchor_layer<128,0>" in s and "tl_hexagon_hmx_gemm<" in s
+    assert "sd_anchor_layer<128,0,256>" in s and "tl_hexagon_hmx_gemm<" in s
     assert "sd_group_norm" in s and "Q6_W_vdeal_VVR" in s
     _, s, *_ = lower_kernels([(rows_kernel(4), [0])])[0]
     assert "sd_rows(" in s and "sd_warp(" in s
@@ -100,7 +103,22 @@ def test_position_across_long_gap():
     for _ in range(4):
         ref = np.maximum(ref, 0)
         ref = (ref - ref.mean(axis=1, keepdims=True)) / np.sqrt(ref.var(axis=1, keepdims=True) + 1e-5)
-    with Session([(anchor_part(128, 0, 4), [0])]) as s:
+    # Use an odd number of rows, the size of the map bank. Include one
+    # normal row and an extreme value in the final pair of coordinates.
+    lines = rng.normal(size=(33, 40)).astype("f")
+    lines[1::2] += np.tile(np.array([30000, 18000], "f"), 20)
+    lines[-1, -1] = -5e7
+    w0 = np.zeros((256, 128), "e")
+    w0[:, :40] = rng.normal(size=(256, 40))
+    w1 = np.eye(256, dtype="e")
+    affine = np.zeros((2, 3, 256), "f")
+    affine[0, 0] = rng.normal(size=256)
+    affine[:, 1] = 1
+    expected = lines @ w0[:, :40].astype("f").T + affine[0, 0]
+    for _ in range(2):
+        expected = np.maximum(expected, 0)
+        expected = (expected - expected.mean(1, keepdims=True)) / np.sqrt(expected.var(1, keepdims=True) + 1e-5)
+    with Session([(anchor_part(128, 0, 4), [0]), (embed_rows(40, 4), [0])]) as s:
 
         def upload(a):
             b = s.buffer(a.nbytes)
@@ -113,6 +131,12 @@ def test_position_across_long_gap():
         actual = np.frombuffer(out.read(), "f").reshape(64, 256)[:, :128]
         assert np.isfinite(actual).all() and np.linalg.norm(actual - ref) < 0.002 * np.linalg.norm(ref)
         np.testing.assert_allclose(actual[0], ref[0], atol=0.02, rtol=0.002)
+
+        s.kernels[1](out, upload(lines), upload(tiles(w0)), upload(tiles(w1)), upload(affine), len(lines))
+        actual = np.frombuffer(out.read(expected.nbytes), "f").reshape(expected.shape)
+        assert np.isfinite(actual).all()
+        error = np.linalg.norm(actual - expected, axis=1) / np.linalg.norm(expected, axis=1)
+        assert error.max() < 0.002, error
 
 
 @pytest.mark.parametrize("rows,points", [(100, 300), (900, 13)])

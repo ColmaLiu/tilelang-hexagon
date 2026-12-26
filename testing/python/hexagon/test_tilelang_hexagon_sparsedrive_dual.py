@@ -91,6 +91,25 @@ def test_batch(dual):
     b.ex.advance.assert_not_called()
 
 
+def test_current_state():
+    b = Heads.__new__(Heads)
+    b.reset()
+    b.program = SimpleNamespace(state={"tracks": ("old", "new")})
+    buffers = {"old": 1, "new": 2}
+
+    def advance():
+        buffers["old"], buffers["new"] = buffers["new"], buffers["old"]
+
+    b.ex = SimpleNamespace(read=buffers.get, advance=advance)
+    b.pending = object()
+    assert b.state()["tracks"] == 2
+    b.commit()
+    assert b.state()["tracks"] == 2
+    b.pending = object()
+    b.rollback()
+    assert b.state()["tracks"] == 2
+
+
 def test_publish_after_state_swap():
     p = Program({"modules": {}, "frame_graph": {}}, 4)
     p.history("tracks", 1, 32)

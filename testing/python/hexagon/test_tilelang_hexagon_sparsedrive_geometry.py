@@ -36,6 +36,7 @@ def test_embedded_source():
     for src, count in zip(sources, [2, 2, 1, 1, 6]):
         assert src.count("tl_hexagon_hmx_gemm<") == count
         assert "tl_hexagon_dma_async_submit" in src
+    assert "sd_position_scale<40>(" in sources[1] and "sd_embed_layer<40>" in sources[1]
     assert "sd_project_points<13>" in sources[2] and "sd_project_points<300>" in sources[3]
     assert "tl_hvx_sigmoid_vsf(x)" in sources[2] and "sd_points(" in sources[2]
     assert "sd_attention_softmax<128>" in sources[4]

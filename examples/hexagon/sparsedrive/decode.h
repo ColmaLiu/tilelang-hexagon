@@ -51,12 +51,12 @@ static inline bool sd_corner(const SdBox &a, const SdBox &b) {
   return false;
 }
 
-// Upstream offsets the first two flattened rows with the components of
-// rows 6 and 7. Only the first agent's first mode can observe that change.
+// Both flattened rows use row 6, the first step of the second ego mode.
+// The upstream offset only affects the first agent and the first ego mode.
 static inline bool sd_collision(SdBox ego, const SdBox &other, const SdBox *all,
                                 int row) {
   if (row <= 1) {
-    auto b = all[6 + row];
+    const auto &b = all[6];
     auto f = [&](float t) { return .5f * (row ? sinf(t) : cosf(t)); };
     ego.x += f(b.x);
     ego.y += f(b.y);
@@ -82,7 +82,8 @@ static inline void sd_rank(float *out, const float *score, const float *quality,
     out[i * 5] = row;
     out[i * 5 + 1] = adjusted[second[i]];
     out[i * 5 + 2] = sd_argmax(score + row * 10, 10);
-    out[i * 5 + 3] = ids[row];
+    // Preserve the signed 32-bit ID even when it exceeds FP32 precision.
+    __builtin_memcpy(out + i * 5 + 3, ids + row, sizeof(int32_t));
     // The tracking gate sees the original ranking before centerness.
     out[i * 5 + 4] = values[first[i]];
   }
