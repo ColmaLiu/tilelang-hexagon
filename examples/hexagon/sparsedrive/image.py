@@ -13,6 +13,13 @@ CHANNELS = 256
 ARENA_SHAPE = (len(CAMERAS) * PIXELS, CHANNELS)
 
 
+def quant_range(low, high):
+    step = (max(0, high) - min(0, low)) / 255
+    if not np.isfinite(step) or step <= 0:
+        raise ValueError("Expected a finite nonempty quantization range")
+    return step, int(np.clip(np.rint(-low / step), 0, 255))
+
+
 def level_view(arena, level):
     """Zero-copy [camera, y, x, channel] view, level in 2..5."""
     if arena.shape != ARENA_SHAPE or arena.dtype != np.dtype("<f2") or not arena.flags.c_contiguous:

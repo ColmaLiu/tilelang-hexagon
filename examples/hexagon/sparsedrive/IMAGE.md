@@ -37,6 +37,40 @@ parameters target the UINT8 stem and outputs. Retain the original parameters
 for FP16 inference. Repack the filters and refresh the sampler's four pairs
 of scales and zero points when changing calibration.
 
+## Fit byte weights on 192 training views
+
+Use `--fit DIR` for the all-byte path, starting from the original folded
+weights. It includes the same range calibration and channel balancing
+as `--balance`. In each training scene of length N, use the frame at
+zero-based index floor(4N/8) for the 48 files in the calibration directory.
+Add subdirectories `1`, `3` and `7` with the same 48 filenames and format,
+taking frame floor(jN/8) for directory j. Keep the frames at floor(5N/8)
+aside for testing.
+
+```bash
+python -m sparsedrive.image_calibrate "$WEIGHTS" "$CALIBRATION" "$FIT_RANGES" --fit "$FIT_WEIGHTS"
+export WEIGHTS="$FIT_WEIGHTS"
+export RANGES="$FIT_RANGES"
+```
+
+Only the original 48 views set the activation ranges and channel scales.
+The tool samples input patches on all 192 views with a fixed seed. For
+each filter it tries alternative scales, propagates rounding error to
+the remaining coefficients and keeps the lowest estimated output error,
+including the original peak-based rounding as a candidate. A bias update
+compensates for the mean error on the sampled patches and converter
+rounding. The files use the same packing code and sampler interface.
+Use `rgb8=True` and load both outputs from the same run.
+
+On an Intel Core i5-1335U with PyTorch 2.13.0 CPU, one full calibration
+took 4 min 57 s and peaked at 1,031 MiB resident memory. This includes
+the range passes, fitting and writing the files. The tool uses one
+thread for the range passes and two for fitting. It reads one view and
+one layer file at a time. Set `OPENBLAS_NUM_THREADS=1` when running it
+on a shared host.
+
+## FP16 stem
+
 For the FP16 stem with a byte backbone and pyramid, start again with
 the original folded weights. Point `WEIGHTS` at that directory before
 running this command. Use separate destinations for this calibration.

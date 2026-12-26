@@ -7,6 +7,8 @@ from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout, make_hmx_weight_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 
+from .image import quant_range as quant_range
+
 PACK = Path(__file__).with_name("image_pack.h").read_text()
 
 
@@ -22,13 +24,6 @@ static inline void sd_copy64(uint8_t *dst, const uint8_t *src, int rows) {
 }
 #endif
 """
-
-
-def quant_range(low, high):
-    step = (max(0, high) - min(0, low)) / 255
-    if not np.isfinite(step) or step <= 0:
-        raise ValueError("Expected a finite nonempty quantization range")
-    return step, int(np.clip(np.rint(-low / step), 0, 255))
 
 
 def pack_weights(weight, bias, input_q=None, output_q=None):
