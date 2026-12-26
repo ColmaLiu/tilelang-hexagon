@@ -18,19 +18,18 @@ from tilelang.hexagon.runtime.session import Session
 
 
 @pytest.mark.parametrize("dual", [False, True])
-@pytest.mark.parametrize("batched", [False, True])
-def test_image_groups(dual, batched):
+def test_image_groups(dual):
     b = Heads.__new__(Heads)
     b.dual = dual
-    counts = (4, 4, 17) if batched else (9, 9, 9)
+    counts = (4, 4, 17)
     cameras = range(3 if dual else 6)
 
     def stages(camera):
         return [("stage", (camera, i)) for i in range(counts[camera % 3])]
 
-    b.encoder = SimpleNamespace(batch_c5=batched, stages=stages)
+    b.encoder = SimpleNamespace(stages=stages)
     groups = list(b.image_groups())
-    assert [len(group) for group in groups] == ([25 if dual else 50] if batched else [9] * len(cameras))
+    assert [len(group) for group in groups] == [25 if dual else 50]
     assert [op for group in groups for op in group] == [op for camera in cameras for _, op in stages(camera)]
 
 
@@ -97,12 +96,12 @@ def test_batch(dual, arch, workers, rounds, monkeypatch):
     session.pipeline_batch.assert_called_once_with(items, call_limit_ms=40, control=None)
     assert b.times["joint" if dual else "joint_decoded"] == [1] and b.device_ms == 25
 
-    for batched, byte in ((True, True), (False, True), (True, False)):
-        b.encoder = SimpleNamespace(batch_c5=batched, stages=lambda camera: [("stage", ("image", camera))])
+    for byte in (True, False):
+        b.encoder = SimpleNamespace(stages=lambda camera: [("stage", ("image", camera))])
         b.program.quant = byte
         labels, with_image = zip(*b.items())
         image = list(b.image_groups())
-        if rounds == 3 and batched and byte:
+        if rounds == 3 and byte:
             assert labels == ("image_det", "det", "map", "map_joint_decoded")
             det = items[0] + items[1]
             assert with_image == (image[0] + det[:4], det[4:], items[2], items[3] + items[4])
@@ -210,15 +209,13 @@ def test_dual_device():
                 assert max(b.times["perception"]) < 40
 
 
-@pytest.mark.parametrize("rgb8", [False, True])
-def test_runner_stem(rgb8, monkeypatch):
+def test_runner_stem(monkeypatch):
     from sparsedrive import device
     from sparsedrive.image_packed import PackedEncoder
 
     session = SimpleNamespace(domains=[3])
     encoder = PackedEncoder.__new__(PackedEncoder)
-    encoder.session, encoder.dual, encoder.rgb8 = session, False, rgb8
-    encoder.q = {"rgb": (0.5, 128)}
+    encoder.session, encoder.dual = session, False
     encoder.quantization = np.ones((2, 4), dtype="f")
     encoder.arena = SimpleNamespace(nbytes=89760 * 256)
     encoder.rgb = Mock()
@@ -233,12 +230,14 @@ def test_runner_stem(rgb8, monkeypatch):
     runner = Runner(b.bind(session, encoder=encoder))
     images = np.zeros((1, 6, 3, 256, 704), dtype="f")
     images[0, 5, :, 3, 4] = [-1, 0.5, 2]
+    b.prepare = Mock()
     runner.run({"img": images})
-    b.run_batch.assert_called_once_with(b.program.image, {})
+    b.prepare.assert_called_once_with({})
+    b.run_batch.assert_called_once_with(b.program.image)
     packed = encoder.rgb.write.call_args.args[0]
     assert packed.shape == (6, 256, 704, 3)
-    assert packed.dtype == (np.uint8 if rgb8 else np.float16)
-    np.testing.assert_array_equal(packed[5, 3, 4], [126, 129, 132] if rgb8 else [-1, 0.5, 2])
+    assert packed.dtype == np.uint8
+    np.testing.assert_array_equal(packed[5, 3, 4], [65, 145, 218])
     quant[0, 1] = 2
     with pytest.raises(ValueError, match="scales"):
         b.bind(session, encoder=encoder)
@@ -246,40 +245,29 @@ def test_runner_stem(rgb8, monkeypatch):
 
 @pytest.mark.skipif(
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1"
-    or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_PREPARED", "TL_SD_WEIGHTS", "TL_SD_RANGES", "TL_SD_STEM_OUTPUTS")),
-    reason="requires two input frames, FP16 stem calibration and same-target decoded outputs",
+    or not all(os.getenv(k) for k in ("TL_SD_FRAMES", "TL_SD_PREPARED", "TL_SD_WEIGHTS", "TL_SD_STEM_OUTPUTS")),
+    reason="requires at least four input frames, pixel calibration and same-target decoded outputs",
 )
-@pytest.mark.parametrize("dual", [False, True] if os.getenv("DSP_ARCH") == "v73" else [False])
-def test_fp16_stem_device(dual):
-    import json
+def test_pixel_stem_device():
+    from sparsedrive.device import open_runner
+    from sparsedrive.frames import load_frame
 
-    import torch
-
-    from sparsedrive.image_conv import quant_range
-    from sparsedrive.image_packed import PackedEncoder, packed_kernels
-
-    weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text())
-    q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
-    workers = 4 if os.environ["DSP_ARCH"] == "v73" else 6
-    options = dict(processes=2, domains=[3, 4]) if dual else {}
-    if workers == 6:
-        options["rpc_pm_qos"] = True
-    precision = dict(direct=True, byte=True, rgb8=False)
-    image = packed_kernels(**precision, batch_c5=True)
-    heads = Heads(weights, workers, quantization=q)
-    with Session(image + heads.program.lower(), **options) as session, np.load(os.environ["TL_SD_STEM_OUTPUTS"]) as expected:
-        encoder = PackedEncoder(session, os.environ["TL_SD_WEIGHTS"], ranges, dual=dual, **precision)
-        runner = Runner(heads.bind(session, index=len(image), encoder=encoder))
-        for i in (0, 1):
-            with np.load(Path(os.environ["TL_SD_GOLDEN"]) / f"{i:03}.npz") as g:
-                inputs = {k: g["input." + k] for k in ("img", "timestamp", "gt_ego_fut_cmd", "projection_mat")}
-                inputs["img_metas"] = [{k: g["input.img_metas.0." + k] for k in ("T_global", "T_global_inv")}]
-            outputs = runner.run(inputs).outputs
-            if workers == 6:
-                assert tuple(heads.times) == ("image_det", "det", "map", "map_joint_decoded")
+    with (
+        open_runner(os.environ["TL_SD_PREPARED"], os.environ["TL_SD_WEIGHTS"]) as runner,
+        np.load(os.environ["TL_SD_STEM_OUTPUTS"]) as expected,
+    ):
+        heads = runner.backend
+        tokens = expected["tokens"]
+        assert len(tokens) >= 4
+        for i, token in enumerate(tokens):
+            path = Path(os.environ["TL_SD_FRAMES"]) / f"{i:03}.npz"
+            with np.load(path) as frame:
+                assert frame["input.token"].item() == token
+            outputs = runner.run(load_frame(path)).outputs
+            if heads.dual:
+                assert len(heads.times["perception"]) == 3 and "image" in heads.times
             else:
-                assert "image" in heads.times
+                assert tuple(heads.times) == ("image_det", "det", "map", "map_joint_decoded")
             assert max(t for values in heads.times.values() for t in values) < 40
             assert len(outputs) == 17
             for name, actual in outputs.items():

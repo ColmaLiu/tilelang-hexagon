@@ -4,14 +4,15 @@ import argparse
 import json
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .image import RGB_MEAN, RGB_STD, image_graph, quant_range
-
-TRAIN = {"0061", "0553", "0655", "0757", "0796", "1077", "1094", "1100"}
+from .frames import TRAIN
+from .image import RGB_MEAN, RGB_STD, convert, image_graph, quant_range
+from .image_fit import PatchStats, fit_layer
 
 
 def training_views(directory):
@@ -32,9 +33,8 @@ def training_views(directory):
 
 
 @torch.inference_mode()
-def activations(weights, rgb, *, endpoints=False, observe=None):
-    if endpoints:
-        yield "rgb", rgb
+def activations(weights, rgb, *, observe=None):
+    yield "rgb", rgb
     features = {"rgb": rgb}
     layers = list(image_graph())
     for index, l in enumerate(layers):
@@ -52,33 +52,29 @@ def activations(weights, rgb, *, endpoints=False, observe=None):
         if l.name == "stem":
             features["pool"] = F.max_pool2d(y, 3, 2, 1)
             yield "pool", features["pool"]
-        elif endpoints or not l.name.startswith("p"):
+        else:
             yield l.name, y
         future = {name for later in layers[index + 1 :] for name in (later.source, later.add)}
         features = {key: v for key, v in features.items() if key in future}
 
 
-def calibrate(weights, views, *, endpoints=False, channels=None):
-    """Optionally collect per-channel means and absolute peaks in this pass."""
+def calibrate(weights, views):
+    """Collect activation bounds and per-channel peaks for equalization."""
     ranges = {}
-    means, peaks = {}, {}
+    peaks = {}
     count = 0
     for rgb in views:
-        for key, tensor in activations(weights, rgb, endpoints=endpoints):
+        for key, tensor in activations(weights, rgb):
             lo, hi = ranges.get(key, (0.0, 0.0))
             lower, upper = torch.aminmax(tensor)
             if not np.isfinite([float(lower), float(upper)]).all():
                 raise ValueError(f"Non-finite activation {key}")
             ranges[key] = min(lo, float(lower)), max(hi, float(upper))
-            if channels is not None:
-                means[key] = means.get(key, 0) + tensor.mean((0, 2, 3)).numpy().astype(np.float64)
-                peaks[key] = np.maximum(peaks.get(key, 0), tensor.abs().amax((0, 2, 3)).numpy())
+            peaks[key] = np.maximum(peaks.get(key, 0), tensor.abs().amax((0, 2, 3)).numpy())
         count += 1
-    if channels is not None:
-        if not count:
-            raise ValueError("Expected training views")
-        channels.update(means={key: total / count for key, total in means.items()}, peaks=peaks)
-    return ranges
+    if not count:
+        raise ValueError("Expected training views")
+    return ranges, peaks
 
 
 def clip_histogram(histogram, low, high):
@@ -98,22 +94,21 @@ def clip_histogram(histogram, low, high):
     return best
 
 
-def clipped_ranges(weights, views, ranges, *, endpoints=False):
+def clipped_ranges(weights, views, ranges):
     """Second pass on the same training split. Stream one activation at a time."""
     counts = {name: np.zeros(4096, np.float64) for name in ranges}
     for rgb in views:
-        for name, values in activations(weights, rgb, endpoints=endpoints):
+        for name, values in activations(weights, rgb):
             counts[name] += torch.histc(values, len(counts[name]), *ranges[name]).numpy()
     return {name: clip_histogram(hist, *ranges[name]) for name, hist in counts.items()}
 
 
-def equalize(ranges, peaks, *, fp16_stem=False):
+def equalize(ranges, peaks):
     """Use one positive factor per channel on every branch of a lateral sum."""
     bounds = ranges.copy()
     factors = {}
     groups = [[name] for name in ranges if name.endswith(("_a", "_b"))]
-    if not fp16_stem:
-        groups.append(["pool"])
+    groups.append(["pool"])
     groups.append([f"l{i}" for i in range(2, 6)])
     for names in groups:
         # Keep the stem in its native units. Normalize the residual and lateral
@@ -135,15 +130,6 @@ def equalize(ranges, peaks, *, fp16_stem=False):
     return bounds, factors
 
 
-def correct_bias(weight, bias, mean, sx, sy, add):
-    """Cancel the expected dot-product error for a spatially constant mean."""
-    step = np.maximum(abs(weight).max((1, 2, 3)).astype(np.float64) / 127, sy / sx * 2.0**-18)
-    sw = step[:, None, None, None]
-    delta = weight - np.rint(weight / sw) * sw
-    corrected = bias + delta.sum((2, 3)) @ mean
-    return converter_bias(corrected, step, sx, sy, add)
-
-
 def converter_bias(corrected, step, sx, sy, add):
     """Compensate the final rounding of the direct byte path."""
     if add:
@@ -159,8 +145,6 @@ def converter_bias(corrected, step, sx, sy, add):
 
 def fit_pixel_stem(weight, bias, stats, sy):
     """Fit centered pixel patches, then absorb RGB centering into the HMX bias."""
-    from .image_fit import fit_layer
-
     weight = weight / RGB_STD[None, :, None, None]
     fitted, bias, step = fit_layer(weight, bias, stats, RGB_STD, 1.0, sy, False)
     codes = np.rint(fitted / step[:, None, None, None])
@@ -172,13 +156,11 @@ def fit_pixel_stem(weight, bias, stats, sy):
     return fitted, (bias - (codes.sum((2, 3)) @ RGB_MEAN) * actual * sy).astype(np.float32)
 
 
-def balance(weights, output, ranges, means, peaks, *, fp16_stem=False, patches=None, pixel_stem=False):
-    """Keep the transformed filters and their corresponding byte scales together."""
-    if pixel_stem and (patches is None or fp16_stem):
-        raise ValueError("A pixel stem requires fitted byte weights")
-    if set(ranges) != set(peaks) or set(means) != set(peaks):
-        raise ValueError("Calibrate all activations with --endpoints")
-    bounds, factors = equalize(ranges, peaks, fp16_stem=fp16_stem)
+def balance(weights, output, ranges, peaks, patches):
+    """Keep transformed filters and their corresponding byte scales together."""
+    if set(ranges) != set(peaks):
+        raise ValueError("Calibrate all activations")
+    bounds, factors = equalize(ranges, peaks)
     quant = {name: quant_range(*v) for name, v in bounds.items()}
     dest = Path(output)
     if dest.resolve() == Path(weights).resolve():
@@ -189,36 +171,27 @@ def balance(weights, output, ranges, means, peaks, *, fp16_stem=False, patches=N
         path = f"{layer.name}.npz"
         with np.load(Path(weights) / path) as data:
             weight, bias = data["weight"], data["bias"]
-        mean = means[layer.source]
         if layer.source in factors:
             scale = factors[layer.source]
             weight /= scale[None, :, None, None]
-            mean = mean * scale
         if name in factors:
             scale = factors[name]
             weight *= scale[:, None, None, None]
             bias *= scale
-        if layer.name == "stem" and pixel_stem:
+        if layer.name == "stem":
             weight, bias = fit_pixel_stem(weight, bias, patches.pop(layer.name), quant["pool"][0])
             del bounds["rgb"]
             bounds["pixel_rgb"] = [0, 255]
-        elif layer.name != "stem" or not fp16_stem:
+        else:
             sx, sy = quant[layer.source][0], quant[name][0]
-            if patches is None:
-                bias = correct_bias(weight, bias, mean, sx, sy, bool(layer.add))
-            else:
-                from .image_fit import fit_layer
-
-                weight, bias, step = fit_layer(weight, bias, patches.pop(layer.name), factors.get(layer.source), sx, sy, bool(layer.add))
-                bias = converter_bias(bias, step, sx, sy, bool(layer.add))
+            weight, bias, step = fit_layer(weight, bias, patches.pop(layer.name), factors.get(layer.source), sx, sy, bool(layer.add))
+            bias = converter_bias(bias, step, sx, sy, bool(layer.add))
         np.savez(dest / path, weight=weight, bias=bias)
     return bounds
 
 
 def fit_statistics(weights, directory):
     """Keep the original range calibration and fit weights on four frames per scene."""
-    from .image_fit import PatchStats
-
     generator = torch.Generator().manual_seed(2001)
     stats = {layer.name: PatchStats(layer) for layer in image_graph()}
 
@@ -234,40 +207,22 @@ def fit_statistics(weights, directory):
     return stats
 
 
+def export(checkpoint, directory, output):
+    with TemporaryDirectory() as tmp:
+        torch.set_num_threads(1)
+        convert(checkpoint, tmp)
+        ranges, peaks = calibrate(tmp, training_views(directory))
+        ranges = clipped_ranges(tmp, training_views(directory), ranges)
+        torch.set_num_threads(2)
+        patches = fit_statistics(tmp, directory)
+        result = balance(tmp, output, ranges, peaks, patches)
+        (output / "byte_ranges.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("weights", type=Path)
+    parser.add_argument("checkpoint", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--clip", action="store_true", help="Use a second training pass to fit histogram clipping ranges")
-    parser.add_argument("--endpoints", action="store_true", help="Include RGB and the four pyramid outputs for byte I/O")
-    export = parser.add_mutually_exclusive_group()
-    export.add_argument(
-        "--balance", type=Path, metavar="DIR", help="Export balanced direct byte weights to DIR. Includes --clip and --endpoints."
-    )
-    export.add_argument(
-        "--fit", type=Path, metavar="DIR", help="Balance and fit all-byte weights on 192 views. Includes --clip and --endpoints."
-    )
-    parser.add_argument("--fp16-stem", action="store_true", help="With --balance, preserve the original stem and pool scale")
-    parser.add_argument("--pixel-stem", action="store_true", help="With --fit, fold RGB normalization into the byte stem")
     args = parser.parse_args()
-    if args.pixel_stem and not args.fit:
-        parser.error("--pixel-stem requires --fit")
-    if args.fp16_stem and not args.balance:
-        parser.error("--fp16-stem requires --balance")
-    torch.set_num_threads(1)
-    destination = args.balance or args.fit
-    channels = {} if destination else None
-    endpoints = args.endpoints or destination is not None
-    result = calibrate(args.weights, training_views(args.directory), endpoints=endpoints, channels=channels)
-    if args.clip or destination:
-        result = clipped_ranges(args.weights, training_views(args.directory), result, endpoints=endpoints)
-    if destination:
-        patches = None
-        if args.fit:
-            torch.set_num_threads(2)
-            patches = fit_statistics(args.weights, args.directory)
-        result = balance(
-            args.weights, destination, result, fp16_stem=args.fp16_stem, patches=patches, pixel_stem=args.pixel_stem, **channels
-        )
-    args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    export(args.checkpoint, args.directory, args.output)

@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexag
 
 
 def test_pixel_stem_roundtrip():
-    from sparsedrive.image_stem8 import pack_rgb8, stem_padding
+    from sparsedrive.image_stem8 import pack_rgb8, PIXEL_PADDING
 
     # Generate all byte values in each channel and keep the channels distinct.
     ramp = np.arange(256, dtype=np.uint8)
@@ -18,14 +18,12 @@ def test_pixel_stem_roundtrip():
     rgb = np.broadcast_to(pixels[None, :, None, :], (6, 256, 704, 3))
     x = (rgb - np.array([123.675, 116.28, 103.53], "f")) / np.array([58.395, 57.12, 57.375], "f")
     expected = x.copy()
-    q = {"pixel_rgb": (1.0, 0)}
     for image in (x.transpose(0, 3, 1, 2)[None], np.ascontiguousarray(x.transpose(0, 3, 1, 2)[None])):
-        packed = pack_rgb8(image, q)
+        packed = pack_rgb8(image)
         assert packed.dtype == np.uint8 and packed.flags.c_contiguous
         np.testing.assert_array_equal(packed, rgb)
         np.testing.assert_array_equal(image[0].transpose(0, 2, 3, 1), expected)
-    assert stem_padding(q).to_bytes(3, "little") == bytes([124, 116, 104])
-    assert stem_padding({"rgb": (0.25, 100)}) == 100
+    assert PIXEL_PADDING.to_bytes(3, "little") == bytes([124, 116, 104])
 
 
 def test_pixel_stem_export(tmp_path, monkeypatch):
@@ -50,9 +48,7 @@ def test_pixel_stem_export(tmp_path, monkeypatch):
     peaks = {name: np.ones(64, "f") for name in ranges}
     peaks["rgb"] = np.ones(3, "f")
     dest = tmp_path / "pixel"
-    with pytest.raises(ValueError, match="fitted"):
-        cal.balance(tmp_path, dest, ranges, peaks, peaks, pixel_stem=True)
-    out = cal.balance(tmp_path, dest, ranges, peaks, peaks, patches={"stem": stats}, pixel_stem=True)
+    out = cal.balance(tmp_path, dest, ranges, peaks, {"stem": stats})
     assert "rgb" not in out and out["pixel_rgb"] == [0, 255]
     assert "pixel_rgb" not in ranges and "rgb" in ranges
     with np.load(dest / "stem.npz") as p:
@@ -68,11 +64,30 @@ def test_pixel_stem_export(tmp_path, monkeypatch):
         np.testing.assert_allclose(out.clip(0, 255), ref.clip(0, 255), atol=0.65, rtol=0)
 
 
-@pytest.mark.parametrize("kwargs", [{"rgb8": False}, {"rgb8": True, "exact_stem": True}, {"rgb8": True, "ranges": {"rgb": [0, 1]}}])
-def test_pixel_stem_incompatible_options(kwargs):
+@pytest.mark.parametrize("ranges", [{}, {"pixel_rgb": [0, 1]}, {"pixel_rgb": [0, 255], "rgb": [0, 1]}])
+def test_pixel_stem_requires_pixel_range(ranges):
     from sparsedrive.image_packed import PackedEncoder
 
-    kwargs = kwargs.copy()
-    ranges = {"pixel_rgb": [0, 255], **kwargs.pop("ranges", {})}
     with pytest.raises(ValueError, match="Pixel RGB"):
-        PackedEncoder(None, None, ranges, **kwargs)
+        PackedEncoder(None, None, ranges)
+
+
+def test_stem_worker_access():
+    from tilelang.hexagon.runtime.session import lower_kernels
+    from sparsedrive.image_stem8 import stem8
+
+    source = lower_kernels([(stem8(), [2])])[0][1]
+    assert "tl_parallel_for<tl_hmx_worker_scope" in source
+    assert "#define TL_HEXAGON_USES_HMX 1" in source
+    assert "sd_hmx_output(" in source
+
+
+def test_pixel_weight_contract(tmp_path):
+    from sparsedrive.image import image_graph, read_layer
+
+    layer = next(image_graph())
+    w, b = np.zeros((64, 3, 7, 7), "f"), np.zeros(64, "f")
+    for invalid in (dict(weight=w, offset=b), dict(weight=w.astype("e"), bias=b), dict(weight=w, bias=b[:1])):
+        np.savez(tmp_path / "stem.npz", **invalid)
+        with pytest.raises(ValueError, match="stem"):
+            read_layer(tmp_path, layer)

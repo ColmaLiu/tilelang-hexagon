@@ -28,17 +28,14 @@ static inline HVX_Vector sd_rgb4(const uint8_t *rgb, int r, int x,
 static inline void sd_stem8_rows(uint8_t *storage, const uint8_t *rgb,
                                  int worker, int zero) {
   auto *rows = reinterpret_cast<HVX_Vector *>(storage);
-  HVX_Vector fill = Q6_Vb_vsplat_R(zero);
-  if (zero > 255) {
-    // All rows start at an RGB triple, including the three-pixel halo.
-    alignas(128) uint8_t pad[128] = {};
-    for (int i = 0; i < 39; i += 3) {
-      pad[i] = zero;
-      pad[i + 1] = zero >> 8;
-      pad[i + 2] = zero >> 16;
-    }
-    fill = *reinterpret_cast<const HVX_Vector *>(pad);
+  // All rows start at an RGB triple, including the three-pixel halo.
+  alignas(128) uint8_t pad[128] = {};
+  for (int i = 0; i < 39; i += 3) {
+    pad[i] = zero;
+    pad[i + 1] = zero >> 8;
+    pad[i + 2] = zero >> 16;
   }
+  HVX_Vector fill = *reinterpret_cast<const HVX_Vector *>(pad);
   for (int y = 0; y < 71; ++y) {
     int row = worker * 64 + y - 5;
     for (int group = 0; group < 88; ++group)

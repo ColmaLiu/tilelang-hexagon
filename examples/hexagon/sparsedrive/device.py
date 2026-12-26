@@ -1,13 +1,19 @@
 """The post-encoder stages of the common batch-one runner."""
 
+from contextlib import contextmanager
+import json
+from pathlib import Path
+
 import numpy as np
+import torch
 
 from tilelang.hexagon.runtime.env import current_environment
 
 from .decode import Decoding, unpack
 from .motion import Motion
-from .runner import check_metadata
+from .runner import Runner, check_metadata
 from .perception import Perception
+from .prepare import validate
 from .resident import Program, Executor, Tensor, metadata
 
 
@@ -15,6 +21,7 @@ class Heads:
     """Plan both first-frame and recurrent graphs before opening a Session."""
 
     def __init__(self, weights, workers, *, quantization=None, intermediates=False):
+        validate(weights)
         p = self.program = Program(weights, workers, quantization=quantization)
         self.graphs = {
             name: [Perception(p).build(name, warm, intermediates=intermediates) for warm in (False, True)] for name in ("det", "map")
@@ -111,12 +118,8 @@ class Heads:
 
     def image_groups(self):
         cameras = range(3 if self.dual else 6)
-        if self.encoder.batch_c5:
-            # The third view finishes all three pyramids in this group.
-            yield [op for camera in cameras for _, op in self.encoder.stages(camera)]
-        else:
-            for camera in cameras:
-                yield [op for _, op in self.encoder.stages(camera)]
+        # The third view finishes all three pyramids in this group.
+        yield [op for camera in cameras for _, op in self.encoder.stages(camera)]
 
     def paired_rounds(self, name):
         groups = self.groups(name)
@@ -135,7 +138,7 @@ class Heads:
         """Both cDSPs see the same input and own disjoint output lines."""
         session = self.ex.session
         phone = not self.dual and self.program.workers == 6 and current_environment().get("HEXAGON_DSP_ARCH") == "v79"
-        if phone and self.encoder is not None and self.encoder.batch_c5 and self.program.quant:
+        if phone and self.encoder is not None and self.program.quant:
             # Joining the two middle triples exceeds 40 ms with two visible cameras per point.
             (image,) = self.image_groups()
             # Move one refinement off the image call to leave headroom there too.
@@ -208,3 +211,25 @@ class Heads:
             return {}
         index = 1 if self.pending is not None else 0
         return {key: self.ex.read(pair[index]) for key, pair in self.program.state.items()}
+
+
+@contextmanager
+def open_runner(prepared, export):
+    """Open one stream using the fitted pixel encoder on SA8650P or SM8750."""
+    from tilelang.hexagon.runtime.session import Session
+    from .image import quant_range
+    from .image_packed import PackedEncoder, packed_kernels
+
+    arch = current_environment().get("HEXAGON_DSP_ARCH")
+    if arch not in ("v73", "v79"):
+        raise ValueError("Expected v73 (SA8650P) or v79 (SM8750)")
+    dual = arch == "v73"
+    options = dict(processes=2, domains=[3, 4]) if dual else dict(rpc_pm_qos=True)
+    weights = torch.load(prepared, map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
+    ranges = json.loads((Path(export) / "byte_ranges.json").read_text())
+    q = np.array([quant_range(*ranges[f"p{i}"]) for i in range(2, 6)], "f").T.copy()
+    heads = Heads(weights, 4 if dual else 6, quantization=q)
+    image = packed_kernels()
+    with Session(image + heads.program.lower(), **options) as session:
+        encoder = PackedEncoder(session, export, ranges, dual=dual)
+        yield Runner(heads.bind(session, index=len(image), encoder=encoder))
