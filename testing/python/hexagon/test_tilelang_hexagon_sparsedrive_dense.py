@@ -48,16 +48,19 @@ def test_camera_source(rows):
 @pytest.mark.skipif(os.getenv("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
 def test_camera_device():
     rng = np.random.default_rng(55)
-    with Session([(camera_projection(r, 4), [3]) for r in (100, 900)]) as session:
-        for kernel, r in zip(session.kernels, (100, 900)):
+    shapes = [(100, 9600), (900, 416)]
+    kernels = [fn for r, n in shapes for fn in ((camera_projection(r, 4), [3]), (dense(256, n, 4), [3]))]
+    with Session(kernels) as session:
+        for i, (r, n) in enumerate(shapes):
+            kernel, projection = session.kernels[2 * i : 2 * i + 2]
             # One nonzero per output channel makes every product exactly representable.
-            n = 416 if r == 900 else 9600
             x, pos, cam = [rng.integers(-256, 257, (m, 256)).astype("f") / 256 for m in (r, r, 6)]
             bias = rng.integers(-256, 257, n).astype("f") / 256
             weight = np.zeros((n, 256), dtype="e")
             indices = np.arange(n) % 256
             weight[np.arange(n), indices] = 1
-            expected = np.concatenate([x + pos, cam])[:, indices] + bias
+            rows = np.concatenate([x + pos, cam])
+            expected = rows[:, indices] + bias
             out = session.buffer(expected.nbytes)
 
             def upload(a):
@@ -65,8 +68,15 @@ def test_camera_device():
                 buf.write(a)
                 return buf
 
-            kernel(upload(x), upload(tiles(weight)), upload(bias), out, upload(pos), upload(cam))
-            np.testing.assert_array_equal(np.frombuffer(out.read(), "f").reshape(-1, n), expected)
+            w, b = upload(tiles(weight)), upload(bias)
+            reference = session.buffer(expected.nbytes)
+            projection(upload(rows), w, b, reference, r + 6)
+            kernel(upload(x), w, b, out, upload(pos), upload(cam))
+            actual = out.read()
+            assert actual == reference.read()
+            # HVX rounds through qfloat when adding the bias. Allow two FP32
+            # steps at the maximum magnitude of 3, well below the 1/256 grid.
+            np.testing.assert_allclose(np.frombuffer(actual, "f").reshape(-1, n), expected, rtol=0, atol=2**-21)
 
 
 def test_fused_source():
