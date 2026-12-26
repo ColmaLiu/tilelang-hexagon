@@ -37,6 +37,7 @@ def test_embedded_source():
         assert src.count("tl_hexagon_hmx_gemm<") == count
         assert "tl_hexagon_dma_async_submit" in src
     assert "sd_project_points<13>" in sources[2] and "sd_project_points<300>" in sources[3]
+    assert "tl_hvx_sigmoid_vsf(x)" in sources[2] and "sd_points<true>" in sources[2]
     assert "sd_attention_rows<128,128,32>" in sources[4]
 
 
@@ -101,6 +102,8 @@ def test_projected_points_device():
         for kernel, (n, d, p, c) in zip(s.kernels, [(100, 40, 300, 640), (900, 11, 13, 64)]):
             x, a, b = data(n, 256), data(n, d), data(c)
             w = (data(c, 256) * 0.08).astype("e")
+            if n == 900:
+                b[:3] = [-100, 0, 100]
             offsets = (x.astype("e").astype("f") @ w.astype("f").T).astype("e").astype("f") + b
             ref = np.empty((n, p, 3), "f")
             if n == 100:
@@ -110,7 +113,8 @@ def test_projected_points_device():
             else:
                 prior = data(7, 3)
                 ref[:, :7] = prior
-                ref[:, 7:] = 1 / (1 + np.exp(-offsets[:, :18].reshape(n, 6, 3))) - 0.5
+                with np.errstate(over="ignore"):
+                    ref[:, 7:] = 1 / (1 + np.exp(-offsets[:, :18].reshape(n, 6, 3))) - 0.5
                 ref *= np.exp(a[:, None, 3:6])
                 left, right = ref[:, :, 0].copy(), ref[:, :, 1].copy()
                 ref[:, :, 0] = left * a[:, 7, None] - right * a[:, 6, None]

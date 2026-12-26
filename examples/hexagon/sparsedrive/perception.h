@@ -35,14 +35,17 @@ static inline void sd_warp(float *dst, const float *src, const float *pose,
   }
 }
 
+template <bool Centered = false>
 static inline void sd_points(float *dst, const float *a, const float *off,
                              const float *prior, int p) {
   if (p == 13) {
     float dim[3] = {expf(a[3]), expf(a[4]), expf(a[5])};
     for (int j = 0; j < 13; j++) {
       auto component = [&](int k) {
-        return dim[k] * (j < 7 ? prior[j * 3 + k]
-                               : sd_sigmoid(off[(j - 7) * 3 + k]) - .5f);
+        if (j < 7)
+          return dim[k] * prior[j * 3 + k];
+        float value = off[(j - 7) * 3 + k];
+        return dim[k] * (Centered ? value : sd_sigmoid(value) - .5f);
       };
       float x = component(0), y = component(1);
       dst[3 * j] = a[0] + x * a[7] - y * a[6];

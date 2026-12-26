@@ -50,9 +50,9 @@ static inline void sd_line_points(float *dst, const float *anchor,
 }
 
 template <int Points>
-static inline void sd_project_points(float *dst, float *tile,
-                                     const float *anchor, const float *prior,
-                                     const float *bias, int base, int rows) {
+TL_HEXAGON_IEEE_ARITHMETIC static inline void
+sd_project_points(float *dst, float *tile, const float *anchor,
+                  const float *prior, const float *bias, int base, int rows) {
   if constexpr (Points == 300) {
     alignas(128) float heights[32] = {};
     for (int j = 0; j < 15; j++)
@@ -64,11 +64,13 @@ static inline void sd_project_points(float *dst, float *tile,
   } else {
     for (int i = 0; i < 64 && base + i < rows; i++) {
       alignas(128) float offsets[32];
-      tl_hvx_store<true>(offsets,
-                         tl_hvx_add_sf(tl_hvx_load<true>(tile + i * 64),
-                                       tl_hvx_load<true>(bias)));
-      sd_points(dst + (base + i) * 39, anchor + (base + i) * 11, offsets, prior,
-                13);
+      // All six learned XYZ offsets fit in a single vector.
+      auto x = tl_hvx_add_sf(tl_hvx_load<true>(tile + i * 64),
+                             tl_hvx_load<true>(bias));
+      tl_hvx_store<true>(
+          offsets, tl_hvx_sub_sf(tl_hvx_sigmoid_vsf(x), tl_hvx_splat_f(.5f)));
+      sd_points<true>(dst + (base + i) * 39, anchor + (base + i) * 11, offsets,
+                      prior, 13);
     }
   }
 }
