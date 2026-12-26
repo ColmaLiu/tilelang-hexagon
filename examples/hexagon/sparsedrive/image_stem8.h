@@ -4,20 +4,20 @@
 
 // Four stride-two windows share thirteen RGB pixels of a row. Interleave
 // byte pairs at distance twelve, then pairs at distance six.
-static inline HVX_Vector sd_rgb4(const uint8_t *rgb, int r, int x, int zero) {
-  HVX_Vector fill = Q6_Vb_vsplat_R(zero);
-  if (unsigned(r) >= 256)
-    return fill;
-  const uint8_t *p = rgb + r * 704 * 3;
-  HVX_Vector v;
-  if (x < 0) {
-    v = Q6_V_vror_VR(tl_hvx_load_bytes(p, 30), 119);
-    v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(9), fill, v);
-  } else if (x == 693) {
-    v = tl_hvx_load_bytes(p + x * 3, 33);
-    v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(33), v, fill);
-  } else {
-    v = tl_hvx_load_bytes(p + x * 3, 39);
+static inline HVX_Vector sd_rgb4(const uint8_t *rgb, int r, int x,
+                                 HVX_Vector fill) {
+  HVX_Vector v = fill;
+  if (unsigned(r) < 256) {
+    const uint8_t *p = rgb + r * 704 * 3;
+    if (x < 0) {
+      v = Q6_V_vror_VR(tl_hvx_load_bytes(p, 30), 119);
+      v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(9), fill, v);
+    } else if (x == 693) {
+      v = tl_hvx_load_bytes(p + x * 3, 33);
+      v = Q6_V_vmux_QVV(Q6_Q_vsetq_R(33), v, fill);
+    } else {
+      v = tl_hvx_load_bytes(p + x * 3, 39);
+    }
   }
   auto pair = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(v, 12), v, -1));
   return Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(pair, 12), pair, -1));
@@ -28,10 +28,21 @@ static inline HVX_Vector sd_rgb4(const uint8_t *rgb, int r, int x, int zero) {
 static inline void sd_stem8_rows(uint8_t *storage, const uint8_t *rgb,
                                  int worker, int zero) {
   auto *rows = reinterpret_cast<HVX_Vector *>(storage);
+  HVX_Vector fill = Q6_Vb_vsplat_R(zero);
+  if (zero > 255) {
+    // All rows start at an RGB triple, including the three-pixel halo.
+    alignas(128) uint8_t pad[128] = {};
+    for (int i = 0; i < 39; i += 3) {
+      pad[i] = zero;
+      pad[i + 1] = zero >> 8;
+      pad[i + 2] = zero >> 16;
+    }
+    fill = *reinterpret_cast<const HVX_Vector *>(pad);
+  }
   for (int y = 0; y < 71; ++y) {
     int row = worker * 64 + y - 5;
     for (int group = 0; group < 88; ++group)
-      rows[y * 96 + group] = sd_rgb4(rgb, row, group * 8 - 3, zero);
+      rows[y * 96 + group] = sd_rgb4(rgb, row, group * 8 - 3, fill);
     for (int group = 88; group < 96; ++group)
       rows[y * 96 + group] = Q6_V_vzero();
   }

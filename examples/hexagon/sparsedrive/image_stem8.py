@@ -5,21 +5,35 @@ import numpy as np
 from tilelang.hexagon import language as T
 from tilelang.hexagon.intrinsics.crouton import make_hmx_activation_layout
 from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
+from .image import RGB_MEAN, RGB_STD
 from .image_hmx import HMX, direct_data
 from .image_conv import pack_weights
 from .image_residual import fixed_point
+
+PIXEL_PADDING = int.from_bytes(np.rint(RGB_MEAN).astype(np.uint8).tobytes(), "little")
 
 
 def pack_rgb8(images, quant):
     if images.shape != (1, 6, 3, 256, 704) or images.dtype != np.float32:
         raise ValueError("Expected six normalized views in float32 NCHW order")
+    if "pixel_rgb" in quant:
+        x = images[0] * RGB_STD[:, None, None] + RGB_MEAN[:, None, None]
+        np.rint(x, out=x)
+        return np.ascontiguousarray(x.clip(0, 255).astype(np.uint8).transpose(0, 2, 3, 1))
     scale, zero = quant["rgb"]
     x = np.ascontiguousarray(images[0].transpose(0, 2, 3, 1))
     return np.clip(np.rint(x / scale) + zero, 0, 255).astype(np.uint8)
 
 
+def stem_padding(quant):
+    """Pass a scalar zero point or the three rounded means in RGB byte order."""
+    if "pixel_rgb" in quant:
+        return PIXEL_PADDING
+    return quant["rgb"][1]
+
+
 def stem_parameters(weight, bias, quant, exact=False):
-    src = quant["rgb"]
+    src = quant["pixel_rgb"] if "pixel_rgb" in quant else quant["rgb"]
     dst = quant["pool"]
     if not exact:
         return np.frombuffer(direct_data(weight, bias, src, dst), np.uint8)

@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .image import image_graph, quant_range
+from .image import RGB_MEAN, RGB_STD, image_graph, quant_range
 
 TRAIN = {"0061", "0553", "0655", "0757", "0796", "1077", "1094", "1100"}
 
@@ -157,8 +157,25 @@ def converter_bias(corrected, step, sx, sy, add):
     return corrected.astype(np.float32)
 
 
-def balance(weights, output, ranges, means, peaks, *, fp16_stem=False, patches=None):
+def fit_pixel_stem(weight, bias, stats, sy):
+    """Fit centered pixel patches, then absorb RGB centering into the HMX bias."""
+    from .image_fit import fit_layer
+
+    weight = weight / RGB_STD[None, :, None, None]
+    fitted, bias, step = fit_layer(weight, bias, stats, RGB_STD, 1.0, sy, False)
+    codes = np.rint(fitted / step[:, None, None, None])
+    # Subtract the mean in dot-product units. Use the rounded HMX scale
+    # here because the converter divides this bias by that same scale.
+    fraction, exponent = np.frexp(step / sy)
+    actual = np.ldexp(np.rint(fraction * 2048) / 2048, exponent)
+    bias = converter_bias(bias, step, 1.0, sy, False)
+    return fitted, (bias - (codes.sum((2, 3)) @ RGB_MEAN) * actual * sy).astype(np.float32)
+
+
+def balance(weights, output, ranges, means, peaks, *, fp16_stem=False, patches=None, pixel_stem=False):
     """Keep the transformed filters and their corresponding byte scales together."""
+    if pixel_stem and (patches is None or fp16_stem):
+        raise ValueError("A pixel stem requires fitted byte weights")
     if set(ranges) != set(peaks) or set(means) != set(peaks):
         raise ValueError("Calibrate all activations with --endpoints")
     bounds, factors = equalize(ranges, peaks, fp16_stem=fp16_stem)
@@ -181,7 +198,11 @@ def balance(weights, output, ranges, means, peaks, *, fp16_stem=False, patches=N
             scale = factors[name]
             weight *= scale[:, None, None, None]
             bias *= scale
-        if layer.name != "stem" or not fp16_stem:
+        if layer.name == "stem" and pixel_stem:
+            weight, bias = fit_pixel_stem(weight, bias, patches.pop(layer.name), quant["pool"][0])
+            del bounds["rgb"]
+            bounds["pixel_rgb"] = [0, 255]
+        elif layer.name != "stem" or not fp16_stem:
             sx, sy = quant[layer.source][0], quant[name][0]
             if patches is None:
                 bias = correct_bias(weight, bias, mean, sx, sy, bool(layer.add))
@@ -228,7 +249,10 @@ if __name__ == "__main__":
         "--fit", type=Path, metavar="DIR", help="Balance and fit all-byte weights on 192 views. Includes --clip and --endpoints."
     )
     parser.add_argument("--fp16-stem", action="store_true", help="With --balance, preserve the original stem and pool scale")
+    parser.add_argument("--pixel-stem", action="store_true", help="With --fit, fold RGB normalization into the byte stem")
     args = parser.parse_args()
+    if args.pixel_stem and not args.fit:
+        parser.error("--pixel-stem requires --fit")
     if args.fp16_stem and not args.balance:
         parser.error("--fp16-stem requires --balance")
     torch.set_num_threads(1)
@@ -243,5 +267,7 @@ if __name__ == "__main__":
         if args.fit:
             torch.set_num_threads(2)
             patches = fit_statistics(args.weights, args.directory)
-        result = balance(args.weights, destination, result, fp16_stem=args.fp16_stem, patches=patches, **channels)
+        result = balance(
+            args.weights, destination, result, fp16_stem=args.fp16_stem, patches=patches, pixel_stem=args.pixel_stem, **channels
+        )
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

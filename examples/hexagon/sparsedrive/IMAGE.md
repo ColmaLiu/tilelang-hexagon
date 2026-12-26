@@ -69,6 +69,30 @@ thread for the range passes and two for fitting. It reads one view and
 one layer file at a time. Set `OPENBLAS_NUM_THREADS=1` when running it
 on a shared host.
 
+### Preserve the resized RGB bytes
+
+For the stage 2 inference pipeline, add `--pixel-stem` to `--fit`.
+Use the same normalized training inputs and original folded weights.
+
+```bash
+python -m sparsedrive.image_calibrate "$WEIGHTS" "$CALIBRATION" "$PIXEL_RANGES" --fit "$PIXEL_WEIGHTS" --pixel-stem
+```
+
+Use the resulting weights and ranges together with `rgb8=True`. The
+calibration marks the input with `pixel_rgb` and the range [0, 255].
+The caller still supplies normalized FP32 images. Packing inverts the
+stage 2 normalization and rounds each channel to its original byte.
+This assumes resizing and cropping happen in byte precision before
+normalization. A pipeline that resamples in floating point can lose
+fractional pixels here.
+
+Calibration divides each input filter channel by its standard deviation
+and fits the new weights to centered pixel patches. The bias subtracts
+the weighted RGB mean using the scale the hardware will actually apply.
+The convolution pads each channel with its nearest representable mean
+(124, 116, 104). The remaining layers and the four sampler scales are
+unchanged from the same fit without this option.
+
 ## FP16 stem
 
 For the FP16 stem with a byte backbone and pyramid, start again with

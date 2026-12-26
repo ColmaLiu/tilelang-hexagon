@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 
 CAMERAS = ("front", "front_right", "front_left", "back", "back_left", "back_right")
+RGB_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+RGB_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 LEVELS = ((64, 176), (32, 88), (16, 44), (8, 22))
 STARTS = (0, 11264, 14080, 14784)
 PIXELS = 14960
