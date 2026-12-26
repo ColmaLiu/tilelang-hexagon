@@ -43,7 +43,6 @@ def pyramid(level, direct=False, byte=False):
     n_hi = lateral_size(level + 1)
     n_lateral = 256 * (c + 16) + (3072 if direct else 0)
     n_smooth = 256 * (9 * 256 + (16 if byte else 8))
-    storage = max(n_x, n_smooth)
     upper = int(level < 5)
 
     @T.macro
@@ -66,7 +65,8 @@ def pyramid(level, direct=False, byte=False):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(source)
             T.annotate_dma_only(X, Hi, Lateral, Smooth, L, Y)
-            x = T.alloc_global((storage,), "uint8", scope="global.vtcm")
+            x = T.alloc_global((n_x,), "uint8", scope="global.vtcm")
+            smooth = T.alloc_global((n_smooth,), "uint8", scope="global.vtcm")
             hi = T.alloc_global((n_hi,), "uint8", scope="global.vtcm")
             lateral = T.alloc_global((n_lateral,), "uint8", scope="global.vtcm")
             y = T.alloc_global((n_y,), "uint8", scope="global.vtcm")
@@ -76,7 +76,7 @@ def pyramid(level, direct=False, byte=False):
             output = T.alloc_shared((64, 256), dtype)
             panels = T.alloc_shared((64 * 256 if byte else 128,), "uint8", align=2048)
             if worker == 0:
-                T.dma_copy(X, x[:n_x])
+                T.dma_copy(X, x)
                 T.dma_wait(0)
             if worker == 1:
                 T.dma_copy(Hi, hi)
@@ -85,6 +85,9 @@ def pyramid(level, direct=False, byte=False):
                 T.dma_copy(Lateral, lateral)
                 T.dma_wait(0)
             T.sync_grid()
+            # Load smoothing weights while all workers compute the lateral sum.
+            if worker == 0:
+                T.dma_copy(Smooth, smooth)
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
@@ -135,9 +138,7 @@ def pyramid(level, direct=False, byte=False):
                             )
                         )
             T.sync_grid()
-            # Smoothing reuses the now dead backbone input space for weights.
             if worker == 0:
-                T.dma_copy(Smooth, x[:n_smooth])
                 T.dma_wait(0)
             # No finer level consumes the lateral result at P2.
             if level > 2:  # noqa: SIM102 - specialize before generating the worker branch
@@ -145,7 +146,7 @@ def pyramid(level, direct=False, byte=False):
                     T.dma_copy(y, L)
                     T.dma_wait(0)
             T.sync_grid()
-            affine = T.make_tensor_from_addr(T.address_of(x[2304 * 256]), (2, 256), "float32", storage_scope="shared.dyn")
+            affine = T.make_tensor_from_addr(T.address_of(smooth[2304 * 256]), (2, 256), "float32", storage_scope="shared.dyn")
             for i in T.serial(T.ceildiv(tiles, workers)):
                 t = i * workers + worker
                 if t < tiles:
@@ -157,7 +158,7 @@ def pyramid(level, direct=False, byte=False):
                                 "sd_hmx_output",
                                 panels.access_ptr("w"),
                                 window.access_ptr("r"),
-                                x.access_ptr("r"),
+                                smooth.access_ptr("r"),
                                 256,
                                 2304,
                                 0,
@@ -165,16 +166,19 @@ def pyramid(level, direct=False, byte=False):
                                 1,
                             )
                         )
+                        # Reuse the output tile only after its preceding DMA.
+                        T.dma_wait(0)
                         T.evaluate(T.call_extern("void", "sd_join_panels", output.access_ptr("w"), panels.access_ptr("r")))
                     else:
-                        product(window, 0, x, 2304, acc)
+                        product(window, 0, smooth, 2304, acc)
+                        T.dma_wait(0)
                         for r, j in T.Parallel(64, 256):
                             output[r, j] = T.Cast("float16", T.Cast("float32", acc[r, j]) * affine[0, j] + affine[1, j])
                     if upper:
                         T.dma_copy(output, Y[t * 64 : t * 64 + 64, :])
-                        T.dma_wait(0)
                     else:
                         T.copy(output, tail[t * 64 : t * 64 + 64, :])
+            T.dma_wait(0)
             if not upper:
                 T.sync_grid()
                 for i in T.serial(2):
