@@ -59,7 +59,7 @@ def test_projection_device():
             oq = (0.025, 0) if q else None
             packed, affine = pack_weights(weight, bias, iq, oq)
             inp = np.clip(np.rint(x.astype("f") / iq[0]), 0, 255).astype("uint8") if q else x
-            out, _ = fn(inp, packed, affine, 0, len(x), 0)
+            out, _ = fn(inp, packed, affine, 0, len(x), 0, np.zeros((1, 256), inp.dtype))
             w = weight.reshape(256, -1)
             w = np.rint(w / (abs(w).max(1, keepdims=True) / 127)) if q else w.astype("e")
             ref = np.maximum(0, (inp.astype("f") @ w.astype("f").T) * affine[0] + affine[1])

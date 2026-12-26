@@ -70,4 +70,39 @@ static inline void sd_windows(E *a, const E *image, int start, int rows,
     }
   }
 }
+
+// The first layer has only three channels. Pad its entire 7x7 window to
+// five K tiles. Border elements and the last 13 columns are real zero.
+static inline void sd_rgb(half *a, const half *image, int start, int rows) {
+  for (int i = 0; i < rows; ++i) {
+    int y = (start + i) / 352 * 2 - 3, x = (start + i) % 352 * 2 - 3;
+    half *dst = a + i / 32 * 5120 + i % 32 / 2 * 64 + i % 2;
+    for (int t = 0; t < 5; ++t) {
+      for (int j = 0; j < 32; ++j) {
+        int k = t * 32 + j;
+        int r = y + k / 21, col = x + k % 21 / 3;
+        dst[t * 1024 + j * 2] =
+            k < 147 && unsigned(r) < 256 && unsigned(col) < 704
+                ? image[(r * 704 + col) * 3 + k % 3]
+                : half(0);
+      }
+    }
+  }
+}
+
+// All inputs are finite nonnegative halves after the stem ReLU. Their
+// unsigned bit order agrees with the numeric order.
+static inline void sd_pool(half *out, const half *in, int row) {
+  for (int x = 0; x < 176; ++x) {
+    HVX_Vector best = Q6_V_vzero();
+    for (int r = 2 * row - 1; r <= 2 * row + 1; ++r) {
+      for (int col = 2 * x - 1; col <= 2 * x + 1; ++col) {
+        if (unsigned(r) < 128 && unsigned(col) < 352)
+          best = Q6_Vuh_vmax_VuhVuh(
+              best, tl_hvx_load<true>(in + (r * 352 + col) * 64));
+      }
+    }
+    tl_hvx_store<true>(out + (row * 176 + x) * 64, best);
+  }
+}
 #endif

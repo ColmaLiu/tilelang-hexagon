@@ -45,7 +45,11 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
     oh, ow, _ = layer.shape
     pixels = oh * ow
     bn = min(n, 256)
-    if c % 64 or n % bn or rows % 64 or layer.add:
+    stem = layer.name == "stem"
+    residual = bool(layer.add)
+    upsample = residual and layer.name.startswith("l")
+    extra = pixels // 4 if upsample else pixels if residual else 1
+    if (c % 64 and not stem) or n % bn or rows % 64 or (integer and (stem or residual)):
         raise ValueError(layer)
     x_type, w_type, acc_type = ("uint8", "int8", "int32") if integer else ("float16", "float16", "float32")
     requant = integer and not layer.name.startswith("p")
@@ -62,6 +66,7 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
         start: T.int32,
         count: T.int32,
         zero: T.int32,
+        Skip: T.Tensor((extra, n), y_type),
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
             T.import_source(PACK)
@@ -85,11 +90,14 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
                     if base < start + count:
                         if profile:
                             Times[worker, 0] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
-                        T.evaluate(
-                            T.call_extern(
-                                "void", "sd_windows", raw.access_ptr("w"), X.access_ptr("r"), base, rows, h, w, c, size, stride, zero
+                        if stem:
+                            T.evaluate(T.call_extern("void", "sd_rgb", raw.access_ptr("w"), X.access_ptr("r"), base, rows))
+                        else:
+                            T.evaluate(
+                                T.call_extern(
+                                    "void", "sd_windows", raw.access_ptr("w"), X.access_ptr("r"), base, rows, h, w, c, size, stride, zero
+                                )
                             )
-                        )
                         if profile:
                             Times[worker, 1] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                         T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
@@ -98,7 +106,9 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
                         for i in T.serial(T.min(rows, start + count - base)):
                             for j in T.Parallel(bn):
                                 v = T.Cast("float32", acc[i, j]) * params[0, j] + params[1, j]
-                                z = T.max(v, 0.0) if relu else v
+                                idx = ((base + i) // (2 * ow)) * (ow // 2) + ((base + i) % ow) // 2 if upsample else base + i
+                                merged = v + T.Cast("float32", Skip[idx, panel * bn + j]) if residual else v
+                                z = T.max(merged, 0.0) if relu else merged
                                 if requant:
                                     Y[base + i, panel * bn + j] = T.Cast("uint8", T.min(255.0, T.max(0.0, z + 0.5)))
                                 else:
@@ -109,3 +119,43 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
                     T.sync_grid()
 
     return conv
+
+
+def max_pool(workers=4):
+    @T.prim_func
+    def pool(X: T.Tensor((128, 352, 64), "float16"), Y: T.Tensor((64, 176, 64), "float16")):
+        with T.Kernel(64, num_workers=workers) as row:
+            T.import_source(PACK)
+            T.evaluate(T.call_extern("void", "sd_pool", Y.access_ptr("w"), X.access_ptr("r"), row))
+
+    return pool
+
+
+def image_kernels(arch, integer=False):
+    from .image import image_graph
+
+    kernels = [(max_pool(), [1])]
+    lookup = {"pool": 0}
+    shapes = {}
+    for layer in image_graph():
+        use_int = integer and layer.name != "stem"
+        rows = 128 if arch == "v73" and layer.name == "p2" and not integer else 64
+        signature = (
+            layer.height,
+            layer.width,
+            layer.channels,
+            layer.outputs,
+            layer.size,
+            layer.stride,
+            layer.relu,
+            bool(layer.add),
+            layer.name[0] == "l",
+            layer.name[0] == "p",
+            use_int,
+            rows,
+        )
+        if signature not in shapes:
+            shapes[signature] = len(kernels)
+            kernels.append((convolution(layer, use_int, rows), [3, 4]))
+        lookup[layer.name] = shapes[signature]
+    return kernels, lookup
