@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED
 from .motion_attention import small_attention
+from .motion_modes import mode_weights, predict_modes
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
 from .perception import Layers, stripes
@@ -164,6 +165,37 @@ class Motion(Layers):
         )
         return out
 
+    def trajectories(self, module, name, features, width):
+        if not self.p.fused:
+            mode = self.modes(name == "plan", features)
+            return self.branch(module, name + "_cls", mode, 1), self.branch(module, name + "_reg", mode, width, norm=False)
+        rows = 18 if name == "plan" else 5400
+        logits = Tensor(rows, 1)
+        paths = Tensor(rows, width)
+        inv = np.reciprocal(np.asarray(self.p.params["motion_priors"]["wavelength"]).ravel()[::2])
+        weights, affine = mode_weights(self.p.params, module, name)
+        outputs = []
+        for branch in ("cls", "reg"):
+            layer = f"{name}_{branch}_linear2"
+            outputs.extend([self.packed_weight(module, layer + "_weight", 64), self.p.weight(module, layer + "_bias")])
+        self.call(
+            (predict_modes,),
+            0,
+            logits,
+            paths,
+            features,
+            self.p.weight("motion_priors", name),
+            self.p.constant("inverse_wavelength", inv),
+            self.p.exports["det.classification.5"],
+            self.p.exports["det.prediction.5"],
+            self.p.constant((module, name, "tiles"), weights),
+            self.p.constant((module, name, "affine"), affine),
+            *outputs,
+            rows,
+            width,
+        )
+        return logits, paths
+
     def modes(self, ego, features):
         name = "plan" if ego else "motion"
         count = 18 if ego else 5400
@@ -177,8 +209,7 @@ class Motion(Layers):
             wave,
             self.p.exports["det.classification.5"],
             self.p.exports["det.prediction.5"],
-            k=int(self.p.fused),
-            limit=1800 if self.p.fused else 432,
+            limit=432,
         )
         x = self.norm(enc + "2", self.fc(enc + "0", x, relu=True))
         return self.op("Expand", Tensor(count, 256), self.fc(enc + "3", x), features)
@@ -224,9 +255,9 @@ class Motion(Layers):
         both = self.add(x, pos)
         mod = "head.motion_plan_head.layers.21"
         for i, name in enumerate(("motion", "plan")):
-            mode = self.modes(bool(i), both)
-            self.results[f"joint.{i}.classification.0"] = self.branch(mod, name + "_cls", mode, 1)
-            self.results[f"joint.{i}.prediction.0"] = self.branch(mod, name + "_reg", mode, 24 if not i else 12, norm=False)
+            logits, paths = self.trajectories(mod, name, both, 12 if i else 24)
+            self.results[f"joint.{i}.classification.0"] = logits
+            self.results[f"joint.{i}.prediction.0"] = paths
         status = self.branch(mod, "plan_status", self.op("Last", Tensor(1, 256), both), 10, norm=False)
         self.op("Append", new_status, status, status)
         self.results["joint.1.status.0"] = status

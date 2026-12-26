@@ -61,12 +61,19 @@ static inline void sd_window(float *dst, const float *src, int r, int stride) {
 
 // The priors use 64 frequencies per coordinate. Reduce modulo pi before
 // evaluating paired sine and cosine series on [-pi/2, pi/2].
+template <bool Reciprocal = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_wave(float *out, const float *wave, float z) {
   for (int j = 0; j < 128; j += 64) {
-    auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(tl_hvx_load<true>(wave + j + 32),
-                                              tl_hvx_load<true>(wave + j), -4));
-    auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), tl_hvx_recip_vsf(frequency));
+    HVX_Vector inv;
+    if constexpr (Reciprocal) {
+      inv = tl_hvx_load<true>(wave + j / 2);
+    } else {
+      auto frequency = Q6_V_lo_W(Q6_W_vdeal_VVR(
+          tl_hvx_load<true>(wave + j + 32), tl_hvx_load<true>(wave + j), -4));
+      inv = tl_hvx_recip_vsf(frequency);
+    }
+    auto a = tl_hvx_mul_sf(tl_hvx_splat_f(z), inv);
     auto x = tl_hvx_mul_sf(a, tl_hvx_splat_f(0.3183098861837907f));
     auto bias = tl_hvx_splat_f(0x1.8p23f);
     auto index = Q6_Vw_vsub_VwVw(Q6_Vsf_vadd_VsfVsf(x, bias), bias);
