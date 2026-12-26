@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED
+from .motion_attention import small_attention
 from .motion_ego import ego_kernel, ego_weights
 from .front import front_p5
 from .perception import Layers, stripes
@@ -143,6 +144,26 @@ class Motion(Layers):
         values = self.op("Short", Tensor(901, 512), q, k, v, stats)
         return self.fc(module, self.fc(module, values, "output", skip=query), "after")
 
+    def cross(self, module, norm, x, pos, key, key_pos):
+        if not self.p.fused:
+            return self.norm(norm, self.attend(module, x, pos, key, key_pos))
+        objects = key.rows == 51
+        n = 512 if objects else 256
+        out = Tensor(901, 256)
+        params = []
+        for name in ("q", "k", "v", "output", "value_pre", "after"):
+            if not objects and name in ("value_pre", "after"):
+                # Map attention has no up/down projection.
+                params.extend(params[:2])
+            else:
+                params.extend(
+                    [self.packed_weight(module, name + "_weight", 256 if name == "after" else n), self.p.weight(module, name + "_bias")]
+                )
+        self.call(
+            (small_attention, objects), 0, out, x, pos, key, key_pos, *params, self.p.weight(norm, "gamma"), self.p.weight(norm, "beta")
+        )
+        return out
+
     def modes(self, ego, features):
         name = "plan" if ego else "motion"
         count = 18 if ego else 5400
@@ -191,10 +212,8 @@ class Motion(Layers):
                 return f"head.motion_plan_head.layers.{index * 7 + j}"
 
             x = self.temporal(layer(0), x, pos, hist, hpos, tracks)
-            x = self.attend(layer(1), x, pos, det_key, det_pos)
-            x = self.norm(layer(2), x)
-            x = self.attend(layer(3), x, pos, map_key, map_pos)
-            x = self.norm(layer(4), x)
+            x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
+            x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
             x = self.fused(layer(5), layer(6), x) if self.p.optimized else self.norm(layer(6), self.ffn(layer(5), x))
         self.tag = "modes"
         if self.p.fused:
