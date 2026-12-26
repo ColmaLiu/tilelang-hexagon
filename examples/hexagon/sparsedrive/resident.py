@@ -121,6 +121,7 @@ class Schedule:
     def __init__(self, program):
         self.p = program
         self.calls = []
+        self.ends = []
         self.results = {}
         self.tag = ""
 
@@ -128,7 +129,12 @@ class Schedule:
         self.p.kernels[key] = output
         self.calls.append((self.tag, key, args))
 
+    def split(self):
+        """End one bounded RPC within a resident schedule."""
+        self.ends.append(len(self.calls))
+
     def finish(self):
+        self.split()
         for name, x in self.results.items():
             if x.pool != "work":
                 continue
@@ -141,15 +147,19 @@ class Schedule:
 
 
 class Executor:
-    """Use separate FastRPCs for profiling. Bundle measured groups for replay."""
+    """Bind kernels and device buffers. Allow isolated profiling for tests."""
 
-    def __init__(self, p, schedules, session, process=0, kernel_start=0):
+    def __init__(self, p, schedules, session, process=0, kernel_start=0, image=None):
         self.session = session
         self.process = process
         self.kernels = dict(zip(p.kernels, session.kernels[kernel_start:]))
         self.p = p
         sizes = p.sizes | {"work": max(g.work_size for g in schedules)}
+        if image is not None:
+            del sizes["image"]
         self.buffers = {name: session.buffer(size, processes=[process] if name == "work" else None) for name, size in sizes.items() if size}
+        if image is not None:
+            self.buffers["image"] = image
         self.buffers["constant"].write(p.weights())
         self.buffers["old"].write(bytes(sizes["old"]))
 

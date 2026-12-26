@@ -199,6 +199,7 @@ class Motion(Layers):
             x = self.cross(layer(1), layer(2), x, pos, det_key, det_pos)
             x = self.cross(layer(3), layer(4), x, pos, map_key, map_pos)
             x = self.feed_forward(layer(5), layer(6), x)
+        self.split()
         self.tag = "modes"
         # Only the post-attention ego feature replaces the queued observation.
         self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)

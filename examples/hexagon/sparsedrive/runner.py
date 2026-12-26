@@ -47,10 +47,17 @@ class Runner:
             if pyramid is None:
                 pyramid = call("encoder", b.encode, inputs["img"])
             packed = call("packed", b.pack, pyramid)
-            det = call("det", b.detect, packed, meta)
-            lines = call("map", b.map_lines, packed, meta)
-            joint = call("joint", b.predict, packed, meta, det, lines)
-            decoded = call("decoded", b.decode, meta, det, lines, joint)
+            if hasattr(b, "run_batch"):
+                t = perf_counter_ns()
+                stages.update(b.run_batch(packed, meta))
+                times["batch"] = (perf_counter_ns() - t) * 1e-6
+                times["device"] = b.device_ms
+                decoded = stages["decoded"]
+            else:
+                det = call("det", b.detect, packed, meta)
+                lines = call("map", b.map_lines, packed, meta)
+                joint = call("joint", b.predict, packed, meta, det, lines)
+                decoded = call("decoded", b.decode, meta, det, lines, joint)
             t = perf_counter_ns()
             if check:
                 check(stages, b.state())

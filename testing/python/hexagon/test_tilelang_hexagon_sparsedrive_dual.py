@@ -3,26 +3,69 @@
 import os
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "hexagon"))
-from sparsedrive.dual import DualHeads, paired_groups
+from sparsedrive.device import Heads
+from sparsedrive.resident import Schedule, Tensor
 from sparsedrive.runner import Runner
 from tilelang.hexagon.runtime.session import Session
 
 
-def test_pairing():
-    left = [0.5, 11, 2, 9]
-    right = [12, 0.1, 10, 1, 0.1]
-    pairs, ends = paired_groups(left, right)
-    assert [i for i, _ in pairs if i is not None] == list(range(len(left)))
-    assert [i for _, i in pairs if i is not None] == list(range(len(right)))
-    assert (1, 0) in pairs and (3, 2) in pairs
-    assert ends[-1] == len(pairs)
-    for start, end in zip([0] + ends, ends):
-        assert sum(max(left[i] if i is not None else 0, right[j] if j is not None else 0) for i, j in pairs[start:end]) <= 16
+@pytest.mark.parametrize("dual", [False, True])
+def test_batch(dual):
+    b = Heads.__new__(Heads)
+    b.dual = dual
+    b.encoder = None
+    b.control = None
+    b.reset()
+    session = Mock()
+    session.Independent.side_effect = lambda a, b: (a, b)
+    session.Publish.side_effect = lambda x: x
+    b.ex = Mock(session=session, kernels={"op": 1}, buffers={"outputs": "shared"})
+    b.ex.bind.side_effect = lambda x: x.pool
+    b.map_workspace = Mock()
+    b.map_workspace.at.return_value = "private"
+    b.graphs = {}
+    for name, count in (("det", 6), ("map", 6), ("joint", 2), ("decoded", 1)):
+        g = Schedule(SimpleNamespace(kernels={}))
+        for i in range(count):
+            if i:
+                g.split()
+            for _ in range(2 if name == "det" else 1):
+                g.call("op", 0, Tensor(1, 32), Tensor(1, 32, pool="old"))
+        b.graphs[name] = [g.finish()]
+
+    labels, items = zip(*b.items())
+    det = [(1, 0, ("work", "old"))] * 2
+    if dual:
+        assert labels[:7] == ("perception",) * 6 + ("join",)
+        assert items[:6] == ((det, [(1, 1, ("private", "old"))]),) * 6
+        assert items[6] == "shared"
+    else:
+        assert labels[:12] == ("det",) * 6 + ("map",) * 6
+        assert items[:6] == (det,) * 6
+        assert items[6:12] == (det[:1],) * 6
+    assert labels[-3:] == ("joint", "joint", "decoded")
+
+    b.begin()
+    session.pipeline_batch.return_value = SimpleNamespace(item_ns=[1000000] * len(items), board_wall_ns=25000000)
+    b.submit(b.items())
+    session.pipeline_batch.assert_called_once_with(items, call_limit_ms=40, control=None)
+    assert b.times["joint"] == [1, 1] and b.device_ms == 25
+
+    b.program = SimpleNamespace(image=object())
+    b.pack = lambda _: b.program.image
+    b.prepare = lambda meta: setattr(b, "pending", 1)
+    session.pipeline_batch.side_effect = RuntimeError("incomplete")
+    with pytest.raises(RuntimeError, match="incomplete"):
+        Runner(b).run({}, pyramid=object())
+    assert b.prev is None and b.pending is None and b.length == 0
+    b.ex.advance.assert_not_called()
 
 
 @pytest.mark.skipif(
@@ -36,7 +79,7 @@ def test_dual_device():
     import torch
 
     weights = torch.load(os.environ["TL_SD_PREPARED"], map_location="cpu", mmap=True, weights_only=True)["tilelang_weights"]
-    b = DualHeads(weights, 4)
+    b = Heads(weights, 4)
     with Session(b.program.lower(), processes=2, domains=[3, 4]) as session:
         runner = Runner(b.bind(session))
         for i in (0, 1):
@@ -51,4 +94,5 @@ def test_dual_device():
                         ref = g[key].ravel()
                         val = b.ex.read(b.program.exports[key]).ravel()
                         assert np.linalg.norm(val - ref) < 0.05 * np.linalg.norm(ref)
+                assert len(b.times["perception"]) == 6
                 assert max(b.times["perception"]) < 40

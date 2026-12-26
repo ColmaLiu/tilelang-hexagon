@@ -306,6 +306,7 @@ class Perception(Layers):
 
         for i in range(6):
             if i:
+                self.split()
                 mod = layer("temp_gnn")
                 x = self.attend(mod, x, pos, old_feat, temp_pos) if warm else self.attend(mod, x, pos, cold=True)
             if i or not det:

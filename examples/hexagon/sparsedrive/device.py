@@ -5,7 +5,7 @@ import numpy as np
 from .decode import Decoding, unpack
 from .motion import Motion
 from .perception import Perception
-from .resident import Program, Executor, bundle, metadata
+from .resident import Program, Executor, Tensor, metadata
 
 
 class Heads:
@@ -19,9 +19,25 @@ class Heads:
         self.graphs.update(joint=[Motion(p).build()], decoded=[Decoding(p).build()])
 
     def bind(self, session, *, index=0, encoder=None):
+        p = self.program
+        self.dual = tuple(session.domains) == (3, 4)
+        if len(session.domains) != 1 and not (self.dual and p.workers == 4):
+            raise ValueError("Expected one process or both board cDSPs with four workers each")
         self.encoder = encoder
-        self.ex = Executor(self.program, sum(self.graphs.values(), []), session, kernel_start=index)
-        self.groups = {}
+        self.control = None
+        image = None
+        if encoder is not None:
+            if encoder.session is not session or encoder.dual != self.dual or not encoder.rgb8:
+                raise ValueError("Expected a packed RGB8 encoder on the same processes")
+            image = encoder.arena
+            quant = p.constants["pyramid_quantization"][1] if p.quant else None
+            if image.nbytes != p.image.size or not np.array_equal(encoder.quantization, quant):
+                raise ValueError("Image and heads must agree on the pyramid format and scales")
+            if self.dual:
+                self.control = session.buffer(session.control_bytes(len(encoder.stages(0))))
+        self.ex = Executor(p, sum(self.graphs.values(), []), session, kernel_start=index, image=image)
+        if self.dual:
+            self.map_workspace = session.buffer(max(g.work_size for g in self.graphs["map"]), processes=[1])
         self.reset()
         return self
 
@@ -32,6 +48,7 @@ class Heads:
 
     def begin(self):
         self.times = {}
+        self.device_ms = None
         self.pending = None
 
     def rollback(self):
@@ -46,29 +63,74 @@ class Heads:
     def encode(self, images):
         if self.encoder is None:
             raise ValueError("Provide the shared pyramid or attach the image stage")
-        return self.encoder(images)
+        from .image_stem8 import pack_rgb8
+
+        self.encoder.rgb.write(pack_rgb8(images, self.encoder.q))
+        return self.encoder.arena
 
     def pack(self, image):
-        if isinstance(image, np.ndarray):
-            if image.dtype != np.dtype(self.program.image.dtype) or image.shape != (89760, 256) or not image.flags.c_contiguous:
+        if self.encoder is not None:
+            if image is not self.encoder.arena:
+                raise ValueError("Supply normalized images when the encoder is attached")
+        else:
+            if (
+                not isinstance(image, np.ndarray)
+                or image.dtype != np.dtype(self.program.image.dtype)
+                or image.shape != (89760, 256)
+                or not image.flags.c_contiguous
+            ):
                 raise ValueError("Expected the configured packed feature dtype and shape")
             self.ex.bind(self.program.image).write(image)
-        elif self.encoder is not None and image.nbytes == self.program.image.size:
-            self.ex.buffers["image"] = image
-        else:
-            raise ValueError("Invalid arena")
         return self.program.image
 
-    def stage(self, name):
-        graphs = self.graphs[name]
-        g = graphs[-1 if self.prev else 0]
-        if g not in self.groups:
-            profile = self.ex.run(g)
-            self.groups[g] = bundle(profile)
-        self.times[name] = self.ex.run(g, self.groups[g])
-        return g.results
+    def graph(self, name):
+        return self.graphs[name][-1 if self.prev else 0]
 
-    def detect(self, packed, meta):
+    def groups(self, name):
+        graph = self.graph(name)
+        process = int(self.dual and name == "map")
+
+        def bind(x):
+            if process and isinstance(x, Tensor) and x.pool == "work":
+                return self.map_workspace.at(x.offset, x.size)
+            return self.ex.bind(x)
+
+        start = 0
+        for end in graph.ends:
+            yield [(self.ex.kernels[key], process, tuple(map(bind, args))) for _, key, args in graph.calls[start:end]]
+            start = end
+
+    def items(self):
+        """Use one call per refinement. Both cDSPs see the same input and own disjoint output lines."""
+        session = self.ex.session
+        if self.encoder is not None:
+            for camera in range(3 if self.dual else 6):
+                yield "image", [op for _, op in self.encoder.stages(camera)]
+        if self.dual:
+            for left, right in zip(self.groups("det"), self.groups("map"), strict=True):
+                yield "perception", session.Independent(left, right)
+            yield "join", session.Publish(self.ex.buffers["outputs"])
+        else:
+            for name in ("det", "map"):
+                for group in self.groups(name):
+                    yield name, group
+        for name in ("joint", "decoded"):
+            for group in self.groups(name):
+                yield name, group
+
+    def submit(self, steps):
+        labels, items = zip(*steps)
+        result = self.ex.session.pipeline_batch(items, call_limit_ms=40, control=self.control)
+        self.device_ms = result.board_wall_ns * 1e-6
+        for label, ns in zip(labels, result.item_ns, strict=True):
+            self.times.setdefault(label, []).append(ns * 1e-6)
+
+    def stage(self, name):
+        """Run one downstream stage on fixed inputs for golden comparisons."""
+        self.submit((name, group) for group in self.groups(name))
+        return self.graph(name).results
+
+    def prepare(self, meta):
         p = self.program
         pose, self.pending = metadata(meta, self.prev)
         camera = np.asarray(meta["projection_mat"])
@@ -76,16 +138,20 @@ class Heads:
             raise ValueError("Expected six camera matrices")
         self.ex.bind(p.pose).write(pose)
         self.ex.bind(p.camera).write(np.ascontiguousarray(camera))
-        return self.stage("det")
 
-    def map_lines(self, packed, meta):
-        return self.stage("map")
-
-    def predict(self, packed, meta, det, lines):
-        return self.stage("joint")
+    def run_batch(self, packed, meta):
+        if packed is not self.program.image:
+            raise ValueError("Unexpected image buffer")
+        self.prepare(meta)
+        self.submit(self.items())
+        stages = {name: self.graph(name).results for name in self.graphs}
+        stages["decoded"] = self.unpack(stages["decoded"])
+        return stages
 
     def decode(self, meta, det, lines, joint):
-        result = self.stage("decoded")
+        return self.unpack(self.stage("decoded"))
+
+    def unpack(self, result):
         return unpack({k: self.ex.read(v) for k, v in result.items()}, min(self.length + 1, 4))
 
     def state(self):
