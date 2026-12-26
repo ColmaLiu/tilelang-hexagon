@@ -74,7 +74,9 @@ struct Fiber { void *sp; void (*fn)(void *); void *arg; int rank; bool live; };
 static Fiber fibers[11];
 alignas(2048) static uint8_t stacks[11][1 << 18];
 static int running;
+static void (*on_yield)();
 static void fiber_yield() {
+  if (on_yield) on_yield();
   int from = running, to = from;
   do to = (to + 1) % 11; while (!fibers[to].live);
   if (to == from) return;
@@ -329,6 +331,13 @@ class SimSession(HostSession):
     directory = None
     eager = False
     needed = failing = 0
+    # What plays the device's agent beside the kernels, for a subclass: headers,
+    # code, statements before and after the calls, and its bytes from call to call.
+    agent_headers, agent, agent_starts, agent_ends, agent_state = {}, "", "", "", b""
+
+    def _agent_serves(self, process) -> str:
+        """A statement before a kernel of `process` runs."""
+        return ""
 
     def _free(self, bid, allocation):
         allocation.alive = False
@@ -354,7 +363,8 @@ class SimSession(HostSession):
             ("hmx_gemm_int", HMX_INT),
         ):
             (headers / f"{name}.h").write_text(text)
-        (tmp / "fibers.h").write_text(FIBERS)
+        for name, text in {"fibers.h": FIBERS, **self.agent_headers}.items():
+            (tmp / name).write_text(text)
         used = sorted({kernel.index for gang in calls for kernel, _, _ in gang})
         for k in used:
             name, source = self.sources[k]
@@ -363,15 +373,19 @@ class SimSession(HostSession):
         members, shared = [], set()
         for g, gang in enumerate(calls):
             for r, (kernel, _, args) in enumerate(gang):
-                named = args[: len(kernel.plans) - 3 - (len(gang) == 2)]
-                pointers = [f"({CTYPES[str(p.dtype)]}*)(b{b.id} + {b.offset})" for p, b in zip(kernel.params, named)]
-                scalars = [str(r)] * (len(gang) == 2) + ["pos0", "forced", "first + t"]
-                members.append(f"static void member{g}_{r}(void *) {{ status |= kernel{kernel.index}({', '.join(pointers + scalars)}); }}")
+                # A gang's rank and a pool's first record are ints.
+                fixed = [
+                    str(b) if isinstance(b, int) else f"({CTYPES[str(p.dtype)]}*)(b{b.id} + {b.offset})"
+                    for p, b in zip(kernel.params, args[:-3])
+                ]
+                scalars = ["pos0", "forced", "first + t"]
+                members.append(f"static void member{g}_{r}(void *) {{ status |= kernel{kernel.index}({', '.join(fixed + scalars)}); }}")
             if len(gang) == 2:
                 ids = [{b.id for b in args if isinstance(b, runtime.DeviceBuffer)} for _, _, args in gang]
                 shared |= ids[0] & ids[1]
         runs = []
         for g, gang in enumerate(calls):
+            runs.append(self._agent_serves(gang[0][1]))
             runs += [f"fiber_start({1 + r}, {r}, member{g}_{r}, 0);" for r in range(len(gang))]
             runs.append("while (fibers[1].live || fibers[2].live) fiber_yield();")
             runs.append("if (status || arrived[0] || arrived[1]) return 3;")
@@ -389,8 +403,9 @@ class SimSession(HostSession):
 #include "fibers.h"
 #include <tl_templates/hexagon/common.h>
 #include <tl_templates/hexagon/cooperative.h>
-{nl.join(f'#include "kernel{k}.cc"' for k in used)}
 {nl.join(f"alignas(128) static uint8_t b{i}[{n}];" for i, n in sizes.items())}
+{self.agent}
+{nl.join(f'#include "kernel{k}.cc"' for k in used)}
 static bool is_shared(const char *p) {{
   const uint8_t *q = (const uint8_t*)p;
   return {" || ".join(f"(q >= b{i} && q < b{i} + sizeof b{i})" for i in sorted(shared)) or "false"};
@@ -403,6 +418,7 @@ int main(int argc, char **argv) {{
   if (!in || !out || !fread(head, sizeof head, 1, in)) return 1;
   pos0 = head[0], forced = head[1], first = head[2], needed = head[4], failing = head[5];
   {nl.join(f"if (!fread(b{i}, sizeof b{i}, 1, in)) return 2;" for i in sizes)}
+  {self.agent_starts}
   if (fgetc(in) != EOF) return 2;
   SIM_ACQUIRE_HVX; SIM_SET_HVX_DOUBLE_MODE;
   fibers[0].live = true;
@@ -410,6 +426,7 @@ int main(int argc, char **argv) {{
     {nl.join(runs)}
   }}
   {nl.join(f"fwrite(b{i}, 1, sizeof b{i}, out);" for i in sizes)}
+  {self.agent_ends}
   return fclose(out);
 }}
 """)
@@ -433,12 +450,14 @@ int main(int argc, char **argv) {{
             f.write(struct.pack("6i", pos0, forced, step.first, steps, self.needed, self.failing))
             for i in live:
                 f.write(self.storage[i])
+            f.write(self.agent_state)
         sim = [_tool("hexagon-sim"), "-mv73", "--simulated_returnval", program / "sim", "--", "in.bin", "out.bin"]
         subprocess.run(sim, cwd=program, check=True, timeout=1800)
         with (program / "out.bin").open("rb") as f:
             for i in live:
                 self.storage[i][:] = f.read(len(self.storage[i]))
-            assert not f.read(1)
+            self.agent_state = f.read()
+            assert self.agent or not self.agent_state
 
 
 @pytest.fixture
@@ -513,10 +532,10 @@ def _check_emulation(c, path, tensors):
     assert (tensors[-2 * len(c.attention_layers) - 2] - conv).abs().max() <= HOST_TOL * conv.abs().max()
 
 
-def _prefill_run(path, **options) -> tuple:
+def _prefill_run(path, then=None, **options) -> tuple:
     """The prompt in two parts, the second from a position within a block:
     batches of 128, 40 and 3 rows. The states, the last batch's residual
-    and the greedy tokens that follow."""
+    and the greedy tokens that follow, then what `then` returns of the Decoder."""
     d = Decoder(path, max_pos=512, max_tokens=320, prefill_rows=ROWS, **options)
     try:
         prompt = _prefill_prompt(d.c)
@@ -535,7 +554,10 @@ def _prefill_run(path, **options) -> tuple:
             counts = words[..., 32 * (1 + 2 * m.top_k) :].reshape(-1, m.experts).sum(0)
             assert counts.sum() == 3 * m.top_k and (counts == 0).any()
         ids, logits = d.run(prompt[-1:], n, 3, 1)
-        return ids, [*tensors, logits]
+        if then is None:
+            return ids, [*tensors, logits]
+        more, others = then(d)
+        return [*ids, *more], [*tensors, logits, *others]
     finally:
         d.close()
 

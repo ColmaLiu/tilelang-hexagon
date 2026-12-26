@@ -33,6 +33,12 @@ layer's FFN groups the batch's rows by expert:
 Data-dependent DMA follows the rules of common/moe.py: every routed index
 is clamped, and every copy loop of a data-dependent count waits inside it.
 
+With ``slots``, the experts are in a record pool, as the staged decode's can
+be, and common/moe_prefill.py says when a slot is in use. A batch can have
+more experts than the pool has slots. The experts run in the order of their
+numbers with a pool too: a store writes whole spans of rows and so into the
+rows of later experts, which then overwrite them.
+
 In a two-cDSP gang (``tensor_parallel``) both members run every layer, each on
 its half of the output columns of every projection and expert, its KV heads
 and its channels' conv state: the weights and state of the tensor-parallel
@@ -75,10 +81,16 @@ from ..common.moe_prefill import (
     combine_rows,
     count_routes,
     expert_down,
+    expert_slot,
     gather,
     in_order_sum,
+    pool_state,
+    prefetch_experts,
+    release_expert,
+    request_experts,
     route_table,
     routing_state,
+    wait_expert,
 )
 from ..common.profile_prefill import (
     BARRIER,
@@ -108,6 +120,8 @@ BUFFER_ARGS = (*stage.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_
 # kernel's profile comes before the control page.
 SHARED = ("batch_x", "hid", "codes", "hidden", "routes")
 GANG_ARGS = (*BUFFER_ARGS[:-1], "hidden", "routes", "tokens", "control")
+# With a pool of experts, whose first record of the stage's follows, before pos0.
+POOL_ARGS = (*BUFFER_ARGS, "pool")
 MEMBERS = stage.MEMBERS
 NORM_BYTES = 108  # a norm pass's workspace, a column: 8-row ring, rows, codes and weight (LFM2's quantize)
 SLAB = 512  # rows of a w2 pass, whose fp32 sums each worker holds
@@ -185,7 +199,15 @@ def _route_words(E: int, top_k: int) -> list:
 
 
 def prefill_shapes(
-    c: Config, shapes: dict, layers: range, tb: int, max_pos: int, max_tokens: int, *, tensor_parallel: bool = False
+    c: Config,
+    shapes: dict,
+    layers: range,
+    tb: int,
+    max_pos: int,
+    max_tokens: int,
+    *,
+    tensor_parallel: bool = False,
+    slots: int | None = None,
 ) -> dict:
     """The shape and dtype of each buffer argument of the prefill of stage
     `layers` (BUFFER_ARGS): the decode's (decode_moe_q4.stage_shapes) for the
@@ -204,8 +226,11 @@ def prefill_shapes(
     - hidden [hidden_rows, expert hidden] fp16: the experts' hidden rows, by
       expert;
     - routes [tb / 64, 2 * words] int32: the members' rows' scales and routes
-      (exchange_routes)."""
-    a = stage.stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=tensor_parallel)
+      (exchange_routes).
+
+    With `slots`, the experts' weights are those of a pool's slots, and its
+    control page follows (POOL_ARGS)."""
+    a = stage.stage_shapes(c, shapes, layers, max_pos, max_tokens, tensor_parallel=tensor_parallel, slots=slots)
     if max_pos % KEYS:
         raise ValueError(f"the LFM2-MoE prefill needs a context of whole {KEYS}-position blocks, got {max_pos}")
     plan = schedule(c, shapes, layers, tb)
@@ -228,6 +253,8 @@ def prefill_shapes(
     out["tokens"] = a["tokens"]
     if tensor_parallel:
         out["control"] = a["control"]
+    if slots is not None:
+        out["pool"] = a["pool"]
     for name, arg in out.items():
         if prod(arg[0]) * _BITS[arg[1]] // 8 >= 1 << 31:
             raise ValueError(f"the prefill's {name} takes more than a buffer's 2 GiB")
@@ -420,6 +447,8 @@ def make_prefill(
     adaptive: bool = False,
     profile: bool = False,
     tensor_parallel: bool = False,
+    slots: int | None = None,
+    prefetch: bool = False,
 ):
     """The prefill kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: batch `batch` of the n rows from
@@ -434,10 +463,17 @@ def make_prefill(
     (MOE_COUNTERS), and each expert's rows and cycles.
 
     With `tensor_parallel`, the kernel of both members of the stage's gang,
-    which takes GANG_ARGS and the member's rank before pos0."""
+    which takes GANG_ARGS and the member's rank before pos0.
+
+    With `slots`, the experts are in a record pool of at most that many slots,
+    and the kernel takes POOL_ARGS and the record of its first MoE layer's
+    first expert before pos0. With `prefetch` too, it names all experts of the
+    next MoE layer after each request, before their routes are known."""
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
-    a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens, tensor_parallel=tp)
+    a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens, tensor_parallel=tp, slots=slots)
+    if prefetch and slots is None:
+        raise ValueError("only a pool of experts can prefetch them")
     plan = schedule(c, shapes, layers, tb)
     if adaptive and tb != 1024:
         raise ValueError("an adaptive prefill uses a 1024-row arena")
@@ -527,13 +563,16 @@ def make_prefill(
 
     # `at` is the expert's first row in expert_out. In a gang (bf.tp) also in
     # bf.hid, which then holds every expert's hidden rows.
+    # With a `pool`, `index` does not count: the wait gives the expert's slot.
     @T.macro
-    def gate_expert(bf, rt, W, S, index, at, valid, times, batch, layer):
+    def gate_expert(bf, rt, W, S, index, at, valid, times, batch, layer, pool=None):
         """An expert's `valid` rows from codes, then its hidden rows."""
         if ready(bf, valid > 0):
             gather(bf, rt, at, valid, D, workers)
             settle(bf)
         boundary(bf, times, batch, layer, phase["gather"])
+        if pool is not None and valid > 0:
+            wait_expert(bf, pool)
         if ready(bf, valid > 0):
             for wave in T.serial(T.ceildiv(LFe // B, workers)):
                 col = (wave * workers + bf.worker) * B
@@ -541,7 +580,10 @@ def make_prefill(
                     # 64-row blocks: an expert has 32 rows at
                     # the median, and padding them to 128
                     # computed 2.27 rows for each at 512.
-                    gate_up(bf, W, S, index, col, wave, valid, D, LFe, workers, None, R, at if tp else None, bf.f_col)
+                    gate_up(
+                        bf, W, S, index if pool is None else expert_slot(pool), col, wave,
+                        valid, D, LFe, workers, None, R, at if tp else None, bf.f_col,
+                    )  # fmt: skip
             settle(bf)
         boundary(bf, times, batch, layer, phase["gate/up"])
 
@@ -611,6 +653,8 @@ def make_prefill(
         times: T.Tensor(profile_shape(c, layers, tb, max_tokens, workers, adaptive) if profile else (1, 1, 1, 1), "int64"),
         control: T.Tensor((1024,), "int32"),
         rank: T.int32,
+        pool: T.Tensor(*(a["pool"] if slots is not None else _placeholder("int32"))),
+        first_record: T.int32,
         pos0: T.int32,
         n: T.int32,
         batch: T.int32,
@@ -696,6 +740,7 @@ def make_prefill(
             )
             if Lm:
                 rt = routing_state(tb, E, D, top_k)
+                experts = None if slots is None else pool_state(pool, first_record, E, slots)
                 # The experts' hidden rows, in their own K-slices of w2.
                 ring_e = T.Tensor((2, DOWN_ROWS, Fe), "float16", data=column.data, scope="shared.dyn")
                 codes_e = T.alloc_shared((DOWN_ROWS, fq_e), "uint8") if fq_e != fq_d else bf.down_codes
@@ -846,6 +891,13 @@ def make_prefill(
                     if ready(bf):
                         route_table(rt, valid, w, workers)
                     meet(bf, times, batch, layer, phase["routing table"])
+                    if slots is not None:
+                        experts.order[0] = 0
+                        if w == 0:
+                            request_experts(experts, rt, mi)
+                            # The next batch starts with the first layer again.
+                            if prefetch and T.Or(mi + 1 < Lm, (batch + 1) * batch_rows < n):
+                                prefetch_experts(experts, T.Select(mi + 1 < Lm, mi + 1, 0))
                     # Every worker meets at every barrier, whatever an
                     # expert's count: the grid's control flow must not
                     # depend on data. An expert without rows does nothing.
@@ -856,9 +908,12 @@ def make_prefill(
                         index = clamp(mi * E + e, Lm * E - 1)
                         if profile:
                             bf.start[EXPERT] = bf.start[MARK]
-                        gate_expert(be if tp else bf, rt, e13_w, e13_s, index, at, count, times, batch, layer)
+                        gate_expert(be if tp else bf, rt, e13_w, e13_s, index, at, count, times, batch, layer, experts)
                         if not tp:
-                            down_expert(be, rt, e2_w, e2_s, index, at, count, valid, times, batch, layer)
+                            place = index if slots is None else expert_slot(experts)
+                            down_expert(be, rt, e2_w, e2_s, place, at, count, valid, times, batch, layer)
+                        if slots is not None and count > 0:
+                            release_expert(bf, experts)
                         if profile:
                             times[batch, layer, w, rows_word + e] = T.Cast("int64", count)
                             times[batch, layer, w, cycles_word + e] = bf.start[MARK] - bf.start[EXPERT]
@@ -884,8 +939,9 @@ def make_prefill(
 
     # Only the arguments that this kernel has: the others would change its
     # source and cache key.
-    names = [*GANG_ARGS[:-1], "times", "control", "rank", "pos0", "n", "batch"]
+    names = [*GANG_ARGS[:-1], "times", "control", "rank", "pool", "first_record", "pos0", "n", "batch"]
     unused = (() if profile else ("times",)) + (() if tp else ("hidden", "routes", "control", "rank"))
+    unused += ("pool", "first_record") if slots is None else ()
     if unused:
         params, dropped = [], []
         for name, param in zip(names, prefill_moe.params, strict=True):

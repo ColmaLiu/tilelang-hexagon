@@ -12,6 +12,26 @@ model: the rows of a batch grouped by expert.
 [tb, D] uint8, expert_out [slots, D] fp32 and x [tb, D] fp32, the batch's
 quantized FFN input, the experts' outputs by expert and the residual; its
 workspace (work) and packed rows (aq, sa); and what common/w8a8.py takes.
+
+The experts' weights can be in a record pool (common/moe.py) with fewer slots
+than a batch has experts (``pool_state``). Its kernel runs them one after
+another, all workers on each:
+
+- once the table is complete, worker 0 requests every expert with rows, in
+  the order in which they run (``request_experts``);
+- each worker waits for an expert after a grid barrier that follows the
+  request, and before its first DMA from the weights (``wait_expert``);
+- after the expert's last pass every worker drains its DMA and meets the
+  others. Only DMA reads the weights, and it fetches ahead only within the
+  expert, so nothing reads the slot any more and worker 0 releases it
+  (``release_expert``).
+
+So one slot is enough here. The agent reads as many experts ahead as other
+slots allow. A pool that also serves a decode needs its top_k.
+
+Grid barriers, which are the kernel's resource checkpoints, lie on both sides
+of each wait. A call with many misses waits long in all, but between two
+checkpoints for one expert only.
 """
 
 from types import SimpleNamespace
@@ -272,3 +292,64 @@ def combine_rows(bf, rt, valid, D: int, nw: int, first=None):
         finish(bf, 0, EPILOGUE)
         T.dma_copy(xin[slot, :, :], x[row : row + G, _columns(first, D)])
     wait(bf)
+
+
+def pool_state(control, first, E: int, slots: int) -> SimpleNamespace:
+    """A worker's state of a record pool, in a kernel body: the pool's control
+    buffer, the record of the first expert of the kernel's first MoE layer,
+    the ids of a request, and, for the experts of the request that have run,
+    their count (order) and the last one's slot (got)."""
+    return SimpleNamespace(
+        control=control,
+        first=first,
+        slots=slots,
+        ids=T.alloc_local((E,), "int32"),
+        order=T.alloc_local((1,), "int32"),
+        got=T.alloc_local((1,), "int32"),
+    )
+
+
+@T.macro
+def request_experts(pool, rt, layer):
+    """Ask for the experts of MoE layer `layer` that have rows in the table."""
+    E = int(rt.groups.shape[1])
+    n = T.alloc_local((1,), "int32")
+    n[0] = 0
+    for e in T.serial(E):
+        if rt.offsets[e + 1] > rt.offsets[e]:
+            pool.ids[T.min(n[0], E - 1)] = pool.first + layer * E + e
+            n[0] = n[0] + 1
+    T.evaluate(T.call_extern("int32", "tl_pool_request_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), n[0]))
+
+
+@T.macro
+def prefetch_experts(pool, layer):
+    """Name all experts of MoE layer `layer` as the next ones. The agent looks
+    at them once each expert of the last request has a slot, so they take none
+    from it, and their reads run when no requested one waits."""
+    E = int(pool.ids.shape[0])
+    for e in T.serial(E):
+        pool.ids[e] = pool.first + layer * E + e
+    T.evaluate(T.call_extern("int32", "tl_pool_prefetch_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), E))
+
+
+@T.macro
+def wait_expert(bf, pool):
+    """Wait for the next expert of the request, whose slot is expert_slot."""
+    start(bf, 1)
+    pool.got[0] = T.call_extern("int32", "tl_pool_wait", pool.control.access_ptr("rw"), pool.order[0])
+    finish(bf, 1, WEIGHT_WAIT)
+
+
+def expert_slot(pool):
+    """The slot of the expert that wait_expert waited for, within bounds that
+    DMA lowering can prove. Only an expression after the wait reads it."""
+    return clamp(pool.got[0], pool.slots - 1)
+
+
+@T.macro
+def release_expert(bf, pool):
+    """End the use of the expert that wait_expert returned, by all workers."""
+    if bf.worker == 0:
+        T.evaluate(T.call_extern("int32", "tl_pool_release", pool.control.access_ptr("rw"), pool.order[0]))
+    pool.order[0] = pool.order[0] + 1

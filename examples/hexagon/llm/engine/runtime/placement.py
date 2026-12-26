@@ -160,9 +160,8 @@ def _qwen3_moe_options(*, streamed, overlap, tensor_parallel, prefill_rows, w8a8
         raise ValueError("Qwen3-MoE has no prefill kernel yet: prompts run through forced decode. Remove --w8a8 and --prefill-rows")
 
 
-def _expert_pool_options(c, header, expert_pool, *, streamed, overlap, tensor_parallel, prefill_rows, w8a8):
-    """Reject what a pool of experts cannot do yet. It only serves the
-    resident decode stages, so prompts run through forced decode."""
+def _expert_pool_options(c, header, expert_pool, *, streamed, overlap, tensor_parallel):
+    """Reject what a pool of experts cannot do yet."""
     if not c.is_moe:
         raise ValueError(f"--expert-pool holds the experts of LFM2-MoE and Qwen3-MoE, {c.family} has none")
     if type(expert_pool) is not int or expert_pool <= 0:
@@ -171,10 +170,6 @@ def _expert_pool_options(c, header, expert_pool, *, streamed, overlap, tensor_pa
         raise ValueError("--expert-pool keeps all other weights resident. Remove --streamed and --streamed-kv")
     if tensor_parallel or overlap:
         raise ValueError("--expert-pool splits the layers over processes only. Remove --tensor-parallel and --overlap")
-    if w8a8 or prefill_rows not in ("auto", None):
-        raise ValueError(
-            "--expert-pool has no prefill kernel yet: prompts run through forced decode. Remove --w8a8 and use --prefill-rows auto or none"
-        )
     if "records" not in header:
         raise ValueError(
             "--expert-pool needs a bundle with an expert per record. Pack the checkpoint again with quantize.py --rtn --expert-records"
@@ -232,17 +227,7 @@ def normalize_placement(
         raise ValueError(f"--workers must be a positive integer, got {prefill_workers!r}")
     profile_decode = prof.enabled(profile_decode, tensor_parallel, error="--profile-decode requires --tensor-parallel")
     if expert_pool is not None:
-        _expert_pool_options(
-            c,
-            header,
-            expert_pool,
-            streamed=streamed,
-            overlap=overlap,
-            tensor_parallel=tensor_parallel,
-            prefill_rows=prefill_rows,
-            w8a8=w8a8,
-        )
-        prefill_rows, w8a8 = None, False
+        _expert_pool_options(c, header, expert_pool, streamed=streamed, overlap=overlap, tensor_parallel=tensor_parallel)
     if qwen3 and c.is_moe:
         prefill_rows = _qwen3_moe_options(
             streamed=streamed, overlap=overlap, tensor_parallel=tensor_parallel, prefill_rows=prefill_rows, w8a8=w8a8

@@ -68,12 +68,12 @@ class Decoder:
     Set profile_prefill to record phase cycles.
 
     `expert_pool` bytes hold the experts of LFM2-MoE or Qwen3-MoE, over all
-    processes, and everything else stays resident. The kernels read an expert
-    that is not there from `device_path` when a token needs it. The tokens and
-    logits are those of all experts in memory. The bundle needs its experts in
-    records, and prompts run through forced decode. pool_stats() counts the
-    reads. When one fails, the call raises PoolError and leaves a partly
-    updated context: reset() before the next one."""
+    processes, and everything else stays resident. The kernels, LFM2-MoE's
+    prefill too, read an expert that is not there from `device_path` when a
+    token needs it. The tokens and logits are those of all experts in memory.
+    The bundle needs its experts in records. pool_stats() counts the reads.
+    When one fails, the call raises PoolError and leaves a partly updated
+    context: reset() before the next one."""
 
     w8a8 = False
     qwen3 = False
