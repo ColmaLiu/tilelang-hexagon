@@ -1592,13 +1592,14 @@ def _moe_profile(placement: Placement) -> tuple | None:
 _VTCM_ERRORS = ("simultaneous VTCM arenas", "bytes of VTCM, more than the target's", "A worker's VTCM arena takes")
 
 
-def _lfm2_moe_prefills(c: Config, shapes: dict, stages: list[Stage], max_pos: int, max_tokens: int, placement: Placement, target):
+def _lfm2_moe_prefills(c: Config, header: dict, stages: list[Stage], max_pos: int, max_tokens: int, placement: Placement, target):
     """Lower a prefill kernel for each distinct stage, the adaptive 1024-row
     kernel if the target's VTCM holds it, else 512 rows. Returns the lowered
     kernels and the placement with the rows taken."""
     from tilelang.hexagon.runtime.session import lower_kernels
     from tvm.error import InternalError
 
+    shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
     keys = {}
     for st in stages:
         # The prefill writes no token: the same first stage and layer kinds
@@ -1607,13 +1608,13 @@ def _lfm2_moe_prefills(c: Config, shapes: dict, stages: list[Stage], max_pos: in
         st.prefill_kernel = keys.setdefault(key, len(keys))
     distinct = {}
     for st in stages:
-        distinct.setdefault(st.prefill_kernel, st.layers)
+        distinct.setdefault(st.prefill_kernel, (st.layers, slot_limit(header) if st.first_record is not None else None))
     grid = {"workers": placement.workers, "profile": placement.profile_prefill, "tensor_parallel": placement.tensor_parallel}
     for rows in (1024, 512) if placement.adaptive else (placement.rows,):
         adaptive = placement.adaptive and rows == 1024
         kernels = [
-            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, distinct[i], adaptive=adaptive, **grid), [])
-            for i in range(len(keys))
+            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, layers, adaptive=adaptive, slots=slots, **grid), [])
+            for layers, slots in (distinct[i] for i in range(len(keys)))
         ]
         try:
             return lower_kernels(kernels, target), replace(placement, rows=rows, adaptive=adaptive)
@@ -1646,19 +1647,22 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
             kernels.append((moe.make_decode(c, shapes, max_pos, max_tokens, st.layers, **options), []))
         st.kernel = indices[key]
     lowered = lower_kernels(kernels, target)
-    for i in {st.kernel for st in stages if st.first_record is not None}:
-        # Register one slot. The binding checks the pool's.
-        params = lowered[i][2]
-        for name in EXPERTS:
-            k = moe.POOL_ARGS.index(name)
-            params[k] = replace(params[k], shape=[1, *params[k].shape[1:]])
     if placement.rows:
-        prefills, taken = _lfm2_moe_prefills(c, shapes, stages, max_pos, max_tokens, placement, target)
+        prefills, taken = _lfm2_moe_prefills(c, header, stages, max_pos, max_tokens, placement, target)
         if taken != placement:
             # The same stages, with the smaller batch's scratch.
             plan = _checked_moe_buffers(c, header, max_pos, max_tokens, stages, taken, taken.rows)
             placement = taken
         lowered += prefills
+    pooled = [st for st in stages if st.first_record is not None]
+    takes = {st.kernel: moe.POOL_ARGS for st in pooled}
+    if placement.rows:
+        takes |= {len(kernels) + st.prefill_kernel: moe_prefill.POOL_ARGS for st in pooled}
+    for i, names in takes.items():
+        # Register one slot. The binding checks the pool's.
+        params = lowered[i][2]
+        for k in map(names.index, EXPERTS):
+            params[k] = replace(params[k], shape=[1, *params[k].shape[1:]])
     lowered += lower_kernels([(make_control(max_tokens), [])], target)
     options = {"streamed_budget": plan.streamed_budget} if placement.streamed else {}
     domains = placement.domains
@@ -1673,7 +1677,7 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
         if placement.tensor_parallel:
             _load_halves(session, c, header, stages, bufs, path, device_path)
         _bind_pools(stages, plan, bufs)
-        prefill = (c, shapes, placement.rows, max_pos, max_tokens) if placement.rows else None
+        prefill = (c, header, placement.rows, max_pos, max_tokens) if placement.rows else None
         _bind_lfm2_moe(session, stages, bufs, prefill=prefill, pools=plan.pools)
     except BaseException:
         session.close()
@@ -1683,7 +1687,7 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
 
 def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None, pools=None):
     """Each stage's arguments by name: its own buffer where it has one, else
-    its pair's, else the shared one, and with `prefill` (c, shapes, rows, max_pos,
+    its pair's, else the shared one, and with `prefill` (c, header, rows, max_pos,
     max_tokens), its prefill's, the scratch a view of its process's or, in a
     gang, of the shared one, and the stage's phase profile if the plan has
     one. Each must be its kernel parameter's size exactly, the experts' in a
@@ -1719,17 +1723,21 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
         if st.first_record is not None:
             st.decode.append(st.first_record)
         if prefill:
-            c, shapes, rows, max_pos, max_tokens = prefill
+            c, header, rows, max_pos, max_tokens = prefill
+            shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
             tp = st.rank is not None
-            a = moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens, tensor_parallel=tp)
+            slots = slot_limit(header) if st.first_record is not None else None
+            a = moe_prefill.prefill_shapes(c, shapes, st.layers, rows, max_pos, max_tokens, tensor_parallel=tp, slots=slots)
             shared = moe_prefill.SHARED if tp else ()
             scratch = {k: bufs[k if k in shared else (st.process, k)].at(0, _arg_nbytes(a[k])) for k in {*MOE_SCRATCH, *shared}}
-            names = moe_prefill.GANG_ARGS if tp else moe_prefill.BUFFER_ARGS
+            names = moe_prefill.GANG_ARGS if tp else moe_prefill.BUFFER_ARGS if slots is None else moe_prefill.POOL_ARGS
             if (st.index, "times") in bufs:
-                # After the tokens, before a gang's control page.
+                # After the tokens, before a gang's or a pool's control page.
                 end = names.index("tokens") + 1
                 scratch["times"], names = bufs[st.index, "times"], (*names[:end], "times", *names[end:])
             st.prefill = [scratch[k] if k in scratch else arg(k) for k in names]
             check(st, decodes + st.prefill_kernel, names, st.prefill)
             if tp:
                 st.prefill.append(st.rank)
+            if slots is not None:
+                st.prefill.append(st.first_record)

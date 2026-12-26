@@ -14,6 +14,7 @@ import tilelang.hexagon.runtime.session as runtime
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 from engine.kernels.lfm import decode_moe_q4 as moe  # noqa: E402
+from engine.kernels.lfm import prefill_moe_w8a8 as moe_prefill  # noqa: E402
 from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
 from engine.model.config import Config  # noqa: E402
 from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe  # noqa: E402
@@ -201,6 +202,14 @@ def test_8b_keeps_its_processes_with_a_pool(gb, layers):
     assert max(plan.check()) <= plan.budget and 0 <= gb * 10**9 // 5_849_088 - sum(pool.slots for pool in plan.pools.values()) < len(layers)
     (one,), _ = stages.plan_lfm2_moe(c, header, 4096, 1, 4096, target=V79, expert_pool=10**9)
     assert len(one.layers) == 24
+    # The prefill's scratch counts, and its processes use the same pools.
+    _, resident = stages.plan_lfm2_moe(c, header, 4096, 2, 4096, target=V79, prefill_rows="auto")
+    parts, both = stages.plan_lfm2_moe(c, header, 4096, "auto", 4096, target=V79, prefill_rows="auto", expert_pool=gb * 10**9)
+    assert [len(st.layers) for st in parts] == layers and both.pools == plan.pools and max(both.check()) <= both.budget
+    added = {key: buf.nbytes for key, buf in both.buffers.items() if key not in plan.buffers}
+    assert added == {key: resident.buffers[key].nbytes for key in ("batch_x", (0, "prefill"), (1, "prefill"))}
+    with pytest.raises(ValueError, match="no LFM2-MoE placement fits"):
+        stages.plan_lfm2_moe(c, header, 4096, 1, 4096, target=V79, prefill_rows="auto", expert_pool=4 << 30)
 
 
 def test_pool_sizes(big):
@@ -240,8 +249,6 @@ def test_a_process_can_hold_several_stages(packed):
         ({"streamed_kv": True}, "Remove --streamed"),
         ({"tensor_parallel": True}, "Remove --tensor-parallel"),
         ({"overlap": True}, "Remove --tensor-parallel and --overlap"),
-        ({"w8a8": True}, "no prefill kernel yet"),
-        ({"prefill_rows": 512}, "no prefill kernel yet"),
         ({"expert_pool": 0}, "positive number of bytes"),
         ({"expert_pool": 1.5}, "positive number of bytes"),
         ({"expert_pool": 1}, "room for 0 of the experts"),
@@ -253,6 +260,15 @@ def test_rejected_requests(packed, monkeypatch, options, message):
     monkeypatch.setattr(runtime, "lower_kernels", lambda *_, **__: pytest.fail("lowered a kernel"))
     with pytest.raises(ValueError, match=message):
         Decoder(path, **{"device_path": path, "max_pos": 256, "max_tokens": 64, "expert_pool": 1 << 30, **options})
+
+
+@pytest.mark.parametrize("options", [{"w8a8": True}, {"prefill_rows": 512}])
+def test_qwen3_moe_has_no_prefill_with_a_pool_either(packed, options):
+    c, _, path, _ = packed
+    if not c.is_qwen3:
+        pytest.skip("LFM2-MoE has one")
+    with pytest.raises(ValueError, match="no prefill kernel yet"):
+        Decoder(path, path, 256, 64, expert_pool=1 << 30, **options)
 
 
 def test_rejected_bundles(packed, tmp_path):
@@ -282,7 +298,8 @@ def test_bindings(packed, host_session, processes):
     size = sum(p["nbytes"] for p in header["records"]["pieces"].values())
     d = Decoder(path, path, 256, 64, processes=processes, expert_pool=(len(c.moe_layers) * K + 5) * size)
     try:
-        assert d.prefill_rows is None and not d.w8a8 and len(d.pools) == processes == len(d.stages)
+        assert (d.prefill_rows, d.w8a8) == ((None, False) if c.is_qwen3 else (512, True))
+        assert len(d.pools) == processes == len(d.stages)
         assert sum(pool.slots for pool in d.pools) <= len(c.moe_layers) * K + 5
         args = qwen.kernel_args(c, True).buffers if c.is_qwen3 else moe.POOL_ARGS
         for st, pool in zip(d.stages, sorted(d.pools, key=lambda pool: pool.process), strict=True):
@@ -291,11 +308,18 @@ def test_bindings(packed, host_session, processes):
             assert named["pool"].id == pool.control.id and named["pool"].offset == 0
             assert st.decode[len(args) :] == ([len(st.layers), 0] if c.is_qwen3 else [0])
             assert pool.records == sum(map(c.is_moe_layer, st.layers)) * E and pool.path == path
+            if d.prefill_rows:
+                same = dict(zip(moe_prefill.POOL_ARGS, st.prefill))
+                assert all(same[name] is named[name] for name in (*EXPERTS, "pool", "kv_k", "conv_state"))
+                assert st.prefill[len(moe_prefill.POOL_ARGS) :] == [0]
         assert d.pool_stats() == (0,) * 6
     finally:
         d.close()
     d = Decoder(path, path, 256, 64, prefill_rows=None)
     assert d.pools == [] and d.pool_stats() is None
+    d.close()
+    d = Decoder(path, path, 256, 64, prefill_rows=None, expert_pool=1 << 30)
+    assert d.pools and d.prefill_rows is None and not any(st.prefill for st in d.stages)
     d.close()
 
 

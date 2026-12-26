@@ -19,7 +19,7 @@ static int sim_clean(qurt_addr_t, qurt_size_t bytes, qurt_mem_cache_op_t,
 #define HAP_perf_get_qtimer_count sim_time
 #define qurt_sleep sim_sleep
 #define qurt_mem_cache_clean sim_clean
-#include <tl_templates/hexagon/pool.h>
+#include <tl_templates/hexagon/pool_scan.h>
 
 static uint8_t buffer[1024];
 uint8_t *tl_pool_address(int fd) { return buffer + fd; }
@@ -105,6 +105,23 @@ int main() {
   CHECK(tl_pool_prefetch(control, ids, 5) == 1); // not seen yet
   agent_step();
   CHECK(tl_pool_prefetch(control, ids, 5) == 0 && hinted == 1);
+  agent_step();
+
+  // A scan leaves its ticket in the word that the last one did not use.
+  uint32_t *marks = at(TL_POOL_SCAN), *hints = at(TL_POOL_HINT_SCAN);
+  for (int i = 0; i < 2; ++i) {
+    CHECK(tl_pool_request_scan(control, ids, 2) == 0);
+    CHECK(tl_gang::load(marks + ((asked + 1) & 1)) == asked + 1);
+    CHECK(tl_pool_wait(control, 1) == ids[1] % SLOTS);
+  }
+  CHECK(tl_gang::load(marks + ((asked - 1) & 1)) == asked - 1);
+  CHECK(tl_pool_request(control, ids, 2) == 0);
+  CHECK(tl_pool_wait(control, 1) == ids[1] % SLOTS);
+  CHECK(tl_gang::load(marks + (asked & 1)) == asked - 2);
+  CHECK(tl_pool_prefetch_scan(control, ids, 5) == 0);
+  CHECK(tl_gang::load(hints + ((hinted + 1) & 1)) == hinted + 1);
+  CHECK(tl_pool_prefetch_scan(control, ids, 5) == 1); // not seen yet
+  CHECK(tl_gang::load(hints + (hinted & 1)) == 0);
   agent_step();
 
   // No answer. The wait ends, and so do all others at once.

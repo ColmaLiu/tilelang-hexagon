@@ -41,6 +41,9 @@ _TIMER_HZ = 19.2e6
 READERS = 4
 HINT_READERS = 2  # at most, so that a request always finds a free one
 MIN_PART = 512 << 10
+# The reads of a scan that may replace records at a time, enough to keep the
+# readers busy.
+SCAN_READS = 2 * READERS
 
 
 class PoolStats(NamedTuple):
@@ -56,7 +59,12 @@ class PoolStats(NamedTuple):
 
 def used_by(sources) -> bool:
     """Whether a kernel's source calls the pool's helpers."""
-    return any(re.search(r"\btl_pool_(request|wait|release|prefetch)\b", source) for source in sources)
+    return any(re.search(r"\btl_pool_(request|wait|release|prefetch)(_scan)?\b", source) for source in sources)
+
+
+def scanned_by(sources) -> bool:
+    """Whether a kernel's source has a request or a hint that is a scan."""
+    return any(re.search(r"\btl_pool_(request|prefetch)_scan\b", source) for source in sources)
 
 
 # Every FastRPC call that runs kernels passes through these, one per process.
@@ -98,9 +106,10 @@ def _template(name: str) -> str:
         return f.read()
 
 
-def agent_source(iface: str, *, dynamic: int, recycle: int) -> str:
+def agent_source(iface: str, *, dynamic: int, recycle: int, scans: bool = False) -> str:
     """The agent's part, for after its event service. ``dynamic`` and
-    ``recycle`` are the flags of a grouped call."""
+    ``recycle`` are the flags of a grouped call. ``scans`` adds the policy for
+    ``pool_scan.h``."""
     constants = {
         "TL_POOL_STATUS_BASE": fastrpc.KERNEL_STATUS_BASE,
         "TL_POOL_STATUS": STATUS,
@@ -111,6 +120,8 @@ def agent_source(iface: str, *, dynamic: int, recycle: int) -> str:
         "TL_POOL_MIN_PART": f"{MIN_PART}u",
         "TL_POOL_DYNAMIC": dynamic,
         "TL_POOL_RECYCLE": recycle,
+        "TL_POOL_SCANS": int(scans),
+        "TL_POOL_SCAN_READS": SCAN_READS,
         "TL_OP_POOL": OP_POOL,
         "TL_OP_POOL_FREE": OP_FREE,
         "TL_OP_POOL_CLEAR": OP_CLEAR,
@@ -124,6 +135,7 @@ def agent_source(iface: str, *, dynamic: int, recycle: int) -> str:
             *(f"#define {name} {value}\n" for name, value in constants.items()),
             declarations,
             _template("pool_protocol.h"),
+            _template("pool_scan_protocol.h"),
             _template("host/pool_service.h"),
             _CALLS.replace("TL_IFACE", iface),
         ]

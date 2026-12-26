@@ -212,16 +212,30 @@ in a loop, takes half a minute and one minute.
 ### Experts in a pool
 
 `--expert-pool GB` keeps only that many GB of experts in memory, over all
-processes, and reads the others from the bundle on the device when a token
-needs them. The tokens are those of a run with every expert resident. It
+processes, and reads the others from the bundle on the device when a prompt
+or a token needs them. The tokens are those of a run with every expert resident. It
 needs a bundle that stores each expert as one record:
 
     python quantize.py --model "$MODEL" --rtn --expert-records --out lfm2-8b-a1b-records.bundle
 
 Such a bundle also runs without a pool, on every placement. With a pool,
-prompts run through forced decode, a token a step, and `--streamed`,
-`--tensor-parallel`, `--w8a8` and exported packages are rejected.
+`--streamed`, `--tensor-parallel` and exported packages are rejected.
 [Qwen3-MoE](qwen3_moe.md#experts-in-a-pool) describes the option in full.
+
+The prefill and the decode of a process use the same pool. A batch of 512
+prompt tokens can need all 32 experts of a layer. They run one after another,
+in the order of their numbers, and give their slots back, so the pool can be
+smaller than a layer: it needs the four slots of a decoded token. While an
+expert runs, the pool reads the next ones. The KV cache, the conv state and
+the tokens that follow equal those of the prefill with every expert resident.
+
+A prompt goes through nearly all experts once, so it needs almost the whole
+bundle from storage if the pool is small. Its requests are therefore
+[scans](../../../../docs/hexagon_backend.md#record-pools): they leave the
+experts that the decode used, and the first ones of the last prompt, in memory
+for the next one. `bench.py` prints what each `--pp` and `--tg` test read.
+`--prefill-rows none` runs prompts through forced decode instead, a token a
+step, which reads only the experts that each token selects.
 
 LFM2-8B-A1B on an SM8750 phone with two processes, 256 tokens after a
 21-token prompt. The first row's pool holds every expert, already read, so

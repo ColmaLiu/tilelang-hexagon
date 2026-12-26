@@ -92,8 +92,8 @@ def add_placement_arguments(parser, *, scoring=False) -> None:
         "--expert-pool",
         type=_gigabytes,
         metavar="GB",
-        help="LFM2-MoE and Qwen3-MoE: memory for the experts of all processes. The others stay in the bundle on the device until a token "
-        "needs them (a bundle with expert records, prompts run through forced decode)",
+        help="LFM2-MoE and Qwen3-MoE: memory for the experts of all processes. The others stay in the bundle on the device until a prompt "
+        "or a token needs them (a bundle with expert records)",
     )
 
 
