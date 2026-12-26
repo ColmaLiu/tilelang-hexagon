@@ -264,7 +264,7 @@ class Perception(Layers):
         r = points.rows
         aggregate = Tensor(r, 256)
         extra = (self.p.quant,) if self.p.quant else ()
-        self.call((self.p.sampler, r), 4, self.p.image, points, logits, self.p.camera, aggregate, 0, r, bias, *extra)
+        self.call((self.p.sampler, r), 4, self.p.image, points, logits, self.p.camera, aggregate, bias, *extra)
         return aggregate
 
     def points(self, module, x, anchor, *, output=None):

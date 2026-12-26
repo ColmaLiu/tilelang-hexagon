@@ -166,7 +166,7 @@ def test_sampling_interface(rows, points):
     g = Perception(p)
     xyz, logits, bias = Tensor(rows, points * 3), Tensor(rows + 6, points * 32), Tensor(1, points * 32)
     out = g.sample(xyz, logits, bias)
-    assert g.calls == [("", (fused_sampler, rows), (p.image, xyz, logits, p.camera, out, 0, rows, bias))]
+    assert g.calls == [("", (fused_sampler, rows), (p.image, xyz, logits, p.camera, out, bias))]
     assert out.rows == rows and out.cols == 256 and out.dtype == "f"
 
 

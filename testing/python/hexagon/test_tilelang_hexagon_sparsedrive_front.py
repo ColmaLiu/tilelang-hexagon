@@ -24,8 +24,9 @@ def test_quantization():
     assert p.image.size == 89760 * 256 and p.quant.size == 32
     graph = Perception(p)
     bias = Tensor(1, 9600)
-    graph.sample(Tensor(100, 900), Tensor(106, 9600), bias)
-    assert graph.calls[-1][-1][-4:] == (0, 100, bias, p.quant)
+    points, logits = Tensor(100, 900), Tensor(106, 9600)
+    output = graph.sample(points, logits, bias)
+    assert graph.calls[-1][-1] == (p.image, points, logits, p.camera, output, bias, p.quant)
 
 
 def test_p5_source():

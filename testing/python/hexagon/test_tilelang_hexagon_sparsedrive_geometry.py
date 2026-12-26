@@ -27,7 +27,7 @@ def test_logits_contract():
     logits = Tensor(106, 9600)
     bias = Tensor(1, 9600)
     out = g.sample(points, logits, bias)
-    assert g.calls == [("", (p.sampler, 100), (p.image, points, logits, p.camera, out, 0, 100, bias, p.quant))]
+    assert g.calls == [("", (p.sampler, 100), (p.image, points, logits, p.camera, out, bias, p.quant))]
 
 
 def test_embedded_source():

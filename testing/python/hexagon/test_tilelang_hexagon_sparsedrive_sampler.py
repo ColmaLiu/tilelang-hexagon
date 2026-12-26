@@ -20,6 +20,7 @@ def test_dma_sampler(rows, workers):
     with pytest.raises(ValueError):
         fused_sampler(rows, 5)
     code = lower_kernels([(fused_sampler(rows, workers), [4])])[0][1]
+    assert len(fused_sampler(rows, workers).params) == 6
     assert "sd_visible(" in code and "sd_partition(" in code
     assert "tl_hexagon_dma_async_submit" in code
     assert "tl_hexagon_dma_async_wait(tl_dma_async, 5)" in code
@@ -56,12 +57,12 @@ def test_sampler_golden_device():
             for a, buf in zip(arrays, args):
                 buf.write(np.ascontiguousarray(a))
             out = session.buffer(expected.nbytes)
-            mid = n // 2 + 1
-            session.run_sequence([Run(fn, (*args[:4], out, start, count, args[4])) for start, count in ((0, mid), (mid, n - mid))])
+            sample = Run(fn, (*args[:4], out, args[4]))
+            session.run_sequence([sample])
             actual = np.frombuffer(out.read(), "f").reshape(expected.shape)
             assert np.linalg.norm(actual - expected) < 0.005 * np.linalg.norm(expected)
             args[3].write(np.zeros_like(projection))
-            session.run_sequence([Run(fn, (*args[:4], out, 0, n, args[4]))])
+            session.run_sequence([sample])
             assert not np.frombuffer(out.read(), "f").any()
             for buf in [*args, out]:
                 buf.free()
@@ -106,6 +107,7 @@ def edge_case(byte):
 def test_byte_contract(rows, workers):
     code = lower_kernels([(fused_byte_sampler(rows, workers), [4])])[0][1]
     assert "sd_expand(" not in code
+    assert len(fused_byte_sampler(rows, workers).params) == 7
     if workers == 4:
         assert "sd_visible<true>" in code and "sd_partition<true, true>" in code
     else:
@@ -152,13 +154,12 @@ def test_sampler_edges_device():
                 b = session.buffer(x.nbytes)
                 b.write(x)
                 params.append(b)
-            args = (*params[:5], 3, 10, *params[5:])
-            session.run_sequence([Run(fn, args)])
+            session.run_sequence([Run(fn, tuple(params))])
             got = np.frombuffer(params[4].read(), "f").reshape(100, 256)
             np.testing.assert_allclose(got[3:13], expected, atol=2.0e-5, rtol=0.002)
             np.testing.assert_array_equal(got[5:11], 0)
-            np.testing.assert_array_equal(got[:3], original[:3])
-            np.testing.assert_array_equal(got[13:], original[13:])
+            np.testing.assert_array_equal(got[:3], 0)
+            np.testing.assert_array_equal(got[13:], 0)
             for buf in params:
                 buf.free()
 
@@ -173,9 +174,10 @@ def test_byte_sampler_channels_device():
     matrix = np.zeros((6, 4, 4), "f")
     matrix[2] = np.diag([704, 256, 1, 1])
     xyz = np.ones((100, 300, 3), "f")
-    xyz[:, :, :2] = 0.5
+    xyz[:, :, :2] = -1
+    xyz[48:52, :, :2] = 0.5
     # The first group ends mid-vector. The others need its carried lanes.
-    xyz[3, :7, 0] = -1
+    xyz[48, :7, 0] = -1
     logits = np.full((106, 4, 300, 8), -100, "f")
     logits[102] = 0
     ref = np.zeros((4, 256), "f")
@@ -190,8 +192,8 @@ def test_byte_sampler_channels_device():
                 # cumulative weights meet at a half step on the byte grid.
                 x, y = width - 1, height - 2
                 dx, dy = 0.5 - 0.001 * width, 1 - 13.5 / 254
-            xyz[row + 3, point, :2] = [(x + dx + 0.5) / width, (y + dy + 0.5) / height]
-            logits[row + 3, level, point, g] = 0
+            xyz[row + 48, point, :2] = [(x + dx + 0.5) / width, (y + dy + 0.5) / height]
+            logits[row + 48, level, point, g] = 0
             index = 2 * 14960 + (0, 11264, 14080, 14784)[level] + y * width + x
             channels = slice(32 * g, 32 * (g + 1))
             for j, v in enumerate((1 - dy, dy)):
@@ -207,18 +209,18 @@ def test_byte_sampler_channels_device():
         for b, x in zip(args, arrays, strict=True):
             b.write(x)
         out = session.buffer(100 * 256 * 4)
-        session.kernels[0](*args[:4], out, 3, 4, *args[4:])
-        got = np.frombuffer(out.read(), "f").reshape(100, 256)[3:7]
+        session.kernels[0](*args[:4], out, *args[4:])
+        got = np.frombuffer(out.read(), "f").reshape(100, 256)[48:52]
         for g in range(8):
             ch = slice(32 * g, 32 * (g + 1))
             np.testing.assert_allclose(got[:, ch], ref[:, ch], atol=1.6 * quant[0, g % 4], rtol=0)
 
         # The first half-camera can be completely empty while the second
         # still contains live points. Their bin links must survive.
-        xyz[3:5, :, 0] = -1
-        xyz[5, :8, 0] = -1
+        xyz[48:50, :, 0] = -1
+        xyz[50, :8, 0] = -1
         args[1].write(xyz)
-        session.kernels[0](*args[:4], out, 3, 4, *args[4:])
-        tail = np.frombuffer(out.read(), "f").reshape(100, 256)[3:7]
+        session.kernels[0](*args[:4], out, *args[4:])
+        tail = np.frombuffer(out.read(), "f").reshape(100, 256)[48:52]
         np.testing.assert_array_equal(tail[:2], 0)
         np.testing.assert_array_equal(tail[2:], got[2:])
