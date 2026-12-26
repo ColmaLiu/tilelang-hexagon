@@ -7,10 +7,7 @@
 // One mutex guards all state. A service thread polls the kernels' lines while a
 // call runs in a process that has a pool, assigns slots and writes the answers.
 // Reader threads fill the slots. All of them block between calls.
-#if TL_POOL_SCANS
-// The parts for scans (pool_scan.h) are here only when a kernel makes one:
-// pool.py keeps or drops what depends on TL_POOL_SCANS.
-#endif
+// TL_POOL_SCANS is 1 when a kernel of the Session makes scans (pool_scan.h).
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/stat.h>

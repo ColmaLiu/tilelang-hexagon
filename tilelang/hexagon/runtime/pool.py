@@ -106,23 +106,6 @@ def _template(name: str) -> str:
         return f.read()
 
 
-def _service(scans: bool) -> str:
-    """The service's source with each ``#if TL_POOL_SCANS`` resolved, so that a
-    Session without scans has none of their code."""
-    lines, keep = [], None
-    for line in _template("host/pool_service.h").splitlines(keepends=True):
-        directive = line.strip()
-        if directive == "#if TL_POOL_SCANS":
-            keep = scans
-        elif keep is not None and directive == "#else":
-            keep = not keep
-        elif keep is not None and directive == "#endif":
-            keep = None
-        elif keep is None or keep:
-            lines.append(line)
-    return "".join(lines)
-
-
 def agent_source(iface: str, *, dynamic: int, recycle: int, scans: bool = False) -> str:
     """The agent's part, for after its event service. ``dynamic`` and
     ``recycle`` are the flags of a grouped call. ``scans`` adds the policy for
@@ -137,7 +120,8 @@ def agent_source(iface: str, *, dynamic: int, recycle: int, scans: bool = False)
         "TL_POOL_MIN_PART": f"{MIN_PART}u",
         "TL_POOL_DYNAMIC": dynamic,
         "TL_POOL_RECYCLE": recycle,
-        **({"TL_POOL_SCAN_READS": SCAN_READS} if scans else {}),
+        "TL_POOL_SCANS": int(scans),
+        "TL_POOL_SCAN_READS": SCAN_READS,
         "TL_OP_POOL": OP_POOL,
         "TL_OP_POOL_FREE": OP_FREE,
         "TL_OP_POOL_CLEAR": OP_CLEAR,
@@ -151,8 +135,8 @@ def agent_source(iface: str, *, dynamic: int, recycle: int, scans: bool = False)
             *(f"#define {name} {value}\n" for name, value in constants.items()),
             declarations,
             _template("pool_protocol.h"),
-            *([_template("pool_scan_protocol.h")] if scans else []),
-            _service(scans),
+            _template("pool_scan_protocol.h"),
+            _template("host/pool_service.h"),
             _CALLS.replace("TL_IFACE", iface),
         ]
     )

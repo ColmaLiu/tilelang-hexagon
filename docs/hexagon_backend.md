@@ -978,7 +978,7 @@ processes with a pool each:
 | | 50 % | 24.6 % | 55.2 % | 94.3 % | 93.7 % |
 | | 75 % | 70.4 % | 79.1 % | 99.1 % | 98.1 % |
 
-An agent whose kernels make no scan has none of this.
+This policy is compiled in only when a kernel makes a scan.
 
 **Failures.** A wait always returns the index of a slot, so kernels need no
 error paths. When a record cannot be read, a wait reaches its time limit or

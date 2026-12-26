@@ -589,16 +589,15 @@ def test_sources_without_a_pool_have_no_trace_of_it():
     plans = fastrpc._plan([KernelParam("int32", [32])], [])
     for source, has in [("int k(int* a) { return tl_poolish(a); }", False), ("int k(int* a) { return tl_pool_wait(a, 0); }", True)]:
         for generate in (session.gen_agent, session.gen_dsp):
-            text = generate("x", [("k", source, plans)]).replace(source, "")
-            assert ("tl_pool_" in text) == has and "TL_POOL_SCAN" not in text and "pool_scan.h" not in text
+            assert ("tl_pool_" in generate("x", [("k", source, plans)]).replace(source, "")) == has
 
 
-def test_only_scans_bring_their_policy():
+@pytest.mark.parametrize("call, scans", [("tl_pool_request", 0), ("tl_pool_request_scan", 1), ("tl_pool_prefetch_scan", 1)])
+def test_only_scans_turn_on_their_policy(call, scans):
     plans = fastrpc._plan([KernelParam("int32", [32])], [])
-    source = "int k(int* a) { return tl_pool_request_scan(a, a, 1) + tl_pool_wait(a, 0); }"
-    agent = session.gen_agent("x", [("k", source, plans)])
-    assert "tl_lru_scanned" in agent and "TL_POOL_HINT_SCAN" in agent and "#if TL_POOL_SCANS" not in agent
-    assert "pool_scan.h" in session.gen_dsp("x", [("k", source, plans)])
+    kernels = [("k", f"int k(int* a) {{ return {call}(a, a, 1) + tl_pool_wait(a, 0); }}", plans)]
+    assert f"#define TL_POOL_SCANS {scans}\n" in session.gen_agent("x", kernels)
+    assert ("tl_templates/hexagon/pool_scan.h" in session.gen_dsp("x", kernels)) == bool(scans)
 
 
 def test_packages_refuse_pools():
