@@ -102,7 +102,7 @@ static inline void sd_pool(half *out, const half *in, int row) {
               best, tl_hvx_load<true>(in + (r * 352 + col) * 64));
       }
     }
-    tl_hvx_store<true>(out + (row * 176 + x) * 64, best);
+    tl_hvx_store<true>(out + x * 64, best);
   }
 }
 #endif

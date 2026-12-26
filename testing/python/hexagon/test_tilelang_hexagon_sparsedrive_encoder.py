@@ -1,5 +1,6 @@
-"""Check scratch liveness and the complete six-view FP16 encoder."""
+"""Check scratch liveness and the complete six-view encoder."""
 
+import json
 import os
 from pathlib import Path
 import sys
@@ -37,10 +38,14 @@ def test_live_features():
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS")),
     reason="requires an authorized device, golden frame NPZ and folded weights",
 )
-def test_encoder_device():
-    kernels, index = image_kernels(os.environ["HEXAGON_DSP_ARCH"])
+@pytest.mark.parametrize("integer", [False, True])
+def test_encoder_device(integer):
+    if integer and not os.getenv("TL_SD_RANGES"):
+        pytest.skip("requires calibration ranges")
+    ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text()) if integer else None
+    kernels, index = image_kernels(os.environ["HEXAGON_DSP_ARCH"], integer, smoothing_only=integer)
     with Session(kernels) as session, np.load(os.environ["TL_SD_GOLDEN"]) as golden:
-        encoder = ImageEncoder(session, index, os.environ["TL_SD_WEIGHTS"])
+        encoder = ImageEncoder(session, index, os.environ["TL_SD_WEIGHTS"], ranges)
         encoder.rgb.write(pack_rgb(golden["input.img"]))
         timings = encoder.run()
         assert all(0 < t < 40 for _, t in timings)
@@ -48,3 +53,25 @@ def test_encoder_device():
         assert {name for name, _, _ in errors} == set(BACKBONE + PYRAMID)
         for name, error, cosine in errors:
             assert error < 0.05 and cosine > 0.999, (name, error, cosine)
+
+
+def test_training_split(tmp_path):
+    from sparsedrive.image_calibrate import TRAIN, training_views
+
+    assert len(TRAIN) == 8 and TRAIN.isdisjoint({"0103", "0916"})
+    with pytest.raises(ValueError, match="48"):
+        list(training_views(tmp_path))
+    (tmp_path / "cal_0103_0.raw").touch()
+    with pytest.raises(ValueError, match="Unexpected"):
+        list(training_views(tmp_path))
+
+
+def test_static_zero_points():
+    from sparsedrive.image_conv import quant_range
+    from sparsedrive.image_calibrate import calibrate
+
+    assert quant_range(-1, 2) == (3 / 255, 85)
+    assert quant_range(0, 3) == (3 / 255, 0)
+    with pytest.raises(ValueError):
+        quant_range(0, 0)
+    assert calibrate(None, []) == {}

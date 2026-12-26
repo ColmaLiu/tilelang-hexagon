@@ -10,6 +10,20 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 PACK = Path(__file__).with_name("image_pack.h").read_text()
 
 
+NARROW = """
+#ifndef TL_SD_COPY64
+#define TL_SD_COPY64
+static inline void sd_copy64(uint8_t *dst, const uint8_t *src, int rows) {
+  for (int i = 0; i < rows / 2; ++i)
+    tl_hvx_storeu(dst + i * 128, tl_hvx_load<true>(src + i * 128));
+  if (rows & 1)
+    tl_hvx_store_bytes(dst + (rows - 1) * 64,
+                       tl_hvx_load<true>(src + (rows - 1) * 64), 64);
+}
+#endif
+"""
+
+
 def quant_range(low, high):
     step = (max(0, high) - min(0, low)) / 255
     if not np.isfinite(step) or step <= 0:
@@ -49,12 +63,13 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
     residual = bool(layer.add)
     upsample = residual and layer.name.startswith("l")
     extra = pixels // 4 if upsample else pixels if residual else 1
-    if (c % 64 and not stem) or n % bn or rows % 64 or (integer and (stem or residual)):
+    if (c % 64 and not stem) or n % bn or rows <= 0 or rows % 64 or (integer and (stem or (residual and bn == 64))):
         raise ValueError(layer)
     x_type, w_type, acc_type = ("uint8", "int8", "int32") if integer else ("float16", "float16", "float32")
     requant = integer and not layer.name.startswith("p")
     y_type = "uint8" if requant else "float16"
     relu = layer.relu
+    imports = PACK + NARROW if requant and bn == 64 else PACK
 
     @T.prim_func
     def conv(
@@ -67,9 +82,10 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
         count: T.int32,
         zero: T.int32,
         Skip: T.Tensor((extra, n), y_type),
+        skip_scale: T.float32,
     ):
         with T.Kernel(workers, num_workers=workers) as worker:
-            T.import_source(PACK)
+            T.import_source(imports)
             b = T.alloc_global((bn, k), w_type, scope="global.vtcm")
             raw = T.alloc_shared((rows * k,), x_type, align=2048)
             a = T.make_tensor_from_addr(T.address_of(raw[0]), (rows, k), x_type, storage_scope="shared.dyn")
@@ -103,16 +119,26 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
                         T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
                         if profile:
                             Times[worker, 2] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
-                        for i in T.serial(T.min(rows, start + count - base)):
-                            for j in T.Parallel(bn):
+                        if requant and bn == 64:
+                            # Two spatial rows fill one HVX byte vector.
+                            codes = T.alloc_shared((rows, 64), "uint8")
+                            for i, j in T.Parallel(rows, 64):
                                 v = T.Cast("float32", acc[i, j]) * params[0, j] + params[1, j]
-                                idx = ((base + i) // (2 * ow)) * (ow // 2) + ((base + i) % ow) // 2 if upsample else base + i
-                                merged = v + T.Cast("float32", Skip[idx, panel * bn + j]) if residual else v
-                                z = T.max(merged, 0.0) if relu else merged
-                                if requant:
-                                    Y[base + i, panel * bn + j] = T.Cast("uint8", T.min(255.0, T.max(0.0, z + 0.5)))
-                                else:
-                                    Y[base + i, panel * bn + j] = T.Cast("float16", z)
+                                codes[i, j] = T.Cast("uint8", T.min(255.0, T.max(0.0, v + 0.5)))
+                            valid = T.min(rows, start + count - base)
+                            T.evaluate(T.call_extern("void", "sd_copy64", T.address_of(Y[base, 0]), codes.access_ptr("r"), valid))
+                        else:
+                            for i in T.serial(T.min(rows, start + count - base)):
+                                for j in T.Parallel(bn):
+                                    v = T.Cast("float32", acc[i, j]) * params[0, j] + params[1, j]
+                                    idx = ((base + i) // (2 * ow)) * (ow // 2) + ((base + i) % ow) // 2 if upsample else base + i
+                                    factor = skip_scale if integer else 1.0
+                                    merged = v + T.Cast("float32", Skip[idx, panel * bn + j]) * factor if residual else v
+                                    z = T.max(merged, 0.0) if relu else merged
+                                    if requant:
+                                        Y[base + i, panel * bn + j] = T.Cast("uint8", T.min(255.0, T.max(0.0, z + 0.5)))
+                                    else:
+                                        Y[base + i, panel * bn + j] = T.Cast("float16", z)
                         if profile:
                             Times[worker, 3] = T.Cast("int64", T.call_extern("uint64", "HAP_perf_get_pcycles"))
                 if n > bn:
@@ -121,24 +147,50 @@ def convolution(layer, integer=False, rows=64, workers=4, profile=False):
     return conv
 
 
-def max_pool(workers=4):
+def max_pool(workers=4, integer=False):
+    dtype = "uint8" if integer else "float16"
+
     @T.prim_func
-    def pool(X: T.Tensor((128, 352, 64), "float16"), Y: T.Tensor((64, 176, 64), "float16")):
+    def pool(X: T.Tensor((128, 352, 64), "float16"), Y: T.Tensor((64, 176, 64), dtype), multiplier: T.float32):
         with T.Kernel(64, num_workers=workers) as row:
             T.import_source(PACK)
-            T.evaluate(T.call_extern("void", "sd_pool", Y.access_ptr("w"), X.access_ptr("r"), row))
+            if integer:
+                tmp = T.alloc_shared((176, 64), "float16")
+                T.evaluate(T.call_extern("void", "sd_pool", tmp.access_ptr("w"), X.access_ptr("r"), row))
+                for i, j in T.Parallel(176, 64):
+                    Y[row, i, j] = T.Cast("uint8", T.min(255.0, T.Cast("float32", tmp[i, j]) * multiplier + 0.5))
+            else:
+                T.evaluate(T.call_extern("void", "sd_pool", T.address_of(Y[row, 0, 0]), X.access_ptr("r"), row))
 
     return pool
 
 
-def image_kernels(arch, integer=False):
+def quantize_level(height, width, workers=4):
+    @T.prim_func
+    def quantize(
+        X: T.Tensor((height, width * 256), "float16"), Y: T.Tensor((height, width * 256), "uint8"), scale: T.float32, zero: T.float32
+    ):
+        with T.Kernel(height, num_workers=workers) as row:
+            for j in T.Parallel(width * 256):
+                y = T.Cast("float32", X[row, j]) * scale + zero + 0.5
+                Y[row, j] = T.Cast("uint8", T.max(0.0, T.min(255.0, y)))
+
+    return quantize
+
+
+def image_kernels(arch, integer=False, *, smoothing_only=False):
     from .image import image_graph
 
-    kernels = [(max_pool(), [1])]
+    if smoothing_only and not integer:
+        raise ValueError("Smoothing in INT8 requires calibration")
+    kernels = [(max_pool(integer=integer and not smoothing_only), [1])]
     lookup = {"pool": 0}
     shapes = {}
     for layer in image_graph():
-        use_int = integer and layer.name != "stem"
+        use_int = integer and layer.name != "stem" and (not smoothing_only or layer.name.startswith("p"))
+        if smoothing_only and use_int:
+            lookup["quant_" + layer.name] = len(kernels)
+            kernels.append((quantize_level(layer.height, layer.width), [1]))
         rows = 128 if arch == "v73" and layer.name == "p2" and not integer else 64
         signature = (
             layer.height,

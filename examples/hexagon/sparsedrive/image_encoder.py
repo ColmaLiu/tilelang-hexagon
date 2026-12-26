@@ -7,7 +7,7 @@ import numpy as np
 
 from tilelang.hexagon.runtime.sequence import Run
 from .image import ARENA_SHAPE, PIXELS, STARTS, image_graph, level_view
-from .image_conv import pack_weights
+from .image_conv import pack_weights, quant_range
 
 BACKBONE = ("c2", "c3", "c4", "c5")
 PYRAMID = ("p2", "p3", "p4", "p5")
@@ -40,16 +40,38 @@ def pack_rgb(images):
 class ImageEncoder:
     """Bind a set of image kernels in a caller-owned Session."""
 
-    def __init__(self, session, index, weights):
+    def __init__(self, session, index, weights, ranges=None):
         self.session = session
         self.layers = list(image_graph())
         self.fn = {name: session.kernels[i] for name, i in index.items()}
         self.params = {}
-        self.weights = session.buffer(sum(l.outputs * (l.k * 2 + 8) for l in self.layers))
+        self.q = {name: quant_range(*limits) for name, limits in (ranges or {}).items()}
+        if ranges is not None and (
+            set(self.q) != {"pool"} | {l.name for l in self.layers if l.name != "stem" and l.name not in PYRAMID} or self.q["pool"][1] != 0
+        ):
+            raise ValueError("Expected calibration for all intermediate activations and a nonnegative pool")
+        self.skip_scale = {}
+        self.smoothing = "quant_p2" in index
+        self.q_input = self.q
+        if self.smoothing:
+            self.q_input = {key: value for key, value in self.q.items() if key.startswith("l")}
+            self.q = {}
+
+        for layer in self.layers:
+            expected = layer.height * layer.width * layer.channels * (1 if layer.source in self.q_input else 2)
+            if self.fn[layer.name].plans[0].nbytes != expected:
+                raise ValueError(f"Kernel precision and activation ranges disagree at {layer.name}")
+        self.weights = session.buffer(sum(l.outputs * (l.k * (1 if l.source in self.q_input else 2) + 8) for l in self.layers))
         pos = 0
         for layer in self.layers:
             with np.load(Path(weights) / f"{layer.name}.npz") as f:
-                data = pack_weights(f["weight"], f["bias"])
+                data = pack_weights(f["weight"], f["bias"], self.q_input.get(layer.source), self.q.get(layer.name))
+            self.skip_scale[layer.name] = 1.0
+            if layer.add in self.q:
+                scale, zero = self.q[layer.add]
+                ratio = scale / self.q[layer.name][0]
+                self.skip_scale[layer.name] = ratio
+                data[1][1] -= np.float32(zero * ratio)
             args = []
             for item in data:
                 part = self.weights.at(pos, item.nbytes)
@@ -57,8 +79,8 @@ class ImageEncoder:
                 pos += item.nbytes
                 args.append(part)
             self.params[layer.name] = tuple(args)
-        self.sizes = {l.name: prod(l.shape) * 2 for l in self.layers}
-        self.sizes.update(pool=64 * 176 * 64 * 2, rgb=256 * 704 * 3 * 2)
+        self.sizes = {l.name: prod(l.shape) * (1 if l.name in self.q else 2) for l in self.layers}
+        self.sizes.update(pool=64 * 176 * 64 * (1 if self.q else 2), rgb=256 * 704 * 3 * 2)
         self.backbone = {name: session.buffer(6 * self.sizes[name]) for name in BACKBONE}
         self.rgb = session.buffer(self.sizes["rgb"] * 6)
         self.arena = session.buffer(prod(ARENA_SHAPE) * 2)
@@ -66,6 +88,8 @@ class ImageEncoder:
             self.layers, {k: v for k, v in self.sizes.items() if k not in (*BACKBONE, *PYRAMID, "rgb")}
         )
         self.scratch = session.buffer(self.scratch_bytes)
+        if self.smoothing:
+            self.codes = session.buffer(64 * 176 * 256)
         self.times = session.buffer(128)
         self.unused = session.buffer(4096)
 
@@ -77,23 +101,29 @@ class ImageEncoder:
         for i, name in enumerate(PYRAMID):
             ptr[name] = self.arena.at((camera * PIXELS + STARTS[i]) * 512, self.sizes[name])
         for l in self.layers:
+            x = ptr[l.source]
+            if self.smoothing and l.name in PYRAMID:
+                scale, zero = self.q_input[l.source]
+                yield l.name, Run(self.fn["quant_" + l.name], (x, self.codes, 1.0 / scale, float(zero)))
+                x = self.codes
             h, w, _ = l.shape
             pixels = h * w
             step = 4096 if l.name == "stem" else pixels
             for start in range(0, pixels, step):
                 args = (
-                    ptr[l.source],
+                    x,
                     *self.params[l.name],
                     ptr[l.name],
                     self.times,
                     start,
                     min(step, pixels - start),
-                    0,
+                    self.q_input.get(l.source, (1, 0))[1],
                     ptr.get(l.add, self.unused),
+                    self.skip_scale[l.name],
                 )
                 yield l.name, Run(self.fn[l.name], args)
             if l.name == "stem":
-                yield "pool", Run(self.fn["pool"], (ptr["stem"], ptr["pool"]))
+                yield "pool", Run(self.fn["pool"], (ptr["stem"], ptr["pool"], 1.0 / self.q.get("pool", (1, 0))[0]))
 
     def run(self, cameras=range(6)):
         ops = [entry for c in cameras for entry in self.camera(c)]
@@ -107,7 +137,12 @@ class ImageEncoder:
             yield name, level_view(arena, i + 2)
         for name in BACKBONE:
             shape = next(l.shape for l in self.layers if l.name == name)
-            yield name, np.frombuffer(self.backbone[name].read(), dtype="<f2").reshape(6, *shape)
+            if name in self.q:
+                scale, zero = self.q[name]
+                codes = np.frombuffer(self.backbone[name].read(), dtype=np.uint8).reshape(6, *shape)
+                yield name, (codes.astype("f") - zero) * scale
+            else:
+                yield name, np.frombuffer(self.backbone[name].read(), dtype="<f2").reshape(6, *shape)
 
 
 def compare_features(encoder, golden):
