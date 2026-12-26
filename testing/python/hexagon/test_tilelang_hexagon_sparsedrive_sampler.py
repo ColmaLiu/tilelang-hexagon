@@ -102,10 +102,14 @@ def edge_case(byte):
     return image, xyz, matrix, quant, expected
 
 
-def test_byte_contract():
-    code = lower_kernels([(fused_byte_sampler(100, 4), [4])])[0][1]
-    assert "sd_expand(" in code and "tl_hexagon_dma_async_submit" in code
-    assert "uint8_t*" in code
+@pytest.mark.parametrize("rows, workers", [(100, 4), (900, 6)])
+def test_byte_contract(rows, workers):
+    code = lower_kernels([(fused_byte_sampler(rows, workers), [4])])[0][1]
+    assert "sd_expand(" not in code
+    assert "sd_partition<true>" in code and "sd_apply<true>" in code
+    assert "Q6_Wuh_vmpyacc_WuhVubRub" in code
+    assert "uint8_t*" in code and "tl_hexagon_dma_async_submit" in code
+    assert code.count("tl_grid_sync(") == 4
 
 
 @pytest.mark.parametrize("factory, rows, workers", [(fused_sampler, 900, 6), (fused_byte_sampler, 100, 4)])
@@ -148,3 +152,54 @@ def test_sampler_edges_device():
             np.testing.assert_array_equal(got[13:], original[13:])
             for buf in params:
                 buf.free()
+
+
+@pytest.mark.skipif(os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1", reason="requires Hexagon")
+def test_byte_sampler_channels_device():
+    """One hot sample per group, across multiple fully visible row boundaries."""
+    workers = 6 if os.getenv("DSP_ARCH") == "v79" else 4
+    rng = np.random.default_rng(231)
+    image = rng.integers(0, 256, (89760, 256), dtype=np.uint8)
+    quant = np.array([[0.5, 0.25, 0.125, 0.0625], [0, 255, 3, 140]], "f")
+    matrix = np.zeros((6, 4, 4), "f")
+    matrix[2] = np.diag([704, 256, 1, 1])
+    xyz = np.ones((100, 300, 3), "f")
+    xyz[:, :, :2] = 0.5
+    # The first group ends mid-vector. The others need its carried lanes.
+    xyz[3, :7, 0] = -1
+    logits = np.full((106, 4, 300, 8), -100, "f")
+    logits[102] = 0
+    ref = np.zeros((4, 256), "f")
+    for row in range(4):
+        for g, point in enumerate((30, 31, 32, 63, 159, 177, 257, 299)):
+            level = g % 4
+            width, height = 176 >> level, 64 >> level
+            x, y = 1 + row, 1 + g % 3
+            dx, dy = (0.25, 0.75) if g < 4 else (0.625, 0.375)
+            if row == 3 and g == 7:
+                # Last scalar point, at the right edge. The two middle
+                # cumulative weights meet at a half step on the byte grid.
+                x, y = width - 1, height - 2
+                dx, dy = 0.5 - 0.001 * width, 1 - 13.5 / 254
+            xyz[row + 3, point, :2] = [(x + dx + 0.5) / width, (y + dy + 0.5) / height]
+            logits[row + 3, level, point, g] = 0
+            index = 2 * 14960 + (0, 11264, 14080, 14784)[level] + y * width + x
+            channels = slice(32 * g, 32 * (g + 1))
+            for j, v in enumerate((1 - dy, dy)):
+                for i, u in enumerate((1 - dx, dx)):
+                    if x + i >= width:
+                        continue
+                    value = image[index + j * width + i, channels].astype("f")
+                    ref[row, channels] += (value - quant[1, level]) * quant[0, level] * u * v
+
+    with Session([(fused_byte_sampler(100, workers), [4])]) as session:
+        arrays = (image, xyz, logits, matrix, np.zeros(9600, "f"), quant)
+        args = [session.buffer(x.nbytes) for x in arrays]
+        for b, x in zip(args, arrays, strict=True):
+            b.write(x)
+        out = session.buffer(100 * 256 * 4)
+        session.kernels[0](*args[:4], out, 3, 4, *args[4:])
+        got = np.frombuffer(out.read(), "f").reshape(100, 256)[3:7]
+        for g in range(8):
+            ch = slice(32 * g, 32 * (g + 1))
+            np.testing.assert_allclose(got[:, ch], ref[:, ch], atol=1.6 * quant[0, g % 4], rtol=0)

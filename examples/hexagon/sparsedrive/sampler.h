@@ -93,7 +93,7 @@ static inline void sd_visible(int32_t *data, const float *xyz,
     guard *= 0x1p-16f;
     // Collect 32 visible points on the stack, then write three vectors to
     // VTCM. The padding loop below also flushes the last partial group.
-    alignas(128) SdVisible line;
+    alignas(128) SdVisible line{};
     auto append = [&](int j, float u, float v) __attribute__((always_inline)) {
       line.u[valid % 32] = u;
       line.v[valid % 32] = v;
@@ -125,6 +125,48 @@ static inline void sd_visible(int32_t *data, const float *xyz,
     for (; j + 32 <= count * p; j += 32) {
       alignas(128) float tmp[96];
       auto keep = sd_screen(base + j * 3, m, guard, tmp);
+
+      // Whole groups are common for map lines. The visibility test has
+      // three outcomes, so even a full mask can contain uncertain lanes.
+      // Keep the scalar check for those and for every partial group.
+      if (p == 300 && keep == 0xffffffffu) {
+        const auto *vec = reinterpret_cast<HVX_Vector *>(tmp);
+        auto margin =
+            Q6_Vsf_vmin_VsfVsf(vec[0], Q6_Vsf_vmin_VsfVsf(vec[1], vec[2]));
+        auto inside = Q6_Q_vcmp_gt_VsfVsf(margin, Q6_V_vzero());
+        auto below = Q6_Q_vcmp_gt_VsfVsf(tl_hvx_splat_f(1),
+                                         Q6_Vsf_vmax_VsfVsf(vec[1], vec[2]));
+        if (!Q6_R_vextract_VR(
+                Q6_Vw_prefixsum_Q(Q6_Q_not_Q(Q6_Q_and_QQ(inside, below))),
+                124)) {
+          alignas(128) static constexpr int lane[32] = {
+              0,  11, 22, 1,  12, 23, 2,  13, 24, 3,  14, 25, 4,  15, 26, 5,
+              16, 27, 6,  17, 28, 7,  18, 29, 8,  19, 30, 9,  20, 31, 10, 21};
+          auto index = Q6_Vw_vadd_VwVw(
+              *reinterpret_cast<const HVX_Vector *>(lane), Q6_V_vsplat_R(j));
+          // floor(i / 300) for 0 <= i < 30000.
+          auto row =
+              Q6_Vuw_vlsr_VuwR(Q6_Vuw_vmpye_VuhRuh(index, 55925u * 65537u), 24);
+          auto code = Q6_V_vor_VV(index, Q6_Vw_vasl_VwR(row, 16));
+          // Fill the previous partial record and keep the excess for
+          // the next one. The number of pending lanes stays the same.
+          auto tail = reinterpret_cast<HVX_Vector *>(&line);
+          auto dst = reinterpret_cast<HVX_Vector *>(hits + valid / 32);
+          int cut = (valid % 32) * 4;
+          auto prefix = Q6_Q_vsetq_R(cut);
+          auto push = [&](int n, HVX_Vector val)
+                          __attribute__((always_inline)) {
+                            auto z = Q6_V_vror_VR(val, -cut);
+                            dst[n] = Q6_V_vmux_QVV(prefix, tail[n], z);
+                            tail[n] = z;
+                          };
+          push(0, vec[1]);
+          push(1, vec[2]);
+          push(2, code);
+          valid += 32;
+          continue;
+        }
+      }
       while (keep) {
         int i = __builtin_ctz(keep);
         keep &= keep - 1;
@@ -193,13 +235,15 @@ static inline void sd_assign(int32_t *jobs, const int32_t *points, int n,
 
 struct alignas(16) SdSample {
   uint16_t prev, pixel, point, row;
+  // Four halves, or four byte weights followed by a duplicated half scale.
   uint16_t coeff[4];
 };
 static_assert(sizeof(SdSample) == 16);
 
+template <bool Byte = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
-             int level, int offset, int block) {
+             int level, int offset, int block, const float *quant) {
   const int offsets[] = {0, 11264, 14080, 14784};
   const int h = 64 >> level, w = 176 >> level;
   const int nx = w / 11;
@@ -232,8 +276,38 @@ sd_partition(int32_t *jobs, void *scratch, const int32_t *data, int cam,
     };
     auto l = tent(dx), r = tent(tl_hvx_sub_sf(one, dx)), t = tent(dy),
          b = tent(tl_hvx_sub_sf(one, dy));
-    auto top = Q6_Vhf_vcvt_VsfVsf(tl_hvx_mul_sf(l, t), tl_hvx_mul_sf(r, t));
-    auto bot = Q6_Vhf_vcvt_VsfVsf(tl_hvx_mul_sf(l, b), tl_hvx_mul_sf(r, b));
+    HVX_Vector top, bot;
+    if constexpr (Byte) {
+      // Separate the zero padding from the interpolation. At an edge
+      // the surviving axis has just one nonzero tent. Clamping gives
+      // its full weight and total restores the original attenuation.
+      auto total = tl_hvx_mul_sf(tl_hvx_add_sf(l, r), tl_hvx_add_sf(t, b));
+      // Round cumulative weights, then take differences. Near a tie the
+      // Qfloat product can move an endpoint past the middle weight by
+      // one unit. Keep them ordered so no byte wraps on subtraction.
+      auto factor = tl_hvx_splat_f(254.f);
+      auto fixed = [&](HVX_Vector x) TL_HEXAGON_VECTOR_INLINE {
+        return Q6_Vw_equals_Vsf(tl_hvx_add_sf(tl_hvx_mul_sf(x, factor), half));
+      };
+      auto cx = Q6_Vsf_vmin_VsfVsf(one, Q6_Vsf_vmax_VsfVsf(zero, dx));
+      auto cy = Q6_Vsf_vmin_VsfVsf(one, Q6_Vsf_vmax_VsfVsf(zero, dy));
+      auto i1 = fixed(tl_hvx_sub_sf(one, cy));
+      auto i0 =
+          fixed(tl_hvx_mul_sf(tl_hvx_sub_sf(one, cx), tl_hvx_sub_sf(one, cy)));
+      auto i2 = fixed(tl_hvx_sub_sf(one, tl_hvx_mul_sf(cx, cy)));
+      auto i3 = Q6_V_vsplat_R(254);
+      i0 = Q6_Vw_vmin_VwVw(i0, i1);
+      i2 = Q6_Vw_vmax_VwVw(i2, i1);
+      top = Q6_V_vor_VV(i0, Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(i1, i0), 8));
+      top = Q6_V_vor_VV(top, Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(i2, i1), 16));
+      top = Q6_V_vor_VV(top, Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(i3, i2), 24));
+      auto scaled =
+          tl_hvx_mul_sf(total, tl_hvx_splat_f(quant[level] * (1.f / 127.f)));
+      bot = Q6_Vhf_vcvt_VsfVsf(scaled, scaled);
+    } else {
+      top = Q6_Vhf_vcvt_VsfVsf(tl_hvx_mul_sf(l, t), tl_hvx_mul_sf(r, t));
+      bot = Q6_Vhf_vcvt_VsfVsf(tl_hvx_mul_sf(l, b), tl_hvx_mul_sf(r, b));
+    }
     // 1490/16384 gives floor(x/11) on [0,175].
     auto bx = Q6_Vuw_vlsr_VuwR(Q6_Vw_vmpyi_VwRh(col, 0x05d205d2), 14);
     auto by = Q6_Vuw_vlsr_VuwR(row, 2);
@@ -371,15 +445,19 @@ sd_factors_for_samples(void *dest, const void *memory, void *scratch,
   }
 }
 
+template <bool Byte = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_apply(float *partial, const void *tile, const void *scratch, int entry,
-         int cam, int level, int p, const void *packed) {
+         int cam, int level, int p, const void *packed, const float *quant) {
   auto taps = static_cast<const SdSample *>(scratch);
   // Each 128-byte row holds all 4x8 weights. Duplicate converted
   // half lanes for vlut16. Each pair of groups shares one vector.
   auto lookup = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), Q6_Vh_vsplat_R(0x0200),
                               Q6_Vh_vsplat_R(0x0301));
   lookup = Q6_Vb_vadd_VbVb(lookup, Q6_Vb_vsplat_R(level * 8));
+  HVX_Vector z;
+  if constexpr (Byte)
+    z = Q6_Vh_vsplat_R(int(quant[level + 4]) * 127);
   HVX_Vector out[8];
   int row = -1;
   auto write = [&]() __attribute__((always_inline)) {
@@ -401,7 +479,7 @@ sd_apply(float *partial, const void *tile, const void *scratch, int entry,
     __builtin_memcpy(&a, &u, 8);
     __builtin_memcpy(a.coeff, &v, 8);
     entry = a.prev;
-    auto pix = static_cast<const HVX_Vector *>(tile) + 4 * a.pixel;
+    auto pix = static_cast<const HVX_Vector *>(tile) + (Byte ? 2 : 4) * a.pixel;
     if (row != a.row) {
       if (row >= 0)
         write();
@@ -421,6 +499,14 @@ sd_apply(float *partial, const void *tile, const void *scratch, int entry,
 #else
     auto values = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(query, camera));
 #endif
+    if constexpr (Byte) {
+      auto unit = Q6_Vh_vsplat_R(int(v >> 32));
+#if __HVX_ARCH__ < 79
+      values = Q6_Vhf_vmpy_VhfVhf(values, unit);
+#else
+      values = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(values, unit));
+#endif
+    }
     // Select the even or odd point, then repeat for both table halves.
     values = Q6_V_vror_VR(values, 2 * (j & 1));
     values = Q6_Vh_vshuffe_VhVh(values, values);
@@ -429,34 +515,72 @@ sd_apply(float *partial, const void *tile, const void *scratch, int entry,
         Q6_Vb_vadd_VbVb(lookup, Q6_Vb_vsplat_R(4)), values, level >> 1);
     HVX_Vector scale[] = {Q6_V_lo_W(a01), Q6_V_hi_W(a01), Q6_V_lo_W(a23),
                           Q6_V_hi_W(a23)};
-    auto coeff = a.coeff;
-    auto c0 = Q6_Vh_vsplat_R(coeff[0]), c1 = Q6_Vh_vsplat_R(coeff[1]);
-    auto c2 = Q6_Vh_vsplat_R(coeff[2]), c3 = Q6_Vh_vsplat_R(coeff[3]);
+    if constexpr (Byte) {
+      // Two vectors cover 256 channels. Accumulate in unsigned
+      // halfwords (at most 254 * 255), then halve before subtracting
+      // the zero point so the signed result fits for every code.
+      unsigned c0 = uint8_t(v) * 0x01010101u,
+               c1 = uint8_t(v >> 8) * 0x01010101u;
+      unsigned c2 = uint8_t(v >> 16) * 0x01010101u,
+               c3 = uint8_t(v >> 24) * 0x01010101u;
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 4; k++) {
+      for (int i = 0; i < 2; i++) {
+        auto sum = Q6_Wuh_vmpy_VubRub(pix[i], c0);
+        sum = Q6_Wuh_vmpyacc_WuhVubRub(sum, pix[2 + i], c1);
+        sum = Q6_Wuh_vmpyacc_WuhVubRub(sum, pix[24 + i], c2);
+        sum = Q6_Wuh_vmpyacc_WuhVubRub(sum, pix[26 + i], c3);
+        // Byte multiplies separate even and odd channels.
+        auto ordered = Q6_W_vshuff_VVR(Q6_V_hi_W(sum), Q6_V_lo_W(sum), -2);
+        auto update = [&](HVX_Vector a, int k) TL_HEXAGON_VECTOR_INLINE {
+          auto x = Q6_Vuh_vavg_VuhVuh_rnd(a, Q6_V_vzero());
+          auto y = Q6_Vhf_equals_Vh(Q6_Vh_vsub_VhVh(x, z));
 #if __HVX_ARCH__ < 79
-      auto top = Q6_Vhf_vmpyacc_VhfVhfVhf(Q6_Vhf_vmpy_VhfVhf(pix[k], c0),
-                                          pix[4 + k], c1);
-      auto bot = Q6_Vhf_vmpyacc_VhfVhfVhf(Q6_Vhf_vmpy_VhfVhf(pix[48 + k], c2),
-                                          pix[52 + k], c3);
-      auto acc = Q6_W_vcombine_VV(out[k * 2 + 1], out[k * 2]);
-      auto add =
-          Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_Vhf_vadd_VhfVhf(top, bot), scale[k]);
-      out[k * 2] = Q6_V_lo_W(add);
-      out[k * 2 + 1] = Q6_V_hi_W(add);
+          auto acc = Q6_W_vcombine_VV(out[k * 2 + 1], out[k * 2]);
+          auto add = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, y, scale[k]);
+          out[k * 2] = Q6_V_lo_W(add);
+          out[k * 2 + 1] = Q6_V_hi_W(add);
 #else
-      auto top = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(pix[k], c0),
-                                          Q6_Vqf16_vmpy_VhfVhf(pix[4 + k], c1));
-      auto bot =
-          Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(pix[48 + k], c2),
-                                   Q6_Vqf16_vmpy_VhfVhf(pix[52 + k], c3));
-      auto v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(top, bot));
-      auto term = Q6_Wqf32_vmpy_VhfVhf(v, scale[k]);
-      out[k * 2] = Q6_Vsf_equals_Vqf32(
-          Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(term), out[k * 2]));
-      out[k * 2 + 1] = Q6_Vsf_equals_Vqf32(
-          Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(term), out[k * 2 + 1]));
+          auto term = Q6_Wqf32_vmpy_VhfVhf(y, scale[k]);
+          out[k * 2] = Q6_Vsf_equals_Vqf32(
+              Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(term), out[k * 2]));
+          out[k * 2 + 1] = Q6_Vsf_equals_Vqf32(
+              Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(term), out[k * 2 + 1]));
 #endif
+        };
+        update(Q6_V_lo_W(ordered), 2 * i);
+        update(Q6_V_hi_W(ordered), 2 * i + 1);
+      }
+    } else {
+      auto coeff = a.coeff;
+      auto c0 = Q6_Vh_vsplat_R(coeff[0]), c1 = Q6_Vh_vsplat_R(coeff[1]);
+      auto c2 = Q6_Vh_vsplat_R(coeff[2]), c3 = Q6_Vh_vsplat_R(coeff[3]);
+#pragma clang loop unroll(full)
+      for (int k = 0; k < 4; k++) {
+#if __HVX_ARCH__ < 79
+        auto top = Q6_Vhf_vmpyacc_VhfVhfVhf(Q6_Vhf_vmpy_VhfVhf(pix[k], c0),
+                                            pix[4 + k], c1);
+        auto bot = Q6_Vhf_vmpyacc_VhfVhfVhf(Q6_Vhf_vmpy_VhfVhf(pix[48 + k], c2),
+                                            pix[52 + k], c3);
+        auto acc = Q6_W_vcombine_VV(out[k * 2 + 1], out[k * 2]);
+        auto add = Q6_Wsf_vmpyacc_WsfVhfVhf(acc, Q6_Vhf_vadd_VhfVhf(top, bot),
+                                            scale[k]);
+        out[k * 2] = Q6_V_lo_W(add);
+        out[k * 2 + 1] = Q6_V_hi_W(add);
+#else
+        auto top =
+            Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(pix[k], c0),
+                                     Q6_Vqf16_vmpy_VhfVhf(pix[4 + k], c1));
+        auto bot =
+            Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vmpy_VhfVhf(pix[48 + k], c2),
+                                     Q6_Vqf16_vmpy_VhfVhf(pix[52 + k], c3));
+        auto v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(top, bot));
+        auto term = Q6_Wqf32_vmpy_VhfVhf(v, scale[k]);
+        out[k * 2] = Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(term), out[k * 2]));
+        out[k * 2 + 1] = Q6_Vsf_equals_Vqf32(
+            Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(term), out[k * 2 + 1]));
+#endif
+      }
     }
   }
   if (row >= 0)
@@ -491,23 +615,4 @@ sd_combine(float *output, const float *part, int first, int count, int rows,
   }
 }
 
-TL_HEXAGON_IEEE_ARITHMETIC static inline void
-sd_expand(void *out, const void *in, const float *quant, int level) {
-  auto dst = static_cast<HVX_Vector *>(out);
-  auto src = static_cast<const HVX_Vector *>(in);
-  auto z = Q6_Vh_vsplat_R(int(quant[level + 4]));
-  auto scale = tl_hvx_splat_hf(quant[level]);
-  for (int k = 0; k < 120; k++) {
-    HVX_VectorPair pair = Q6_Wuh_vunpack_Vub(src[k]);
-    auto a = Q6_Vhf_equals_Vh(Q6_Vh_vsub_VhVh(Q6_V_lo_W(pair), z));
-    auto b = Q6_Vhf_equals_Vh(Q6_Vh_vsub_VhVh(Q6_V_hi_W(pair), z));
-#if __HVX_ARCH__ < 79
-    dst[2 * k] = Q6_Vhf_vmpy_VhfVhf(a, scale);
-    dst[2 * k + 1] = Q6_Vhf_vmpy_VhfVhf(b, scale);
-#else
-    dst[2 * k] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, scale));
-    dst[2 * k + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b, scale));
-#endif
-  }
-}
 #endif

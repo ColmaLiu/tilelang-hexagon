@@ -15,6 +15,8 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
     Append their FP32 bias after count, before the optional (2,4) array
     of per-level scales and zero points for unsigned byte features.
     The image must be visible in DDR before invoking this kernel.
+    The byte path keeps the four corners in their original format and
+    uses unsigned interpolation coefficients summing to 254.
     """
     if rows not in (900, 100) or workers not in (4, 6):
         raise ValueError("Expected box or line queries on four or six workers")
@@ -30,6 +32,8 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
     # Each vector holds the 32 weights of two points.
     pairs = (rows + 6) * ((p + 1) // 2)
     dtype = "uint8" if byte else "float16"
+    partition = "sd_partition<true>" if byte else "sd_partition"
+    apply = "sd_apply<true>" if byte else "sd_apply"
 
     @T.macro
     def run(image, xyz, weight, proj, out, first, count, quant, bias):
@@ -99,7 +103,7 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                     T.evaluate(
                         T.call_extern(
                             "void",
-                            "sd_partition",
+                            partition,
                             jobs.access_ptr("w"),
                             taps.access_ptr("w"),
                             T.address_of(points[cam, 0]),
@@ -107,6 +111,7 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                             level,
                             part * block,
                             block,
+                            quant.access_ptr("r"),
                         )
                     )
                     # Each 11 x 4 bin owns a 12 x 5 patch including its halo.
@@ -121,47 +126,21 @@ def fused_sampler(rows=900, workers=4, *, byte=False):
                         else:
                             T.dma_wait()
                         if i > 0:
-                            if byte:
-                                expanded = T.alloc_shared((height, width, 256), "float16")
-                                T.evaluate(
-                                    T.call_extern(
-                                        "void",
-                                        "sd_expand",
-                                        expanded.access_ptr("w"),
-                                        T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
-                                        quant.access_ptr("r"),
-                                        level,
-                                    )
+                            T.evaluate(
+                                T.call_extern(
+                                    "void",
+                                    apply,
+                                    T.address_of(partial[worker, 0, 0]),
+                                    T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
+                                    taps.access_ptr("r"),
+                                    jobs[(i - 1) * 2 + 3],
+                                    cam,
+                                    level,
+                                    p,
+                                    packed.access_ptr("r"),
+                                    quant.access_ptr("r"),
                                 )
-                                T.evaluate(
-                                    T.call_extern(
-                                        "void",
-                                        "sd_apply",
-                                        T.address_of(partial[worker, 0, 0]),
-                                        expanded.access_ptr("r"),
-                                        taps.access_ptr("r"),
-                                        jobs[(i - 1) * 2 + 3],
-                                        cam,
-                                        level,
-                                        p,
-                                        packed.access_ptr("r"),
-                                    )
-                                )
-                            else:
-                                T.evaluate(
-                                    T.call_extern(
-                                        "void",
-                                        "sd_apply",
-                                        T.address_of(partial[worker, 0, 0]),
-                                        T.address_of(tile[(i - 1) % 2, 0, 0, 0]),
-                                        taps.access_ptr("r"),
-                                        jobs[(i - 1) * 2 + 3],
-                                        cam,
-                                        level,
-                                        p,
-                                        packed.access_ptr("r"),
-                                    )
-                                )
+                            )
             T.sync_grid()
             T.evaluate(
                 T.call_extern(
