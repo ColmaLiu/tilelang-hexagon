@@ -34,20 +34,33 @@ def test_live_features():
         live.intersection_update(set().union(*(inputs for _, inputs in sequence[i + 1 :])))
 
 
+def test_pipeline_order():
+    from sparsedrive.image_pipeline import bundles
+
+    names = [layer.name for layer in image_graph()]
+    groups = bundles(zip(names, names))
+    assert [op for _, ops in groups for op in ops] == names
+    assert [key for key, _ in groups] == ["stem"] + ["c2"] * 2 + ["c3"] * 2 + ["c4"] * 3 + ["c5"] * 2 + ["fpn"] * 4
+    assert groups[-1][1] == ["l2", "p2"]
+
+
 @pytest.mark.skipif(
     os.getenv("TL_HEXAGON_DEVICE_TEST") != "1" or not all(os.getenv(k) for k in ("TL_SD_GOLDEN", "TL_SD_WEIGHTS")),
     reason="requires an authorized device, golden frame NPZ and folded weights",
 )
 @pytest.mark.parametrize("integer", [False, True])
-def test_encoder_device(integer):
+@pytest.mark.parametrize("fused", [False, True])
+def test_encoder_device(integer, fused):
+    from sparsedrive.image_pipeline import pipeline_frame
+
     if integer and not os.getenv("TL_SD_RANGES"):
         pytest.skip("requires calibration ranges")
     ranges = json.loads(Path(os.environ["TL_SD_RANGES"]).read_text()) if integer else None
-    kernels, index = image_kernels(os.environ["HEXAGON_DSP_ARCH"], integer, smoothing_only=integer)
+    kernels, index = image_kernels(os.environ["HEXAGON_DSP_ARCH"], integer, smoothing_only=integer, fused=fused)
     with Session(kernels) as session, np.load(os.environ["TL_SD_GOLDEN"]) as golden:
         encoder = ImageEncoder(session, index, os.environ["TL_SD_WEIGHTS"], ranges)
         encoder.rgb.write(pack_rgb(golden["input.img"]))
-        timings = encoder.run()
+        timings = pipeline_frame(encoder) if fused else encoder.run()
         assert all(0 < t < 40 for _, t in timings)
         errors = list(compare_features(encoder, golden))
         assert {name for name, _, _ in errors} == set(BACKBONE + PYRAMID)

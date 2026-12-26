@@ -178,15 +178,23 @@ def quantize_level(height, width, workers=4):
     return quantize
 
 
-def image_kernels(arch, integer=False, *, smoothing_only=False):
+def image_kernels(arch, integer=False, *, smoothing_only=False, fused=False):
     from .image import image_graph
 
     if smoothing_only and not integer:
         raise ValueError("Smoothing in INT8 requires calibration")
-    kernels = [(max_pool(integer=integer and not smoothing_only), [1])]
-    lookup = {"pool": 0}
+    if fused:
+        from .fused_stem import fused_stem
+
+        kernels = [(fused_stem(integer and not smoothing_only), [3])]
+        lookup = {"stem": 0}
+    else:
+        kernels = [(max_pool(integer=integer and not smoothing_only), [1])]
+        lookup = {"pool": 0}
     shapes = {}
     for layer in image_graph():
+        if fused and layer.name == "stem":
+            continue
         use_int = integer and layer.name != "stem" and (not smoothing_only or layer.name.startswith("p"))
         if smoothing_only and use_int:
             lookup["quant_" + layer.name] = len(kernels)

@@ -40,7 +40,11 @@ def pack_rgb(images):
 class ImageEncoder:
     """Bind a set of image kernels in a caller-owned Session."""
 
-    def __init__(self, session, index, weights, ranges=None):
+    def __init__(self, session, index, weights, ranges=None, *, dual=False):
+        if dual and tuple(session.domains) != (3, 4):
+            raise ValueError("Dual operation requires cDSP domains 3 and 4")
+        self.dual = dual
+        self.fused = "pool" not in index
         self.session = session
         self.layers = list(image_graph())
         self.fn = {name: session.kernels[i] for name, i in index.items()}
@@ -85,27 +89,33 @@ class ImageEncoder:
         self.rgb = session.buffer(self.sizes["rgb"] * 6)
         self.arena = session.buffer(prod(ARENA_SHAPE) * 2)
         self.offsets, self.scratch_bytes = workspace(
-            self.layers, {k: v for k, v in self.sizes.items() if k not in (*BACKBONE, *PYRAMID, "rgb")}
+            self.layers, {k: v for k, v in self.sizes.items() if k not in (*BACKBONE, *PYRAMID, "rgb") and (not self.fused or k != "stem")}
         )
-        self.scratch = session.buffer(self.scratch_bytes)
+        owners = range(2 if dual else 1)
+        self.scratch = [session.buffer(self.scratch_bytes, processes=[rank]) for rank in owners]
         if self.smoothing:
-            self.codes = session.buffer(64 * 176 * 256)
-        self.times = session.buffer(128)
+            self.codes = [session.buffer(64 * 176 * 256, processes=[rank]) for rank in owners]
+        self.times = [session.buffer(128, processes=[rank]) for rank in owners]
         self.unused = session.buffer(4096)
 
-    def camera(self, camera):
+    def camera(self, camera, rank=0):
         """One camera's operations, with names for agent-side timings."""
-        ptr = {key: self.scratch.at(offset, self.sizes[key]) for key, offset in self.offsets.items()}
+        if not 0 <= camera < 6 or rank != (camera // 3 if self.dual else 0):
+            raise ValueError("Invalid camera assignment")
+        ptr = {key: self.scratch[rank].at(offset, self.sizes[key]) for key, offset in self.offsets.items()}
         for name, buf in {**self.backbone, "rgb": self.rgb}.items():
             ptr[name] = buf.at(camera * self.sizes[name], self.sizes[name])
         for i, name in enumerate(PYRAMID):
             ptr[name] = self.arena.at((camera * PIXELS + STARTS[i]) * 512, self.sizes[name])
         for l in self.layers:
             x = ptr[l.source]
+            if self.fused and l.name == "stem":
+                yield "stem", Run(self.fn["stem"], (x, *self.params["stem"], ptr["pool"], 1.0 / self.q.get("pool", (1, 0))[0]))
+                continue
             if self.smoothing and l.name in PYRAMID:
                 scale, zero = self.q_input[l.source]
-                yield l.name, Run(self.fn["quant_" + l.name], (x, self.codes, 1.0 / scale, float(zero)))
-                x = self.codes
+                yield l.name, Run(self.fn["quant_" + l.name], (x, self.codes[rank], 1.0 / scale, float(zero)))
+                x = self.codes[rank]
             h, w, _ = l.shape
             pixels = h * w
             step = 4096 if l.name == "stem" else pixels
@@ -114,7 +124,7 @@ class ImageEncoder:
                     x,
                     *self.params[l.name],
                     ptr[l.name],
-                    self.times,
+                    self.times[rank],
                     start,
                     min(step, pixels - start),
                     self.q_input.get(l.source, (1, 0))[1],
@@ -126,6 +136,8 @@ class ImageEncoder:
                 yield "pool", Run(self.fn["pool"], (ptr["stem"], ptr["pool"], 1.0 / self.q.get("pool", (1, 0))[0]))
 
     def run(self, cameras=range(6)):
+        if self.dual:
+            raise ValueError("Use pipeline_frame for two cDSPs")
         ops = [entry for c in cameras for entry in self.camera(c)]
         result = self.session.run_sequence([op for _, op in ops])
         return [(ops[t.operation_index][0], t.arm_call_ns * 1e-6) for t in result.runs]
