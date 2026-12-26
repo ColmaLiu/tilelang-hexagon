@@ -88,3 +88,17 @@ def test_static_zero_points():
     with pytest.raises(ValueError):
         quant_range(0, 0)
     assert calibrate(None, []) == {}
+
+
+def test_clip_histogram():
+    from sparsedrive.image_calibrate import clip_histogram
+
+    # A rare large response can otherwise set the scale for a whole layer.
+    counts = np.zeros(4096)
+    counts[:512] = 1e6
+    counts[-1] = 1
+    low, high = clip_histogram(counts, 0.0, 8.0)
+    assert low == 0 and 2 <= high < 3
+    counts[:] = 1.0
+    _, high = clip_histogram(counts, 0.0, 8.0)
+    assert high > 7.9

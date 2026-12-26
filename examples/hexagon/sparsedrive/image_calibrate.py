@@ -66,12 +66,43 @@ def calibrate(weights, views):
     return ranges
 
 
+def clip_histogram(histogram, low, high):
+    """Minimize squared activation error over candidate fractions of the observed range."""
+    from .image_conv import quant_range
+
+    centers = low + (np.arange(len(histogram)) + 0.5) * (high - low) / len(histogram)
+    best_cost = np.inf
+    best = (low, high)
+    for ratio in np.linspace(0.25, 1.0, 121):
+        bounds = low * ratio, high * ratio
+        scale, zero = quant_range(*bounds)
+        codes = np.clip(np.rint(centers / scale) + zero, 0, 255)
+        residual = (codes - zero) * scale - centers
+        cost = np.sum(histogram * residual**2)
+        if cost < best_cost:
+            best_cost = cost
+            best = bounds
+    return best
+
+
+def clipped_ranges(weights, views, ranges):
+    """Second pass on the same training split. Stream one activation at a time."""
+    counts = {name: np.zeros(4096, np.float64) for name in ranges}
+    for rgb in views:
+        for name, values in activations(weights, rgb):
+            counts[name] += torch.histc(values, len(counts[name]), *ranges[name]).numpy()
+    return {name: clip_histogram(hist, *ranges[name]) for name, hist in counts.items()}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("weights", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--clip", action="store_true", help="Use a second training pass to fit histogram clipping ranges")
     args = parser.parse_args()
     torch.set_num_threads(1)
     result = calibrate(args.weights, training_views(args.directory))
+    if args.clip:
+        result = clipped_ranges(args.weights, training_views(args.directory), result)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
