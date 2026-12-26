@@ -128,23 +128,23 @@ class Heads:
         if self.encoder is not None:
             for group in self.image_groups():
                 yield "image", group
-        if self.dual:
-            for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
-                yield "perception", session.Independent(left, right)
-            yield "join", session.Publish(self.ex.buffers["outputs"])
-        else:
+        if not self.dual:
+            # A single process needs no publication between refinements.
             for name in ("det", "map"):
-                for group in self.groups(name):
-                    yield name, group
-        if self.dual:
-            # Row-local motion layers use one private workspace per domain.
-            # Publish the new history before the next frame can match IDs.
-            left, right = (self.calls(g, rank) for rank, g in enumerate(self.joint_parts))
-            yield "joint", session.Independent(left, right)
-            yield "publish", session.Publish(self.ex.completed())
-        else:
-            for group in self.groups("joint"):
-                yield "joint", group
+                rounds = self.groups(name)
+                for first, second, third in zip(rounds, rounds, rounds, strict=True):
+                    yield name, first + second + third
+            yield "joint_decoded", [op for name in ("joint", "decoded") for group in self.groups(name) for op in group]
+            return
+
+        for left, right in zip(self.paired_rounds("det"), self.paired_rounds("map"), strict=True):
+            yield "perception", session.Independent(left, right)
+        yield "join", session.Publish(self.ex.buffers["outputs"])
+        # Row-local motion layers use one private workspace per domain.
+        # Publish the new history before the next frame can match IDs.
+        left, right = (self.calls(g, rank) for rank, g in enumerate(self.joint_parts))
+        yield "joint", session.Independent(left, right)
+        yield "publish", session.Publish(self.ex.completed())
         for group in self.groups("decoded"):
             yield "decoded", group
 

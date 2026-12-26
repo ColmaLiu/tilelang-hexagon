@@ -54,8 +54,10 @@ upstream model in inference mode.
 
 The batched C5 encoder shares filters across three views and submits
 all camera stages in a single item. The batch then runs six detection
-and map refinements, motion, planning and decoding. On the dual board,
-detection and map run independently for two refinements per call.
+and map refinements, motion, planning and decoding. With one cDSP, each
+perception item runs three refinements of one head. The last item combines joint
+prediction and decoding. With two cDSPs, detection and map run
+independently for two refinements per call.
 They publish their outputs before joint prediction. The first cDSP
 handles object rows 0 through 447. The second handles rows 448 through
 899 and the ego vehicle. Both match tracks against the entire previous
@@ -84,6 +86,8 @@ changes outputs, so compare complete sequences with their own feedback.
 
 ## Timing the paired refinements
 
+These measurements cover the earlier dual cDSP schedule. The single
+cDSP schedule uses three rounds per item and needs a separate check.
 The two-round grouping assumes the six-camera rig has at most two
 overlapping views per point. On the SA8650P with four workers per cDSP,
 the longest batch item across 81 mini validation frames was 20.28 ms.

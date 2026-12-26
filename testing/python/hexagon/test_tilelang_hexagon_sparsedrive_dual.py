@@ -46,7 +46,7 @@ def test_batch(dual):
     session.Publish.side_effect = lambda x: x
     b.ex = Mock(session=session, kernels={"op": 1}, buffers={"outputs": "shared"})
     b.ex.completed.return_value = "published"
-    b.ex.bind.side_effect = lambda x: x.pool
+    b.ex.bind.side_effect = lambda x: x.pool if isinstance(x, Tensor) else x
     b.peer_workspace = Mock()
     b.peer_workspace.at.return_value = "private"
     b.graphs = {}
@@ -56,7 +56,10 @@ def test_batch(dual):
             if i:
                 g.split()
             for _ in range(2 if name == "det" else 1):
-                g.call("op", 0, Tensor(1, 32), Tensor(1, 32, pool="old"))
+                args = (Tensor(1, 32), Tensor(1, 32, pool="old"))
+                if not dual:
+                    args += (name, i)
+                g.call("op", 0, *args)
         b.graphs[name] = [g.finish()]
 
     b.joint_parts = [b.graph("joint")] * 2
@@ -70,16 +73,16 @@ def test_batch(dual):
         assert items[4] == (det, [(1, 1, ("private", "old"))] * 2)
         assert items[5] == "published"
     else:
-        assert labels[:12] == ("det",) * 6 + ("map",) * 6
-        assert items[:6] == (det,) * 6
-        assert items[6:12] == (det[:1],) * 6
-        assert labels[-3:] == ("joint", "joint", "decoded")
+        assert labels == ("det", "det", "map", "map", "joint_decoded")
+        assert [len(group) for group in items] == [6, 6, 3, 3, 3]
+        original = [op for name in b.graphs for group in b.groups(name) for op in group]
+        assert [op for group in items for op in group] == original
 
     b.begin()
     session.pipeline_batch.return_value = SimpleNamespace(item_ns=[1000000] * len(items), board_wall_ns=25000000)
     b.submit(b.items())
     session.pipeline_batch.assert_called_once_with(items, call_limit_ms=40, control=None)
-    assert b.times["joint"] == ([1] if dual else [1, 1]) and b.device_ms == 25
+    assert b.times["joint" if dual else "joint_decoded"] == [1] and b.device_ms == 25
 
     b.program = SimpleNamespace(image=object())
     b.pack = lambda _: b.program.image
