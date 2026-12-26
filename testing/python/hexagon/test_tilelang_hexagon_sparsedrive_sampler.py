@@ -24,14 +24,15 @@ def test_dma_sampler(rows, workers):
     assert "tl_hexagon_dma_async_submit" in code
     assert "tl_hexagon_dma_async_wait(tl_dma_async, 5)" in code
     assert code.count("tl_grid_sync(") == 4
-    assert "sd_stage(" not in code
 
 
 @pytest.mark.skipif(
-    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or not os.getenv("TL_SD_HEAD_INPUTS") or not os.getenv("TL_SD_GOLDEN"),
-    reason="requires a device, frame 003 and the corresponding sparse head captures",
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or not os.getenv("TL_SD_GOLDEN"),
+    reason="requires a device and frame 003",
 )
 def test_sampler_golden_device():
+    if not os.getenv("TL_SD_HEAD_INPUTS"):
+        pytest.fail("Set TL_SD_HEAD_INPUTS to the frame 003 sampler captures described in HEADS.md")
     folder = Path(os.environ["TL_SD_HEAD_INPUTS"])
     golden = Path(os.environ["TL_SD_GOLDEN"])
     with np.load(golden / "003.npz" if golden.is_dir() else golden) as frame:

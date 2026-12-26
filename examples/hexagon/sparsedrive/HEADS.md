@@ -85,11 +85,25 @@ changes outputs, so compare complete sequences with their own feedback.
 Run the opt-in device suites separately. The image tests take one frame
 file in `TL_SD_GOLDEN`. For the heads, point it at the directory containing
 `000.npz` through `003.npz`. The tests below use the prepared checkpoint
-above and the four upstream captures. On the dual board include the
-two-process test.
+above and the four upstream captures. The two-process test runs on the
+dual board. Use a separate test invocation for the image suite.
+
+Set `TL_SD_HEAD_INPUTS` to the directory with the sampler captures for
+frame 003. Save the first deformable aggregation of each upstream head
+with the frame's incoming state restored. For each pair `(N, P)` of query
+and point counts, use `(900, 13)` for detection and `(100, 300)` for map.
+Save these FP32 NumPy arrays without the batch dimension, replacing
+`N` in the filenames with the numeric query count.
+
+| File | Shape | Contents |
+|---|---|---|
+| `xN.npy` | (N, P, 3) | 3D points before camera projection |
+| `wN.npy` | (N, P, 6, 4, 8) | Softmax probabilities by point, camera, level and group |
+| `yaggN.npy` | (N, 256) | Aggregation before output projection, using pyramid features rounded to FP16 |
 
 ```bash
 export TL_HEXAGON_DEVICE_TEST=1
 export TL_SD_GOLDEN="$FRAME_DIRECTORY"
-python -m pytest -q testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{attention,perception,motion,motion_fast,dual}.py
+export TL_SD_HEAD_INPUTS="$SAMPLER_CAPTURE_DIRECTORY"
+python -m pytest -q -rs testing/python/hexagon/test_tilelang_hexagon_sparsedrive_{attention,dense,dual,front,geometry,heads,motion,motion_fast,perception,runner,sampler}.py
 ```
