@@ -89,7 +89,7 @@ def encode_past(width, workers):
             w = T.alloc_global((4 * width * width,), "float16", scope="global.vtcm")
             a = T.alloc_shared((64, width), "float16")
             z = T.alloc_shared((64, width), "float16")
-            scale = T.alloc_shared((64,), "float32")
+            scale = T.alloc_shared((64, 32), "float32")
             tile = T.alloc_shared((64, width), "float32")
             T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
             if wk == 0:

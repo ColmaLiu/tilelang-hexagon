@@ -192,7 +192,7 @@ def anchor_part(width, offset, workers):
             w = T.alloc_global((4 * width * width,), "float16", scope="global.vtcm")
             a = T.alloc_shared((m, width), "float16")
             z = T.alloc_shared((m, width), "float16")
-            scale = T.alloc_shared((m,), "float32")
+            scale = T.alloc_shared((m, 32), "float32")
             T.annotate_layout({a: make_hmx_activation_layout(a), z: make_hmx_output_layout(z)})
             if wk == 0:
                 T.dma_copy(weight, w)

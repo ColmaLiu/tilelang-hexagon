@@ -113,15 +113,18 @@ sd_anchor_input(half *dst, float *scales, const float *x, int base, int rows,
                   (i & 31) / 2;
     auto read = [&](int t) TL_HEXAGON_IEEE_ARITHMETIC -> HVX_Vector {
       int r = base + i + t;
-      scales[i + t] = 1;
-      if (r >= rows)
+      if (r >= rows) {
+        if constexpr (Width == 128)
+          tl_hvx_store<true>(scales + (i + t) * 32, tl_hvx_splat_f(1.f));
         return Q6_V_vzero();
+      }
       auto src = x + r * 11 + start;
       auto vals = Q6_V_vmux_QVV(Q6_Q_vsetq_R(size * 4),
                                 tl_hvx_load_bytes(src, size * 4), Q6_V_vzero());
-      if (start == 0) {
+      // Only the center branch has width 128 and can receive a long-gap pose.
+      if constexpr (Width == 128) {
         float scale = sd_center_scale(src);
-        scales[i + t] = scale;
+        tl_hvx_store<true>(scales + (i + t) * 32, tl_hvx_splat_f(scale));
         if (scale > 1)
           vals = tl_hvx_mul_sf(vals, tl_hvx_splat_f(1.f / scale));
       }
@@ -148,8 +151,13 @@ sd_anchor_layer(half *dst, float *out, const half *x, const float *scales,
       auto bias = tl_hvx_load<true>(b + 32 * j);
       for (int t = 0; t < 2; t++) {
         auto y = t ? Q6_V_hi_W(pair) : Q6_V_lo_W(pair);
-        if (!layer && scales)
-          y = tl_hvx_mul_sf(y, tl_hvx_splat_f(scales[i + t]));
+        // Only the center projection rescales large inputs. Preserve
+        // the qfloat rounding of the unit multiply on the other branches.
+        if (!layer && scales) {
+          auto scale = N == 128 ? tl_hvx_load<true>(scales + (i + t) * 32)
+                                : tl_hvx_splat_f(1.f);
+          y = tl_hvx_mul_sf(y, scale);
+        }
         values[t][j] = Q6_Vsf_vmax_VsfVsf(tl_hvx_add_sf(y, bias), Q6_V_vzero());
       }
     }
