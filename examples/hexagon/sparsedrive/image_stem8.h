@@ -23,24 +23,33 @@ static inline HVX_Vector sd_rgb4(const uint8_t *rgb, int r, int x, int zero) {
   return Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(pair, 12), pair, -1));
 }
 
-static inline void sd_stem8_pack(uint8_t *a, const uint8_t *rgb, int row,
-                                 int tile, int zero) {
-  int y = row * 2 - 3;
+// Adjacent convolution rows overlap in five of their seven input rows.
+// Pack each source row once. The last tile has eight unused groups.
+static inline void sd_stem8_rows(uint8_t *storage, const uint8_t *rgb,
+                                 int worker, int zero) {
+  auto *rows = reinterpret_cast<HVX_Vector *>(storage);
+  for (int y = 0; y < 71; ++y) {
+    int row = worker * 64 + y - 5;
+    for (int group = 0; group < 88; ++group)
+      rows[y * 96 + group] = sd_rgb4(rgb, row, group * 8 - 3, zero);
+    for (int group = 88; group < 96; ++group)
+      rows[y * 96 + group] = Q6_V_vzero();
+  }
+}
+
+static inline void sd_stem8_pack(uint8_t *a, const uint8_t *storage, int turn,
+                                 int tile) {
+  auto *src =
+      reinterpret_cast<const HVX_Vector *>(storage) + turn * 192 + tile * 16;
   for (int i = 0; i < 16; ++i) {
-    int x = (tile * 16 + i) * 8 - 3;
     auto *dst = reinterpret_cast<HVX_Vector *>(a) + i;
-    if (x >= 704) {
-      for (int j = 0; j < 5; ++j)
-        dst[16 * j] = Q6_V_vzero();
-      continue;
-    }
-    HVX_Vector r0 = sd_rgb4(rgb, y, x, zero);
-    HVX_Vector r1 = Q6_V_vror_VR(sd_rgb4(rgb, y + 1, x, zero), 44);
-    HVX_Vector r2 = Q6_V_vror_VR(sd_rgb4(rgb, y + 2, x, zero), 88);
-    HVX_Vector r3 = Q6_V_vror_VR(sd_rgb4(rgb, y + 3, x, zero), 4);
-    HVX_Vector r4 = Q6_V_vror_VR(sd_rgb4(rgb, y + 4, x, zero), 48);
-    HVX_Vector r5 = Q6_V_vror_VR(sd_rgb4(rgb, y + 5, x, zero), 92);
-    HVX_Vector r6 = Q6_V_vror_VR(sd_rgb4(rgb, y + 6, x, zero), 8);
+    HVX_Vector r0 = src[i];
+    HVX_Vector r1 = Q6_V_vror_VR(src[i + 96], 44);
+    HVX_Vector r2 = Q6_V_vror_VR(src[i + 192], 88);
+    HVX_Vector r3 = Q6_V_vror_VR(src[i + 288], 4);
+    HVX_Vector r4 = Q6_V_vror_VR(src[i + 384], 48);
+    HVX_Vector r5 = Q6_V_vror_VR(src[i + 480], 92);
+    HVX_Vector r6 = Q6_V_vror_VR(src[i + 576], 8);
     dst[0] = Q6_V_vmux_QVV(Q6_Q_vsetq_R(84), r0, r1);
     dst[16] = Q6_V_vmux_QVV(Q6_Q_vsetq_R(124),
                             Q6_V_vmux_QVV(Q6_Q_vsetq_R(40), r1, r2), r3);

@@ -50,6 +50,7 @@ def stem8():
             params = T.alloc_global((size,), "uint8", scope="global.vtcm")
             ring = T.alloc_shared((3 * 384 * 64,), "uint8", align=2048)
             stripe = T.alloc_shared((16, 176, 64), "uint8", align=2048)
+            rows = T.alloc_shared((71 * 96 * 128,), "uint8")
             raw = T.alloc_shared((64 * 160,), "uint8", align=2048)
             acc = T.alloc_shared((64, 64), "int32", align=2048)
             if worker == 0:
@@ -59,12 +60,13 @@ def stem8():
                 T.dma_copy(Weights, params)
                 T.dma_wait(0)
             T.sync_grid()
+            T.evaluate(T.call_extern("void", "sd_stem8_rows", rows.access_ptr("w"), rgb.access_ptr("r"), worker, zero))
             for turn in T.serial(33):
                 row = worker * 32 + turn - 1
                 if row >= 0:
                     for tile in T.serial(6):
                         offset = (turn % 3 * 6 + tile) * 64 * 64
-                        T.evaluate(T.call_extern("void", "sd_stem8_pack", raw.access_ptr("w"), rgb.access_ptr("r"), row, tile, zero))
+                        T.evaluate(T.call_extern("void", "sd_stem8_pack", raw.access_ptr("w"), rows.access_ptr("r"), turn, tile))
                         if exact == 0:
                             T.evaluate(
                                 T.call_extern(
