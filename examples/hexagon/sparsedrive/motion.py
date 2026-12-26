@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import numpy as np
+from .motion_history import update_queue, prepare_slots, encode_past, attend_history, INDEX, PADDED
 from .front import front_p5
 from .perception import Layers, stripes
 from .projection import rows_kernel
@@ -45,7 +47,82 @@ class Motion(Layers):
             self.row("Keep", Tensor(k, 256), self.p.exports[name + "." + key], cls, order) for key in ("instance_feature", "anchor_embed")
         ]
 
+    def compact(self, x, boxes, pos):
+        p = self.p
+        index = Tensor(1, INDEX, "i")
+        past = Tensor(2703, 11)
+        old_tracks, tracks = p.state["tracks"]
+        old_hist, new_hist = p.state["features"]
+        old_box, history_box = p.state["boxes"]
+        self.call(
+            (update_queue,),
+            0,
+            tracks,
+            index,
+            new_hist,
+            history_box,
+            past,
+            p.exports["det.classification.5"],
+            p.exports["det.instance_id"],
+            old_tracks,
+            x,
+            boxes,
+            old_hist,
+            old_box,
+            p.pose,
+        )
+        pose = Tensor(2703, 256)
+        for part, start, d, width, column in (
+            ("pos", 0, 3, 128, 0),
+            ("size", 3, 3, 32, 128),
+            ("yaw", 6, 2, 32, 160),
+            ("vel", 8, 3, 64, 192),
+        ):
+            prefix = f"head.det_head.anchor_encoder.{part}_fc."
+            self.call(
+                (encode_past, width),
+                0,
+                pose,
+                past,
+                p.constants["chain", prefix][0],
+                p.constants["params", prefix][0],
+                index,
+                start,
+                d,
+                column,
+            )
+        first = "head.motion_plan_head.layers.0"
+        for layer in (7, 14):
+            other = f"head.motion_plan_head.layers.{layer}"
+            for k in ("value_pre_weight", "value_pre_bias"):
+                if not np.array_equal(p.params[first][k], p.params[other][k]):
+                    raise ValueError("Expected a shared temporal value projection")
+        values = Tensor(PADDED * 4, 512, "e")
+        keys = Tensor(PADDED * 4, 512, "e")
+        self.call(
+            (prepare_slots,),
+            0,
+            values,
+            keys,
+            new_hist,
+            pos,
+            pose,
+            index,
+            self.packed_weight(first, "value_pre_weight", 512),
+            p.weight(first, "value_pre_bias"),
+        )
+        return values, keys, index
+
     def temporal(self, module, x, pos, hist, hpos, stats):
+        if self.p.fused:
+            out = Tensor(901, 256)
+            params = []
+            for key in ("q", "k", "v", "output", "after"):
+                params.extend(
+                    [self.packed_weight(module, key + "_weight", 256 if key == "after" else 512), self.p.weight(module, key + "_bias")]
+                )
+            self.call((attend_history,), 0, out, x, pos, hist, hpos, stats, *params)
+            return out
         query = self.add(x, pos, True)
         q = self.fc(module, query, "q")
         k = self.fc(module, self.add(hist, hpos, True), "k")
@@ -85,10 +162,13 @@ class Motion(Layers):
         x = self.append(t["det.instance_feature"], ego)
         pos = self.append(t["det.anchor_embed"], ego_pos)
         boxes = self.append(t["det.prediction.5"], ego_box)
-        self.op("Tracks", tracks, t["det.classification.5"], t["det.instance_id"], old_tracks, self.p.pose)
-        hist = self.op("History", Tensor(3604, 256), x, old_hist, tracks, self.p.pose)
-        self.op("History", history_box, boxes, old_box, tracks, self.p.pose)
-        hpos = self.encode(history_box)
+        if self.p.fused:
+            hist, hpos, tracks = self.compact(x, boxes, pos)
+        else:
+            self.op("Tracks", tracks, t["det.classification.5"], t["det.instance_id"], old_tracks, self.p.pose)
+            hist = self.op("History", Tensor(3604, 256), x, old_hist, tracks, self.p.pose)
+            self.op("History", history_box, boxes, old_box, tracks, self.p.pose)
+            hpos = self.encode(history_box)
         det_key, det_pos = self.selected("det", 50)
         det_key, det_pos = self.append(det_key, ego), self.append(det_pos, ego_pos)
         map_key, map_pos = self.selected("map", 10)
@@ -105,7 +185,11 @@ class Motion(Layers):
             x = self.norm(layer(4), x)
             x = self.fused(layer(5), layer(6), x) if self.p.optimized else self.norm(layer(6), self.ffn(layer(5), x))
         self.tag = "modes"
-        self.op("Save", new_hist, hist, x)
+        if self.p.fused:
+            # Only the post-attention ego feature replaces the queued observation.
+            self.call((motion_rows,), 0, new_hist, new_hist, x, x, x, x, JOINT.index("Save"), 3604, 256, 0, 3603, 1)
+        else:
+            self.op("Save", new_hist, hist, x)
         both = self.add(x, pos)
         mod = "head.motion_plan_head.layers.21"
         for i, name in enumerate(("motion", "plan")):

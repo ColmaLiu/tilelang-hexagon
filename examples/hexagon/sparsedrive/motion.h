@@ -122,10 +122,10 @@ static inline void sd_modes(float *out, int r, const float *prior,
 }
 
 static inline void sd_short(float *out, const float *q, const float *k,
-                            const float *v, int length) {
+                            const float *v, int length, int end = 4) {
   for (int h = 0; h < 8; h++) {
     float score[4], peak = -1.e30f;
-    for (int i = 4 - length; i < 4; i++) {
+    for (int i = end - length; i < end; i++) {
       auto off = i * 512 + h * 64;
       float val = sd_sum(tl_hvx_add_sf(
                       tl_hvx_mul_sf(tl_hvx_load<true>(q + h * 64),
@@ -138,13 +138,13 @@ static inline void sd_short(float *out, const float *q, const float *k,
         peak = val;
     }
     float sum = 0;
-    for (int i = 4 - length; i < 4; i++) {
+    for (int i = end - length; i < end; i++) {
       score[i] = expf(score[i] - peak);
       sum += score[i];
     }
     for (int j = h * 64; j < h * 64 + 64; j += 32) {
       auto t = Q6_V_vzero();
-      for (int i = 4 - length; i < 4; i++)
+      for (int i = end - length; i < end; i++)
         t = tl_hvx_add_sf(t, tl_hvx_mul_sf(tl_hvx_splat_f(score[i] / sum),
                                            tl_hvx_load<true>(v + i * 512 + j)));
       tl_hvx_store<true>(out + j, t);
