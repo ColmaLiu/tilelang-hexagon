@@ -14,6 +14,7 @@ def attention_rows(queries, keys, workers, *, packed=False):
         raise ValueError("Unsupported attention shape")
     source = Path(__file__).with_suffix(".h").read_text()
     output_dtype = "float16" if packed else "float32"
+    inverse_width = 32 if packed else 1
     groups = 3 if workers == 6 else 1
     nq, nk = (queries + 63) // 64 * 64, (keys + 63) // 64 * 64
     blocks = (nq // 64 + groups - 1) // groups
@@ -36,7 +37,7 @@ def attention_rows(queries, keys, workers, *, packed=False):
             scores = T.alloc_shared((64, nk), "float16")
             result = T.alloc_shared((64, 64), output_dtype)
             scratch = T.alloc_shared((2, nk), "float32")
-            inv = T.alloc_shared((64,), "float32")
+            inv = T.alloc_shared((64, inverse_width), "float32")
             T.annotate_layout({scores: make_hmx_output_layout(scores)})
             if packed:
                 T.annotate_layout({result: make_hmx_output_layout(result)})
@@ -56,7 +57,7 @@ def attention_rows(queries, keys, workers, *, packed=False):
                         T.evaluate(
                             T.call_extern(
                                 "void",
-                                f"sd_attention_rows<{nk}>",
+                                f"sd_attention_rows<{nk},64,64,{int(packed)}>",
                                 scores.access_ptr("rw"),
                                 bias.access_ptr("r"),
                                 inv.access_ptr("w"),

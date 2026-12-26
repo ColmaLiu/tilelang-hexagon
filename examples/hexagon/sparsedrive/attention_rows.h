@@ -4,7 +4,7 @@
 
 // Compute the maximum and mass of each whole attention row once. The
 // numerator occupies the same tile layout as the input to the value GEMM.
-template <int Width, int Rows = 64, int Depth = 64>
+template <int Width, int Rows = 64, int Depth = 64, bool Packed = false>
 TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_attention_rows(half *scores, const float *bias, float *inverse,
                   float *scratch) {
@@ -41,8 +41,14 @@ sd_attention_rows(half *scores, const float *bias, float *inverse,
     for (int t = 0; t < 2; t++) {
       for (int r = 64; r >= 4; r /= 2)
         sums[t] = tl_hvx_add_sf(sums[t], Q6_V_vror_VR(sums[t], r));
-      inverse[i + t] = __builtin_bit_cast(
-          float, Q6_R_vextract_VR(tl_hvx_recip_vsf(sums[t]), 0));
+      auto scale = tl_hvx_recip_vsf(sums[t]);
+      // All channels must use the same lane of the reduction. Materialize
+      // the broadcast here so the epilogue does only aligned vector loads.
+      auto mass = Q6_R_vextract_VR(scale, 0);
+      if constexpr (Packed)
+        tl_hvx_store<true>(inverse + (i + t) * 32, Q6_V_vsplat_R(mass));
+      else
+        inverse[i + t] = __builtin_bit_cast(float, mass);
     }
   }
 }
@@ -53,8 +59,8 @@ TL_HEXAGON_IEEE_ARITHMETIC static inline void
 sd_attention_tiles(half *out, const half *term, const float *inverse, int start,
                    int head) {
   for (int i = 0; i < 64; i += 2) {
-    auto a = tl_hvx_splat_f(inverse[i]);
-    auto b = tl_hvx_splat_f(inverse[i + 1]);
+    auto a = tl_hvx_load<true>(inverse + i * 32);
+    auto b = tl_hvx_load<true>(inverse + (i + 1) * 32);
     int source = (i / 32) * 32 + (i % 32) / 2;
     int dest = ((start + i) / 32) * 256 + head * 32 + (i % 32) / 2;
     for (int j = 0; j < 32; j += 16) {

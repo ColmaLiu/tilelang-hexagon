@@ -143,7 +143,9 @@ sd_rows(float *y, const float *a, const float *b, const float *c,
   if (op == Select) {
     if (worker)
       return;
-    auto buf = static_cast<float *>(scratch);
+    // Heap traversal uses dependent scalar loads. Keep both arrays in L1.
+    float buf[900];
+    int32_t order[900];
     for (int r = 0; r < rows; r++) {
       float s = sd_max(a + r * n, n);
       if (start) {
@@ -153,8 +155,7 @@ sd_rows(float *y, const float *a, const float *b, const float *c,
       }
       buf[r] = s;
     }
-    sd_top(buf, reinterpret_cast<int32_t *>(buf + rows),
-           reinterpret_cast<int32_t *>(y), rows, k);
+    sd_top(buf, order, reinterpret_cast<int32_t *>(y), rows, k);
     if (start)
       for (int r = 0; r < rows; r++)
         y[k + r] = buf[r];

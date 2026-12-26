@@ -132,6 +132,7 @@ def test_packed_attention_source():
 
     for workers, n in [(4, 900), (6, 600)]:
         (a, b) = lower_kernels([(attention_tiles(900, n, workers), [4]), (merge_tiles(workers), [0])])
+        assert f"sd_attention_rows<{(n + 63) // 64 * 64},64,64,1>" in a[1]
         assert "sd_attention_tiles((&" in a[1]
         assert "sd_copy_tiles((&" in b[1]
 

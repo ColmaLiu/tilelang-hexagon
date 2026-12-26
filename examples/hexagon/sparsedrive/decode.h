@@ -68,12 +68,9 @@ static inline bool sd_collision(SdBox ego, const SdBox &other, const SdBox *all,
 }
 
 static inline void sd_rank(float *out, const float *score, const float *quality,
-                           const int32_t *ids, void *scratch) {
-  auto order = static_cast<int32_t *>(scratch);
-  auto first = order + 900;
-  auto second = first + 300;
-  auto values = reinterpret_cast<float *>(second + 300);
-  auto adjusted = values + 900;
+                           const int32_t *ids) {
+  int32_t order[900], first[300], second[300];
+  float values[900], adjusted[300];
   for (int i = 0; i < 900; i++)
     values[i] = sd_sigmoid(sd_max(score + i * 10, 10));
   sd_top(values, order, first, 900, 300);
@@ -110,7 +107,7 @@ static inline void sd_decode(float *y, const float *a, const float *b,
     auto out = y + r * n;
     switch (op) {
     case Rank:
-      sd_rank(y, a, b, reinterpret_cast<const int32_t *>(c), scratch);
+      sd_rank(y, a, b, reinterpret_cast<const int32_t *>(c));
       break;
     case Objects: {
       int ix = r == 300 ? 900 : int(a[5 * r]);
@@ -133,9 +130,8 @@ static inline void sd_decode(float *y, const float *a, const float *b,
       break;
     }
     case Lines: {
-      auto order = static_cast<int32_t *>(scratch);
-      auto sel = order + 300;
-      auto vals = reinterpret_cast<float *>(sel + 100);
+      int32_t order[300], sel[100];
+      float vals[300];
       for (int i = 0; i < 300; i++)
         vals[i] = sd_sigmoid(a[i]);
       sd_top(vals, order, sel, 300, 100);
