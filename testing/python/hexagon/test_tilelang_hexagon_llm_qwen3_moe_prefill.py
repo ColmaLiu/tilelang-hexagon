@@ -150,7 +150,7 @@ def check_equal(got, want):
     reason="requires a v79 device",
 )
 def test_expert_rows_device(model, monkeypatch):
-    """The fifth routed row of an expert used to lose bits in the w2 epilogue."""
+    """Cover qf32 spills in w2 and in the FP32 SwiGLU fallback across stage splits."""
     from engine.runtime.stages import BufferPlan
 
     # Keep the bundle in the Session's private directory for its lifetime.
@@ -161,14 +161,14 @@ def test_expert_rows_device(model, monkeypatch):
 
     monkeypatch.setattr(BufferPlan, "allocate", stage)
     record = sum(p["nbytes"] for p in bundle.read_header(model)["records"]["pieces"].values())
-    prompt = list(range(128))
 
-    def run(slots):
+    def run(processes, slots):
         with closing(
-            Decoder(model, model, 256, 256, processes=1, prefill_rows=128, prefill_workers=4, expert_pool=slots * record or None)
+            Decoder(model, model, 256, 256, processes=processes, prefill_rows=128, prefill_workers=4, expert_pool=slots * record or None)
         ) as d:
             names = kernel.buffer_args(d.c, bool(slots))
-            output = d.stages[0].prefill[names.index("expert_out")]
+            output = d.stages[-1].prefill[names.index("expert_out")]
+            prompt = [(239 * i + 1) % d.c.vocab for i in range(128)]
             d.prefill(prompt)
             nbytes = len(prompt) * d.c.dim * 4
             rows = output.read(nbytes * d.c.moe.top_k)
@@ -176,7 +176,9 @@ def test_expert_rows_device(model, monkeypatch):
             assert torch.isfinite(result).all()
             return result.view(torch.uint8)
 
-    assert torch.equal(run(0), run(8))
+    resident = run(1, 0)
+    assert torch.equal(resident, run(1, 8))
+    assert torch.equal(resident, run(2, 16))
 
 
 @pytest.mark.skipif(

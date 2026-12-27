@@ -83,6 +83,7 @@ def expert_buffers(bf, codes, expert_out):
     plan = bf.plan
     return SimpleNamespace(
         worker=bf.worker,
+        fp32_unroll=2,
         tp=False,
         profile=False,
         f_col=0,

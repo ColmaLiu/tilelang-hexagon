@@ -206,10 +206,10 @@ def hidden_row(bf, row, rows: int, at=None):
 
 
 @T.macro
-def swiglu(gate, up, sa, row, sg, su, result, out_row):
+def swiglu(gate, up, sa, row, sg, su, result, out_row, unroll: int = 2):
     dtype = sa.dtype
-    # Four live FP16 rows can spill an unrounded QFloat product on v79.
-    unroll = 2 if dtype == "float16" else 4
+    # Four live rows can spill an unrounded QFloat product on v79 in
+    # the FP16 path and in Qwen3-MoE's FP32 fallback.
     for i in T.serial(R, annotations={"hexagon.unroll_count": unroll, OUTLINE: 1}):
         for j in T.Parallel(B):
             g = T.Cast("float16", T.Cast(dtype, gate[i, j]) * sa[row + i] * sg[j])
@@ -235,7 +235,7 @@ def gate_scales(sg, su, hg, hu, panel_ok):
 
 
 @T.macro
-def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, valid, cycles=None):
+def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, valid, cycles=None, fp32_unroll: int = 4):
     flags = T.alloc_shared((R,), "int32")
     row_ok = T.alloc_local((1,), "int32")
     ha = T.alloc_shared((R,), "float16")
@@ -251,7 +251,7 @@ def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, 
     else:
         if cycles is not None:
             cycles[FALLBACK_CHUNKS] += T.int64(1)
-        swiglu(gate, up, sa, row, sg, su, result, out_row)
+        swiglu(gate, up, sa, row, sg, su, result, out_row, fp32_unroll)
 
 
 @T.macro
@@ -268,7 +268,8 @@ def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col
     finish(bf, 2, GATE_WAIT)
     out_row = row % (2 * span)
     start(bf, 2)
-    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, bf.cycles if bf.profile else None)
+    unroll = getattr(bf, "fp32_unroll", 4)
+    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, bf.cycles if bf.profile else None, unroll)
     finish(bf, 2, GATE_MAP)
     if (chunk + 1) % (span // R) == 0:
         block = chunk // (span // R)
