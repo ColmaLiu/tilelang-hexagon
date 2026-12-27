@@ -328,14 +328,15 @@ def test_wrong_requests_change_nothing(exported, programs, tmp_path):
     assert results[-1][0] == OK and int(results[-1][1][0]) == len(PROMPT) - 1  # the context is still there
 
 
-def test_pooled_prefill_groups(programs, no_kernels, monkeypatch, tmp_path):
+@pytest.mark.parametrize("family", ["lfm2", "qwen3"])
+def test_pooled_prefill_groups(family, programs, no_kernels, monkeypatch, tmp_path):
     """A full group and a tail share the token buffer but use consecutive batch indices."""
     from tilelang.hexagon.runtime import session
-    from engine.model.tiny import tiny_lfm2_moe_decode
+    from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe
     from engine.weights import bundle
     from engine.weights.q4 import build_tensors
 
-    c, w = tiny_lfm2_moe_decode()
+    c, w = tiny_lfm2_moe_decode() if family == "lfm2" else tiny_qwen3_moe()
     path = str(tmp_path / "model")
     header = bundle.write(path, c.to_dict(), *build_tensors(c, w, expert_records=True))
     size = sum(p["nbytes"] for p in header["records"]["pieces"].values())

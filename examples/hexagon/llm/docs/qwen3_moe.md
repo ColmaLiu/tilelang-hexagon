@@ -9,9 +9,8 @@ weights are scaled to sum to one.
 Qwen3-30B-A3B has 15.4 GB of experts, and a phone's four DSP processes hold
 at most 40 of its 48 layers with all of them. With
 [`--expert-pool`](#experts-in-a-pool), memory holds only some experts and the
-kernels read the others from the bundle while they run. The stages of
-the 30B compile for the SM8750 phone and SA8650P board. The device checks
-below use a small random model.
+kernels read the others from the bundle while they run. The 30B runs on
+the SM8750 phone. Its stages also compile for the SA8650P board.
 
 ## Pack a bundle
 
@@ -66,6 +65,13 @@ residual adds the eight outputs in selection order. With a pool the first
 worker requests the active experts in that same traversal order and
 releases each slot after every worker has finished reading it.
 
+On v79, a partial pool that holds at least one layer per process can
+reuse experts across batches. Up to four batches go through each layer
+in token order before the next layer starts. The pool favors keeping
+that layer's experts across releases and reads ahead for the next layer
+of the stage. The processes still take turns. Longer prompts repeat
+the sweep. A single batch runs the whole stage in one call.
+
 `generate.py` leaves the last prompt token for decode. Prefill rounds
 activations differently from forced decode, so routes and tokens can
 differ. Use `quantize.py --eval BUNDLE --model MODEL_DIR --w8a8` for the
@@ -99,17 +105,20 @@ used last. All other weights and the KV cache stay resident. Prefill and
 decode share the pool. With the same batch size their results match a
 resident run bit for bit.
 
-The planner takes the fewest processes that fit. These Qwen3-30B-A3B
-plans for a phone at 4096 positions include a shared 4 MiB residual and
-45 MiB of scratch per process for 512-row batches.
+The planner takes the fewest processes that fit. At 4096 positions and
+512 rows per batch, each process needs 45 MiB of prefill scratch. Each
+batch in a group needs a 4 MiB fp32 residual (512 × 2048 values). The
+plans below reserve four residuals, 16 MiB shared across processes,
+12 MiB more than for one batch. The planner uses fewer if needed to
+keep the same layer split and pool size.
 
 | pool | processes | layers | experts in memory, of 6144 | mapped by a process | all buffers |
 |---|---|---|---|---|---|
-| 4 GB | 2 | 24, 24 | 1594 | 2.83 GB | 5.66 GB |
-| 6 GB | 2 | 24, 24 | 2392 | 3.83 GB | 7.66 GB |
-| 8 GB | 3 | 16, 17, 15 | 3190 | 3.16 to 3.34 GB | 9.70 GB |
-| 10 GB | 4 | 11, 13, 13, 11 | 3988 | 2.87 to 3.01 GB | 11.75 GB |
-| 12 GB | 4 | 11, 13, 13, 11 | 4786 | 3.33 to 3.56 GB | 13.75 GB |
+| 4 GB | 2 | 24, 24 | 1594 | 2.84 GB | 5.67 GB |
+| 6 GB | 2 | 24, 24 | 2392 | 3.84 GB | 7.67 GB |
+| 8 GB | 3 | 16, 17, 15 | 3190 | 3.17 to 3.35 GB | 9.72 GB |
+| 10 GB | 4 | 11, 13, 13, 11 | 3988 | 2.88 to 3.03 GB | 11.76 GB |
+| 12 GB | 4 | 11, 13, 13, 11 | 4786 | 3.34 to 3.57 GB | 13.76 GB |
 
 The w1 and w3 codes of a process's slots share one buffer below 2 GiB, so a
 process holds at most 1365 experts. The kernels do not depend on the pool's
@@ -135,6 +144,25 @@ raises `PoolError`, and the `Decoder` can go on after `reset()`.
 [LFM2-MoE](lfm2_moe.md#experts-in-a-pool) has the same option.
 
     python bench.py qwen3-30b-a3b.header /data/local/tmp/qwen3-30b-a3b.bundle --expert-pool 8 --pp 512 --tg 64
+
+### Qwen3-30B-A3B on SM8750
+
+With the 8 GB pool above, six prefill workers and 512-row batches,
+grouping three batches cut prefill time by 38%. These are median device
+call times and rates. Each of six sessions started with an empty pool,
+prefilled 28 rows and decoded 256 steps. A second prompt then used the
+same pool with a fresh context. Each order ran three times.
+
+| Prefill rows | Order | Prefill (s) | Prefill reads (GB) | Decode (tok/s) | Decode hits |
+|---:|---|---:|---:|---:|---:|
+| 28 | One batch | 2.16 | 7.40 | 25.93 | 98.64% |
+| 1187 | Batch by batch | 4.03 | 11.81 | 19.70 | 96.89% |
+| 1187 | Three batches per layer | 2.50 | 7.84 | 19.76 | 96.72% |
+
+The last prompt token starts decode. Both orders gave the same 109 tokens
+through the first stop and identical final logits. With an empty pool,
+one run of the native `llm` took 3.95 s to prefill the same 1187 rows and
+returned the same tokens.
 
 ## Decode kernel
 

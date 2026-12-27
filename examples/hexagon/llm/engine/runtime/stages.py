@@ -940,6 +940,7 @@ def _qwen3_buffers(
         if not st.first and not st.last:
             local["tokens"] = max_tokens * 4
         plan.pack((i, "scratch"), [((i, k), size, None) for k, size in local.items()], procs)
+    reserve_layer_batches(plan, c, arch, rows, max_tokens)
     return plan
 
 
@@ -1117,6 +1118,7 @@ def open_qwen3(
     kernels, indices = [], {}
     prefills, batch_indices = [], {}
     pool_slots = slot_limit(header) if plan.pools else None
+    by_layer = layer_batches(placement, max_tokens)
     for st in stages:
         key = (st.first, st.last)
         if key not in indices:
@@ -1142,7 +1144,7 @@ def open_qwen3(
                 batch_indices[batch_key] = len(prefills)
                 if c.is_moe:
                     fn = q_moe_prefill.make_prefill(
-                        c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, target=target, slots=pool_slots
+                        c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, target=target, slots=pool_slots, by_layer=by_layer
                     )
                 else:
                     slots = PREFILL_SLOTS if overlap else 1
@@ -1211,6 +1213,9 @@ def open_qwen3(
                 _check_moe_args(session, plan.pools, st, len(kernels) + st.prefill_kernel, names, st.prefill)
                 if pool_slots is not None:
                     st.prefill.append(st.first_record)
+                    if by_layer:
+                        st.residual_arg = names.index("batch_x")
+                        st.prefill.append(-1)
             elif rows:
                 st.prefill = [local(k) for k in (*q.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "batch_x")]
                 st.prefill += [bufs["hid"] if tensor_parallel else bufs[st.process, "hid"]]

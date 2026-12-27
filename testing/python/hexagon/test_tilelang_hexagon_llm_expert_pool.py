@@ -226,7 +226,6 @@ def test_pool_sizes(big):
         stages.plan_qwen3(c, header, 4096, 3, 4096, target=V79, expert_pool=20 * record)
 
 
-@pytest.mark.parametrize("packed", ["lfm2"], indirect=True)
 def test_layer_batches(packed, host_session, monkeypatch):
     """One full group then a tail, with separate residuals and absolute batch indices."""
     from tilelang.hexagon import target
@@ -261,13 +260,15 @@ def test_layer_batches(packed, host_session, monkeypatch):
         d.close()
 
 
-@pytest.mark.parametrize("packed", ["lfm2"], indirect=True)
 def test_residual_budget(packed):
     """Keep the pool and stage cut even if only two batches or one will fit."""
     c, _, _, header = packed
     rows = 128
     size = sum(piece["nbytes"] for piece in header["records"]["pieces"].values())
-    _, plan = stages.plan_lfm2_moe(c, header, 768, 1, 768, target=V79, prefill_rows=rows, expert_pool=c.moe.experts * size)
+    if c.is_qwen3:
+        _, plan = stages.plan_qwen3(c, header, 768, 1, 768, target=V79, rows=rows, expert_pool=c.moe.experts * size)
+    else:
+        _, plan = stages.plan_lfm2_moe(c, header, 768, 1, 768, target=V79, prefill_rows=rows, expert_pool=c.moe.experts * size)
     slot = plan.buffers["batch_x"].nbytes
     assert plan.buffers.pop("extra_x").nbytes == 3 * slot
     (base,) = plan.check()
@@ -329,12 +330,18 @@ def test_qwen3_moe_prefill_buffers(big, target):
         assert [st.process for st in split for _ in st.layers] == [0] * 16 + [1] * 17 + [2] * 15
     assert both.pools == decode.pools and max(both.check()) <= both.budget
     assert both.buffers["batch_x"].nbytes == 512 * 2048 * 4
+    residual = both.buffers["batch_x"].nbytes
+    if target == V79:
+        assert both.buffers["extra_x"].nbytes == 3 * residual
+        residual += both.buffers["extra_x"].nbytes
+    else:
+        assert "extra_x" not in both.buffers
     for i in range(both.processes):
         assert both.views[i, "hid"][2] == both.views[i, "queries"][2] == 512 * 4096 * 2
         assert both.views[i, "codes"][2] == 512 * 2048
         assert both.views[i, "expert_out"][2] == 512 * 9 * 2048 * 4
         assert (i, "partial") not in both.views
-        assert both.check()[i] - decode.check()[i] == both.buffers["batch_x"].nbytes + both.buffers[i, "prefill"].nbytes
+        assert both.check()[i] - decode.check()[i] == residual + both.buffers[i, "prefill"].nbytes
 
 
 def test_rejected_bundles(packed, tmp_path):
