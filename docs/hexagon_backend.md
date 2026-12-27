@@ -270,6 +270,12 @@ barrier and does not release resources or drain DMA. See the
   compiler workaround enabled; v75 has simulator coverage, not device
   qualification.
 
+- **Widening half products on v79.** In a map of 64 or 128 lanes,
+  `T.Cast("float32", a[i]) * T.Cast("float32", b[i])` with half inputs
+  produces a pair of registers in even and odd lane order.
+  `WideningProducts` converts both to IEEE float before interleaving.
+  Shuffling or spilling QFloat first can lose its extended state,
+  turning even a zero product into a nonzero value.
 - **Mixed precision in a 32-lane map.** An FP16 temporary between FP32
   operations fills only half an HVX register. On v79, Hexagon Clang 19 can
   fold a widening cast into a following multiply and select the unused
