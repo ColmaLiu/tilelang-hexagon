@@ -434,6 +434,43 @@ static void scans_keep_records(void) {
   tl_lru_free(&pool->lru);
 }
 
+// Two batches of one group, a hint for the next group while the first
+// still runs, and a pool smaller than one group.
+static void group_scans(void) {
+  const int first[] = {20, 21, 23, 25, 26, 27, 28, 29};
+  const int next[] = {30, 31, 32, 33, 34, 35, 36, 37, 38, 39};
+  const int rest[] = {22, 24};
+  for (slots = 3; slots <= 20; slots += 17) {
+    *pool = (struct tl_pool){0};
+    ticket = base = count = 0;
+    CHECK(!tl_lru_init(&pool->lru, RECORDS, slots));
+    pool->used = pool->active = pool->parts = 1;
+    pool->control = control;
+    memset(control, 0, 128 * TL_POOL_LOCAL);
+    walk_all(0); // fill the pool with other records
+    uint32_t *groups = tl_pool_line(pool, TL_POOL_SCAN) + 2;
+    groups[0] = groups[1] = 10;
+    walk(first, 8, 1);
+    post(TL_POOL_HINT_IDS, TL_POOL_HINT_COUNT, TL_POOL_HINT, 1, next, 10, 0, 1);
+    tl_pool_step(pool);
+    struct tl_pool_job job;
+    while (tl_pool_next_job(&job)) {
+      tl_pool_finish_job(&job, 0, 0, 0);
+      tl_pool_step(pool);
+    }
+    walk(rest, 2, 1);
+    uint64_t repeat = walk(first, 8, 1);
+    uint64_t ahead = walk(next, 10, 1);
+    if (slots == 20)
+      CHECK(repeat == 8 && ahead == 10);
+    else
+      CHECK(repeat <= slots && ahead <= slots);
+    walk(rest, 2, 0);
+    CHECK(!pool->group_size);
+    tl_lru_free(&pool->lru);
+  }
+}
+
 int main(int argc, char **argv) {
   const unsigned runs = argc > 1 ? (unsigned)atoi(argv[1]) : 1000;
   control = (uint32_t *)calloc(TL_POOL_LOCAL, 128);
@@ -445,6 +482,7 @@ int main(int argc, char **argv) {
     ahead += hinted;
   }
   scans_keep_records();
+  group_scans();
   free(control);
   (void)tl_pool_serve;
   (void)tl_pool_close;

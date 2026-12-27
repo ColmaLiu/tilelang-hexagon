@@ -34,16 +34,17 @@ def model(tmp_path_factory):
     return path
 
 
-@pytest.mark.parametrize(("target", "workers", "rows"), [(V79, 6, 512), (V73, 4, 1024)])
-def test_30b_prefill_lowers(tmp_path, target, workers, rows):
+@pytest.mark.parametrize(("target", "workers", "rows", "by_layer"), [(V79, 6, 512, False), (V79, 6, 512, True), (V73, 4, 1024, False)])
+def test_30b_prefill_lowers(tmp_path, target, workers, rows, by_layer):
     c, h = real(tmp_path, 48)
     shapes = {k: tuple(t["shape"]) for k, t in h["tensors"].items()}
-    f = kernel.make_prefill(c, shapes, rows, 4096, 4096, range(16), workers=workers, target=target, slots=1365)
+    f = kernel.make_prefill(c, shapes, rows, 4096, 4096, range(16), workers=workers, target=target, slots=1365, by_layer=by_layer)
     ((_, source, params, _),) = lower_kernels([(f, [])], target)
     arena, shared = vtcm(source)
     assert arena * workers + shared <= 8 << 20
-    assert len(params) == len(kernel.buffer_args(c, True)) + 4
+    assert len(params) == len(kernel.buffer_args(c, True)) + 4 + int(by_layer)
     assert "tl_pool_request_scan(" in source and "tl_pool_release(" in source
+    assert ("tl_pool_prefetch_scan(" in source) == by_layer
 
 
 def test_default_prefill_and_opt_out(model, host_session):
@@ -79,7 +80,8 @@ def snapshot(d, prompt, *, forced=False):
         _, pp = d.run(prompt[:-1], 0, n, n)
     else:
         d.prefill(prompt[:-1])
-        pp = torch.frombuffer(bytearray(d.batch_x.read()), dtype=torch.float32).view(-1, d.c.dim)[:n]
+        last = (n - 1) % d.prefill_rows + 1
+        pp = torch.frombuffer(bytearray(d.batch_x.read()), dtype=torch.float32).view(-1, d.c.dim)[:last]
     cache = [t for k, v, _ in d.kv_positions(n) for t in (k, v)]
     ids, logits = [prompt[-1]], []
     for step in range(STEPS):
@@ -168,17 +170,22 @@ def test_expert_rows_device(model, monkeypatch):
         ) as d:
             names = kernel.buffer_args(d.c, bool(slots))
             output = d.stages[-1].prefill[names.index("expert_out")]
-            prompt = [(239 * i + 1) % d.c.vocab for i in range(128)]
-            d.prefill(prompt)
-            nbytes = len(prompt) * d.c.dim * 4
+            prompt = [(239 * i + 1) % d.c.vocab for i in range(213)]
+            d.prefill(prompt[:128])
+            nbytes = 128 * d.c.dim * 4
             rows = output.read(nbytes * d.c.moe.top_k)
             result = torch.frombuffer(bytearray(rows + d.batch_x.read(nbytes)), dtype=torch.float32)
             assert torch.isfinite(result).all()
-            return result.view(torch.uint8)
+            # The longer prompt also checks the last batch's residual,
+            # both batches' KV and the decode that follows them.
+            assert bool(d._layer_slots) == (processes == 1 and slots == 16)
+            return result.view(torch.uint8), snapshot(d, prompt)
 
-    resident = run(1, 0)
-    assert torch.equal(resident, run(1, 8))
-    assert torch.equal(resident, run(2, 16))
+    resident, continuation = run(1, 0)
+    for processes, slots in ((1, 8), (1, 16), (2, 16)):
+        rows, seen = run(processes, slots)
+        assert torch.equal(resident, rows)
+        check_equal(seen, continuation)
 
 
 @pytest.mark.skipif(

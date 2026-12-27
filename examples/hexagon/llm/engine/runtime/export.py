@@ -13,6 +13,7 @@ functions that make the live calls:
                    the prompt's length: one program serves both.
     prefill_step   with overlapped prefill, a call of one batch, which takes strict
                    turns.
+    prefill_groupN N batches through each layer of a pooled prefill.
     chat_save      the conv states to their checkpoint
     chat_restore   and back. Qwen3 has none.
 
@@ -81,6 +82,13 @@ def add_programs(d: Decoder) -> dict:
             ring = d.stages[0].prefill_control is not None
             args = d._staged_prefill_args(P("pos0"), P("n"))
             add("prefill", steps(d.prefill_first, args, ring=ring), max_steps=d.CALL_STEPS)
+            for count in range(2, len(d._layer_slots) + 1):
+                slots = d._layer_slots[:count]
+                indices = [P(f"batch{i}") for i in range(count)]
+                add(
+                    f"prefill_group{count}",
+                    lambda slots=slots, indices=indices: stages.run_layer_batches(s, d.stages, d.prefill_first, args, slots, indices),
+                )
             if ring:
                 add("prefill_step", steps(d.prefill_first, args, 1))
     else:

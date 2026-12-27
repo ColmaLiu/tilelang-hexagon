@@ -115,9 +115,11 @@ def boundary(bf, times, batch, layer, index: int, page=None):
     T.sync_grid()
 
 
-def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, target=None, slots=None):
+def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, target=None, slots=None, by_layer=False):
     """The decode stage's weights and KV, with the experts in `slots` records
-    when pooled. A pool request uses stage-relative layer numbers."""
+    when pooled. A pool request uses stage-relative layer numbers.
+    With `by_layer`, the argument before pos0 selects a layer of this
+    stage or the whole stage (-1)."""
     layers = range(c.layers) if layers is None else layers
     sh = stage.stage_shapes(c, shapes, layers)
     if not 0 < max_pos <= 40960 or max_pos % POS_BLOCK or max_tokens <= 0:
@@ -126,6 +128,8 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
     L, D, KH, HD = len(layers), c.dim, c.kv_heads, c.head_dim
     E, top_k = c.moe.experts, c.moe.top_k
     if slots is None:
+        if by_layer:
+            raise ValueError("a layer at a time needs a pool")
         if stage.expert_layers(sh["moe.w13"], c) < L:
             raise ValueError("Qwen3-MoE stage's resident experts exceed one buffer")
     else:
@@ -176,6 +180,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
         tokens: T.Tensor((max_tokens,), "int32"),
         pool: T.Tensor((32,), "int32"),
         first_record: T.int32,
+        only: T.int32,
         pos0: T.int32,
         n: T.int32,
         batch: T.int32,
@@ -191,7 +196,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
             bo = SimpleNamespace(**{**vars(bf), "plan": out_plan})
             be = expert_buffers(bf, codes, expert_out)
             rt = routing_state(tb, E, D, top_k)
-            experts = None if slots is None else pool_state(pool, first_record, E, slots)
+            experts = None if slots is None else pool_state(pool, first_record, E, slots, repeat=only >= 0 if by_layer else None, layers=L)
             io = SimpleNamespace(
                 k=kv_k, v=kv_v, queries=queries, cos=rope_cos, sin=rope_sin, span=rope.spans[FULL].start, q_norm=q_norm, k_norm=k_norm
             )
@@ -204,7 +209,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
             T.annotate_layout(mapping)
             base = pos0 + batch * tb
             valid = T.min(n - batch * tb, tb)
-            if first:
+            if first and (only <= 0 if by_layer else True):
                 ew = workspace_view(bf.work, (D,), "int8")
                 erow = workspace_view(bf.work, (D,), "float32", D)
                 for wave in T.serial(T.ceildiv(T.ceildiv(valid, ATT) * ATT - w, workers)):
@@ -216,7 +221,10 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
                     T.dma_copy(erow, x[row, :])
                     T.dma_wait()
                 T.sync_grid()
-            for layer in T.serial(L):
+            for layer in T.serial(
+                T.min(T.max(only, 0), L - 1) if by_layer else 0,
+                T.Select(only < 0, L, T.min(only + 1, L)) if by_layer else L,
+            ):
                 attn.pack_rows(bf, x, 0, op_norm, layer, valid, 1, D, True)
                 T.dma_wait()
                 T.sync_grid()
@@ -235,11 +243,14 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
                 T.sync_grid()
                 run_experts(be, be, rt, e13_w, e13_s, e2_w, e2_s, experts, layer, valid, w, None, batch, layer, None, tb, n)
 
-    if slots is None:
+    if not by_layer:
         params = list(prefill.params)
-        page = params[-5]
-        del params[-5:-3]
-        buffers = {k: v for k, v in prefill.buffer_map.items() if not k.same_as(page)}
+        del params[-4]  # only
+        buffers = prefill.buffer_map
+        if slots is None:
+            page = params[-5]
+            del params[-5:-3]
+            buffers = {k: v for k, v in buffers.items() if not k.same_as(page)}
         prefill = type(prefill)(params, prefill.body, prefill.ret_type, buffers, prefill.attrs)
     prefill = prefill.with_attr("hexagon.batch_panel_loads", 1)
     return prefill.with_attr("global_symbol", f"prefill_qwen3_moe_{layers.start}_{layers.stop}")

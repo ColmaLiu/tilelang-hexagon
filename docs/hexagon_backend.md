@@ -965,6 +965,12 @@ replaces everything, and the next scan finds nothing. For a scan request:
 - At most eight reads at a time replace other records. Empty slots are filled
   without a limit.
 
+For consecutive scans of one group of records, pass its size as a fourth
+argument to `tl_pool_request_scan`. Groups of that size (1 to 256) start
+at record zero. The agent prefers to keep the group of the first id for
+reuse between scans, even after a release. A smaller pool still works.
+Scan hints read ahead outside the current group when there is space.
+
 The shares of experts found in memory, simulated with the agent's policy on
 the recorded routes of 24 real prompts, 64 decoded tokens after each, on two
 processes with a pool each:

@@ -328,6 +328,45 @@ def test_wrong_requests_change_nothing(exported, programs, tmp_path):
     assert results[-1][0] == OK and int(results[-1][1][0]) == len(PROMPT) - 1  # the context is still there
 
 
+@pytest.mark.parametrize("family", ["lfm2", "qwen3"])
+def test_pooled_prefill_groups(family, programs, no_kernels, monkeypatch, tmp_path):
+    """A full group and a tail share the token buffer but use consecutive batch indices."""
+    from tilelang.hexagon.runtime import session
+    from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe
+    from engine.weights import bundle
+    from engine.weights.q4 import build_tensors
+
+    c, w = tiny_lfm2_moe_decode() if family == "lfm2" else tiny_qwen3_moe()
+    path = str(tmp_path / "model")
+    header = bundle.write(path, c.to_dict(), *build_tensors(c, w, expert_records=True))
+    size = sum(p["nbytes"] for p in header["records"]["pieces"].values())
+    lower = session.lower_kernels
+
+    def kernels(*args, **kwargs):
+        return [(name, "tl_pool_request_scan(", params, out) for name, _, params, out in lower(*args, **kwargs)]
+
+    monkeypatch.setattr(session, "lower_kernels", kernels)
+    exported = SimpleNamespace(path=tmp_path / "package", header=path)
+    with target(monkeypatch, "v79"):
+        export.export_decoder(
+            path,
+            "model",
+            exported.path,
+            max_pos=768,
+            max_tokens=768,
+            expert_pool=c.moe.experts * size,
+            processes=1,
+            prefill_rows=128,
+            executable=False,
+        )
+    results, calls, _ = _results(programs, exported, tmp_path, ["prefill 0 650 650" + " 1" * 650])
+    assert results[0][0] == OK, results
+    assert [line for line in calls[0] if line.startswith("run ")] == [
+        "run prefill_group4 batch0=0 batch1=1 batch2=2 batch3=3 n=650 pos0=0",
+        "run prefill_group2 batch0=4 batch1=5 n=650 pos0=0",
+    ]
+
+
 def test_a_measured_4_bit_prefill_fits_whole_batches(programs, no_kernels, headers, monkeypatch, tmp_path):
     """Rejected before the model changes."""
     P = 1088

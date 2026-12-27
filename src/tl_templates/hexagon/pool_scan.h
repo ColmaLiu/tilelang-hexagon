@@ -15,12 +15,14 @@
 
 namespace tl_records {
 // Marks the ticket after `last` as a scan's. Returns its word.
-static inline page mark_scan(page p, unsigned index, uint32_t last) {
+static inline page mark_scan(page p, unsigned index, uint32_t last,
+                             uint32_t group = 0) {
   uint32_t ticket = last + 1;
   ticket += !ticket;
   page marks = line(p, index);
   marks[ticket & 1] = ticket;
-  write_back(marks, 8);
+  marks[2 + (ticket & 1)] = group;
+  write_back(marks, 16);
   written_back();
   return marks + (ticket & 1);
 }
@@ -32,13 +34,13 @@ static inline void unmark_scan(page word) {
 }
 } // namespace tl_records
 
-static __attribute__((noinline, unused)) int32_t
-tl_pool_request_scan(void *control, const int32_t *ids, int32_t n) {
+static __attribute__((noinline, unused)) int32_t tl_pool_request_scan(
+    void *control, const int32_t *ids, int32_t n, uint32_t group = 0) {
   using namespace tl_records;
   page p = (page)control;
   if (!valid(p))
     return -1;
-  page word = mark_scan(p, TL_POOL_SCAN, state(p).ticket);
+  page word = mark_scan(p, TL_POOL_SCAN, state(p).ticket, group);
   int32_t status = tl_pool_request(control, ids, n);
   if (status)
     unmark_scan(word);

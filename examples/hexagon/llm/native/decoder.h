@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -26,6 +25,7 @@ struct Config {
   int32_t window, ring; // 0 without sliding-window layers
   int32_t call_steps, max_stops;
   int32_t control_process, control_stage, control_tag;
+  int prefill_group; // maximum batches run together through each layer
   bool prefill_step; // a call of one batch has a program of its own
   std::vector<std::string> conv_states;
 };
@@ -76,7 +76,7 @@ private:
   [[noreturn]] void fail(int status, const std::string &what) const;
   void write(const std::string &view, const void *data, size_t bytes);
   void write_stops(const Tokens &stops);
-  void run(const char *program, std::initializer_list<Param> params,
+  void run(const char *program, const std::vector<Param> &params,
            Window *window = nullptr, tl_program_result *result = nullptr);
   double last_run_seconds();
 

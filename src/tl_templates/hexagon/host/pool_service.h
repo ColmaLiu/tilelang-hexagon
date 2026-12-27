@@ -224,6 +224,7 @@ struct tl_pool {
 
 #if TL_POOL_SCANS
   int scan, hint_scan; // whether these two are scans
+  uint32_t group_first, group_size;
 #endif
   int failed; // in this call
   uint32_t waited_seen;
@@ -409,15 +410,35 @@ static int tl_pool_marked(const struct tl_pool *p, unsigned index,
   return tl_pool_load(tl_pool_line(p, index) + (ticket & 1)) == ticket;
 }
 
+// Several scans of a group can reuse its records between releases.
+static int tl_pool_in_group(const struct tl_pool *p, const struct tl_slot *x) {
+  return x->record >= 0 && (uint32_t)x->record - p->group_first < p->group_size;
+}
+
 // A slot for a scan. Not that of a record which the scan still has to come to,
 // unless there is no other. Then the one that it needs last.
 static int32_t tl_pool_scan_victim(const struct tl_pool *p) {
   const struct tl_lru *l = &p->lru;
+  int32_t fallback = -1, hinted = -1;
   for (int32_t s = l->oldest; s >= 0; s = l->slot[s].newer) {
     const struct tl_slot *x = &l->slot[s];
-    if (!x->pins && x->state != TL_SLOT_READING && x->scan != p->ticket)
+    if (x->pins || x->state == TL_SLOT_READING || x->scan == p->ticket)
+      continue;
+    if (tl_pool_in_group(p, x)) {
+      if (fallback < 0)
+        fallback = s;
+    } else if (p->group_size && p->hint_scan && p->hint_n &&
+               x->hint == p->hint_ticket) {
+      if (hinted < 0)
+        hinted = s;
+    } else {
       return s;
+    }
   }
+  if (hinted >= 0)
+    return hinted;
+  if (fallback >= 0)
+    return fallback;
   for (uint32_t i = p->n; i-- > p->assigned;) {
     int32_t s = l->slot_of[p->ids[i]];
     if (s >= 0 && !l->slot[s].pins && l->slot[s].state != TL_SLOT_READING)
@@ -460,6 +481,9 @@ static void tl_pool_take_request(struct tl_pool *p, uint32_t ticket) {
   p->stalled = 0;
 #if TL_POOL_SCANS
   p->scan = tl_pool_marked(p, TL_POOL_SCAN, ticket);
+  uint32_t group = tl_pool_line(p, TL_POOL_SCAN)[2 + (ticket & 1)];
+  p->group_size = p->scan && n && group <= TL_POOL_MAX_IDS ? group : 0;
+  p->group_first = p->group_size ? ids[0] / group * group : 0;
 #endif
   ++p->requests;
   tl_pool_store(&p->ticket, ticket);
@@ -597,6 +621,7 @@ static struct tl_slot *tl_pool_start_hint(void) {
       // What this hint named has kept its place, which can be the first.
       while (p->hint_scan && s >= 0 &&
              (p->lru.slot[s].pins || p->lru.slot[s].state == TL_SLOT_READING ||
+              tl_pool_in_group(p, &p->lru.slot[s]) ||
               p->lru.slot[s].hint == p->hint_ticket))
         s = p->lru.slot[s].newer;
 #endif
@@ -901,6 +926,9 @@ static void tl_pool_begin(int process, uint32_t *schedule_page,
       continue;
     any = 1;
     p->failed = 0;
+#if TL_POOL_SCANS
+    p->group_size = 0;
+#endif
     ++p->call;
     // Forget what the last call left behind.
     tl_pool_store(&p->ticket, tl_pool_load(tl_pool_line(p, TL_POOL_REQUEST)));
