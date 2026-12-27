@@ -413,19 +413,33 @@ def combine_rows(bf, rt, valid, D: int, nw: int, first=None):
     wait(bf)
 
 
-def pool_state(control, first, E: int, slots: int) -> SimpleNamespace:
+def pool_state(control, first, E: int, slots: int, *, repeat=None, layers=0) -> SimpleNamespace:
     """A worker's state of a record pool, in a kernel body: the pool's control
     buffer, the record of the first expert of the kernel's first MoE layer,
     the ids of a request, and, for the experts of the request that have run,
-    their count (order) and the last one's slot (got)."""
+    their count (order) and the last one's slot (got). A repeated scan
+    asks to keep this layer and names the next of the stage's MoE layers."""
     return SimpleNamespace(
         control=control,
+        repeat=repeat,
+        layers=layers,
         first=first,
         slots=slots,
         ids=T.alloc_local((E,), "int32"),
         order=T.alloc_local((1,), "int32"),
         got=T.alloc_local((1,), "int32"),
     )
+
+
+@T.macro
+def prefetch_experts(pool, layer):
+    """Name all experts of MoE layer `layer` as the next ones. The agent looks
+    at them once each expert of the last request has a slot, so they take none
+    from it, and their reads run when no requested one waits."""
+    E = int(pool.ids.shape[0])
+    for e in T.serial(E):
+        pool.ids[e] = pool.first + layer * E + e
+    T.evaluate(T.call_extern("int32", "tl_pool_prefetch_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), E))
 
 
 @T.macro
@@ -438,18 +452,13 @@ def request_experts(pool, rt, layer):
         if rt.offsets[e + 1] > rt.offsets[e]:
             pool.ids[T.min(n[0], E - 1)] = pool.first + layer * E + e
             n[0] = n[0] + 1
-    T.evaluate(T.call_extern("int32", "tl_pool_request_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), n[0]))
-
-
-@T.macro
-def prefetch_experts(pool, layer):
-    """Name all experts of MoE layer `layer` as the next ones. The agent looks
-    at them once each expert of the last request has a slot, so they take none
-    from it, and their reads run when no requested one waits."""
-    E = int(pool.ids.shape[0])
-    for e in T.serial(E):
-        pool.ids[e] = pool.first + layer * E + e
-    T.evaluate(T.call_extern("int32", "tl_pool_prefetch_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), E))
+    if pool.repeat is None:
+        T.evaluate(T.call_extern("int32", "tl_pool_request_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), n[0]))
+    else:
+        group = T.Select(pool.repeat, E, 0)
+        T.evaluate(T.call_extern("int32", "tl_pool_request_scan", pool.control.access_ptr("rw"), pool.ids.access_ptr("r"), n[0], group))
+        if T.And(pool.repeat, layer + 1 < pool.layers):
+            prefetch_experts(pool, layer + 1)
 
 
 @T.macro

@@ -166,6 +166,10 @@ class Decoder:
                 self.profile_shape = bufs["profile_shape"]
 
         self.pools = [buf for key, buf in bufs.items() if key[0] == "pool"]
+        self._layer_slots = []
+        if "extra_x" in bufs:
+            extra, size = bufs["extra_x"], self.batch_x.nbytes
+            self._layer_slots = [self.batch_x, *(extra.at(i, size) for i in range(0, extra.nbytes, size))]
         self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
         if "stops" in bufs:
             self.stops = bufs["stops"]
@@ -398,9 +402,23 @@ class Decoder:
                     # The kernel's batch for n rows.
                     R = 512 if n < 1024 else 1024
                 batches = -(-n // R)
-                self._pipeline(self.prefill_first, self._staged_prefill_args(pos0, n), batches)
-                if self.qwen3:
-                    self.batch_x = self._batch_slots[(batches - 1) % len(self._batch_slots)]
+                args = self._staged_prefill_args(pos0, n)
+                if self._layer_slots:
+                    count = len(self._layer_slots)
+                    self.seconds = 0.0
+                    for start in range(0, batches, count):
+                        slots = self._layer_slots[: batches - start]
+                        if len(slots) == 1:
+                            stages.run_steps(self.session, self.stages, self.prefill_first, args, start, 1)
+                        else:
+                            indices = range(start, start + len(slots))
+                            stages.run_layer_batches(self.session, self.stages, self.prefill_first, args, slots, indices)
+                        self.seconds += self.session.last_run_seconds()
+                        self.batch_x = slots[-1]
+                else:
+                    self._pipeline(self.prefill_first, args, batches)
+                    if self.qwen3:
+                        self.batch_x = self._batch_slots[(batches - 1) % len(self._batch_slots)]
             else:
                 self.sampling.write(bytes(8))
                 self._staged_decode_steps(pos0, n, n)

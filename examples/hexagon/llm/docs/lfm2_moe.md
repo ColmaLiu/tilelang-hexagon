@@ -449,6 +449,13 @@ multiple of 128. A batch converts every expert's weights to int8, so its
 time depends little on its rows. Prompts of one or two tokens run through
 forced decode, which reads only the selected experts.
 
+On v79, a pool that holds at least one layer per process but only part of
+the model can reuse experts across batches. If the extra residuals fit,
+up to four batches go through one layer before the next, in token order.
+Each batch needs its own fp32 residual (4 MiB for 512 rows of LFM2-8B).
+While the layer runs, the pool reads ahead for the next MoE layer of the
+stage. A single batch still runs the whole stage in one call.
+
 `--profile-prefill` builds the prefill kernels with a phase profile
 ([`profile_prefill.py`](../engine/kernels/common/profile_prefill.py)), and
 `bench.py` prints the last run's pcycles by batch, layer, phase and worker:

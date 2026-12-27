@@ -346,6 +346,7 @@ def make_prefill(
     tensor_parallel: bool = False,
     slots: int | None = None,
     prefetch: bool = False,
+    by_layer: bool = False,
 ):
     """The prefill kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: batch `batch` of the n rows from
@@ -365,12 +366,16 @@ def make_prefill(
     With `slots`, the experts are in a record pool of at most that many slots,
     and the kernel takes POOL_ARGS and the record of its first MoE layer's
     first expert before pos0. With `prefetch` too, it names all experts of the
-    next MoE layer after each request, before their routes are known."""
+    next MoE layer after each request, before their routes are known.
+    With `by_layer`, a scalar before pos0 chooses one layer of the stage
+    or the whole stage (-1). Each batch keeps its own residual."""
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
     a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens, tensor_parallel=tp, slots=slots)
     if prefetch and slots is None:
         raise ValueError("only a pool of experts can prefetch them")
+    if by_layer and (slots is None or prefetch):
+        raise ValueError("a layer at a time needs a pool and uses its own prefetch")
     plan = schedule(c, shapes, layers, tb)
     if adaptive and tb != 1024:
         raise ValueError("an adaptive prefill uses a 1024-row arena")
@@ -494,6 +499,7 @@ def make_prefill(
         rank: T.int32,
         pool: T.Tensor(*(a["pool"] if slots is not None else _placeholder("int32"))),
         first_record: T.int32,
+        only: T.int32,
         pos0: T.int32,
         n: T.int32,
         batch: T.int32,
@@ -579,7 +585,9 @@ def make_prefill(
             )
             if Lm:
                 rt = routing_state(tb, E, D, top_k)
-                experts = None if slots is None else pool_state(pool, first_record, E, slots)
+                experts = (
+                    None if slots is None else pool_state(pool, first_record, E, slots, repeat=only >= 0 if by_layer else None, layers=Lm)
+                )
                 # The experts' hidden rows, in their own K-slices of w2.
                 ring_e = T.Tensor((2, DOWN_ROWS, Fe), "float16", data=column.data, scope="shared.dyn")
                 codes_e = T.alloc_shared((DOWN_ROWS, fq_e), "uint8") if fq_e != fq_d else bf.down_codes
@@ -590,7 +598,7 @@ def make_prefill(
             batch_rows = T.Select(n < 1024, 512, 1024) if adaptive else tb
             base = pos0 + batch * batch_rows
             valid = T.min(n - batch * batch_rows, batch_rows)
-            if first:
+            if first and (only <= 0 if by_layer else True):
                 for wave in T.serial(T.ceildiv(T.ceildiv(valid, ATT) * ATT - w, workers)):
                     row = T.min(wave * workers + w, tb - 1)
                     token = T.min(T.max(tokens[T.min(batch * batch_rows + row, n - 1)], 0), V - 1)
@@ -607,7 +615,10 @@ def make_prefill(
                     gang_barrier(page, w, None)
                 else:
                     T.sync_grid()
-            for layer in T.serial(L):
+            for layer in T.serial(
+                T.min(T.max(only, 0), L - 1) if by_layer else 0,
+                T.Select(only < 0, L, T.min(only + 1, L)) if by_layer else L,
+            ):
                 ai = clamp(before(layer), La - 1) if La else 0
                 ci = clamp(layer - before(layer) if La else layer, max(Lc - 1, 0))
                 if profile:
@@ -731,9 +742,10 @@ def make_prefill(
 
     # Only the arguments that this kernel has: the others would change its
     # source and cache key.
-    names = [*GANG_ARGS[:-1], "times", "control", "rank", "pool", "first_record", "pos0", "n", "batch"]
+    names = [*GANG_ARGS[:-1], "times", "control", "rank", "pool", "first_record", "only", "pos0", "n", "batch"]
     unused = (() if profile else ("times",)) + (() if tp else ("hidden", "routes", "control", "rank"))
     unused += ("pool", "first_record") if slots is None else ()
+    unused += () if by_layer else ("only",)
     if unused:
         params, dropped = [], []
         for name, param in zip(names, prefill_moe.params, strict=True):

@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 CALL_STEPS = 128
 # The producer may run one batch ahead of the consumer.
 PREFILL_SLOTS = 2
+# Keep at most this many residuals for consecutive batches of a pooled layer.
+POOL_BATCHES = 4
 
 
 @dataclass
@@ -62,6 +64,8 @@ class Stage:
     prefill_control: DeviceBuffer | None = None
     # The place of its first expert in its process's pool of experts.
     first_record: int | None = None
+    # The residual argument when a prefill can run one layer at a time.
+    residual_arg: int | None = None
 
 
 def _stages(parts, streamed=False):
@@ -356,6 +360,49 @@ def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, 
         run_steps(session, stages, first, args, s0, count, ring=ring)
         seconds += session.last_run_seconds()
     return seconds
+
+
+def run_layer_batches(session, stages, first, args, slots, batches):
+    """Keep a layer's experts for all batches that fit in the residual slots.
+    Each layer sees its batches in position order, including conv and KV writes.
+    A stage without experts can still run all its layers in one call per batch.
+    """
+    calls = []
+    for st, params in zip(stages, args, strict=True):
+        kernel = session.kernels[first + st.prefill_kernel]
+        for layer in range(len(st.layers) if st.first_record is not None else 1):
+            for batch, slot in zip(batches, slots, strict=True):
+                call = [*params, batch]
+                call[st.residual_arg] = slot
+                if st.first_record is not None:
+                    call[-4] = layer  # before pos0, n and batch
+                calls.append((kernel, st.process, call))
+    session.pipeline(calls, 1)
+
+
+def layer_batches(placement, max_tokens):
+    """Use the same kernel for every pool size, even when only one batch fits."""
+    return (
+        placement.arch == "v79"
+        and placement.expert_pool is not None
+        and placement.rows is not None
+        and (placement.adaptive or max_tokens > placement.rows)
+    )
+
+
+def reserve_layer_batches(plan, c, arch, rows, max_tokens):
+    """Try the extra residuals without displacing a layer or shrinking a pool."""
+    if arch != "v79" or not rows or not plan.pools:
+        return
+    if min(p.slots for p in plan.pools.values()) < c.moe.experts or all(p.slots == p.records for p in plan.pools.values()):
+        return
+    for count in range(min(POOL_BATCHES, -(-max_tokens // rows)), 1, -1):
+        plan.add("extra_x", (count - 1) * rows * c.dim * 4)
+        try:
+            plan.check()
+            return
+        except ValueError:
+            del plan.buffers["extra_x"]
 
 
 # The bundle's tensors stacked over layers: over every layer, the attention
@@ -1355,6 +1402,7 @@ def _lfm2_moe_buffers(
                         shape = moe_prefill.profile_shape(c, st.layers, rows, max_tokens, *profile)
                         scratch.append(((st.index, "times"), prod(shape) * 8, None))
             plan.pack((process, "prefill"), scratch, [process])
+        reserve_layer_batches(plan, c, arch, rows, max_tokens)
     return plan
 
 
@@ -1662,7 +1710,21 @@ def _lfm2_moe_prefills(c: Config, header: dict, stages: list[Stage], max_pos: in
     for rows in (1024, 512) if placement.adaptive else (placement.rows,):
         adaptive = placement.adaptive and rows == 1024
         kernels = [
-            (moe_prefill.make_prefill(c, shapes, rows, max_pos, max_tokens, layers, adaptive=adaptive, slots=slots, **grid), [])
+            (
+                moe_prefill.make_prefill(
+                    c,
+                    shapes,
+                    rows,
+                    max_pos,
+                    max_tokens,
+                    layers,
+                    adaptive=adaptive,
+                    slots=slots,
+                    by_layer=slots is not None and layer_batches(placement, max_tokens),
+                    **grid,
+                ),
+                [],
+            )
             for layers, slots in (distinct[i] for i in range(len(keys)))
         ]
         try:
@@ -1724,14 +1786,14 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
             _load_halves(session, c, header, stages, bufs, path, device_path)
         _bind_pools(stages, plan, bufs)
         prefill = (c, header, placement.rows, max_pos, max_tokens) if placement.rows else None
-        _bind_lfm2_moe(session, stages, bufs, prefill=prefill, pools=plan.pools)
+        _bind_lfm2_moe(session, stages, bufs, prefill=prefill, pools=plan.pools, by_layer=layer_batches(placement, max_tokens))
     except BaseException:
         session.close()
         raise
     return session, stages, bufs, placement
 
 
-def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None, pools=None):
+def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill=None, pools=None, by_layer=False):
     """Each stage's arguments by name: its own buffer where it has one, else
     its pair's, else the shared one, and with `prefill` (c, header, rows, max_pos,
     max_tokens), its prefill's, the scratch a view of its process's or, in a
@@ -1778,3 +1840,7 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
                 st.prefill.append(st.rank)
             if slots is not None:
                 st.prefill.append(st.first_record)
+            if by_layer:
+                st.residual_arg = names.index("batch_x")
+                if slots is not None:
+                    st.prefill.append(-1)  # whole stage for a single batch

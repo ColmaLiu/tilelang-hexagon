@@ -208,6 +208,7 @@ def test_8b_keeps_its_processes_with_a_pool(gb, layers):
     parts, both = stages.plan_lfm2_moe(c, header, 4096, "auto", 4096, target=V79, prefill_rows="auto", expert_pool=gb * 10**9)
     assert [len(st.layers) for st in parts] == layers and both.pools == plan.pools and max(both.check()) <= both.budget
     added = {key: buf.nbytes for key, buf in both.buffers.items() if key not in plan.buffers}
+    assert added.pop("extra_x") == 3 * 1024 * c.dim * 4
     assert added == {key: resident.buffers[key].nbytes for key in ("batch_x", (0, "prefill"), (1, "prefill"))}
     with pytest.raises(ValueError, match="no LFM2-MoE placement fits"):
         stages.plan_lfm2_moe(c, header, 4096, 1, 4096, target=V79, prefill_rows="auto", expert_pool=4 << 30)
@@ -223,6 +224,59 @@ def test_pool_sizes(big):
         stages.plan_qwen3(c, header, 4096, 1, 4096, target=V79, expert_pool=8 * record - 1)
     with pytest.raises(ValueError, match="room for 4 of the experts of its 11 MoE layers"):
         stages.plan_qwen3(c, header, 4096, 3, 4096, target=V79, expert_pool=20 * record)
+
+
+@pytest.mark.parametrize("packed", ["lfm2"], indirect=True)
+def test_layer_batches(packed, host_session, monkeypatch):
+    """One full group then a tail, with separate residuals and absolute batch indices."""
+    from tilelang.hexagon import target
+
+    c, _, path, header = packed
+    monkeypatch.setattr(target, "hexagon_arch", lambda _: "v79")
+    size = sum(p["nbytes"] for p in header["records"]["pieces"].values())
+    d = Decoder(path, path, 768, 768, processes=1, expert_pool=c.moe.experts * size, prefill_rows=128, prefill_workers=4)
+    try:
+        (st,) = d.stages
+        runs = []
+
+        def pipeline(calls, steps):
+            assert steps == 1
+            d.session._pipeline_plan(calls)
+            runs.append([(*args[-4:], args[st.residual_arg]) for _, _, args in calls])
+
+        monkeypatch.setattr(d.session, "pipeline", pipeline)
+        d.prefill([1] * 650, 7)
+        assert len(d._layer_slots) == 4 and d.last_run_seconds() == 0.5
+        assert runs == [
+            [(layer, 7, 650, batch, d._layer_slots[batch % 4]) for layer in range(c.layers) for batch in group]
+            for group in (range(4), range(4, 6))
+        ]
+        assert d.batch_x is d._layer_slots[1]
+        d.prefill([1] * 3, 657)
+        assert d.batch_x is d._layer_slots[0]
+        assert len(runs[-1]) == 1
+        only, pos0, n, step, residual = runs[-1][0]
+        assert (only, pos0, n, step.first, residual) == (-1, 657, 3, 0, d.batch_x)
+    finally:
+        d.close()
+
+
+@pytest.mark.parametrize("packed", ["lfm2"], indirect=True)
+def test_residual_budget(packed):
+    """Keep the pool and stage cut even if only two batches or one will fit."""
+    c, _, _, header = packed
+    rows = 128
+    size = sum(piece["nbytes"] for piece in header["records"]["pieces"].values())
+    _, plan = stages.plan_lfm2_moe(c, header, 768, 1, 768, target=V79, prefill_rows=rows, expert_pool=c.moe.experts * size)
+    slot = plan.buffers["batch_x"].nbytes
+    assert plan.buffers.pop("extra_x").nbytes == 3 * slot
+    (base,) = plan.check()
+    plan.budget = base + slot
+    stages.reserve_layer_batches(plan, c, "v79", rows, 768)
+    assert plan.buffers.pop("extra_x").nbytes == slot
+    plan.budget = base
+    stages.reserve_layer_batches(plan, c, "v79", rows, 768)
+    assert "extra_x" not in plan.buffers
 
 
 def test_a_process_can_hold_several_stages(packed):
