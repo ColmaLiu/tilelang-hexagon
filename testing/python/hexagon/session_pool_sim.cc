@@ -201,8 +201,9 @@ int main() {
   // A scan leaves its ticket in the word that the last one did not use.
   uint32_t *marks = at(TL_POOL_SCAN), *hints = at(TL_POOL_HINT_SCAN);
   for (int i = 0; i < 2; ++i) {
-    CHECK(tl_pool_request_scan(control, ids, 2) == 0);
+    CHECK(tl_pool_request_scan(control, ids, 2, i ? 32 : 0) == 0);
     CHECK(tl_gang::load(marks + ((asked + 1) & 1)) == asked + 1);
+    CHECK(marks[2 + ((asked + 1) & 1)] == (i ? 32 : 0));
     CHECK(tl_pool_wait(control, 1) == ids[1] % SLOTS);
   }
   CHECK(tl_gang::load(marks + ((asked - 1) & 1)) == asked - 1);
