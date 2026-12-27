@@ -331,16 +331,17 @@ def test_scans_fail_as_other_requests(agent, records):
     assert _checked(p) >= 8
 
 
-def test_reads_continue_and_share_large_records(agent, tmp_path):
+@pytest.mark.parametrize("span, parts", [(4 * pool.MIN_PART, 4), (12 * pool.MIN_PART - pool.PAGE, 12)])
+def test_reads_continue_and_share_large_records(agent, tmp_path, span, parts):
     a = agent()
-    span = 4 * pool.MIN_PART
     path = tmp_path / "large"
     path.write_bytes(_contents(0, 6 * span))
     p = a.pool(path, slots=2, pieces=[(0, span // 2), (span // 2, span // 2)], start=0, stride=span, records=6)
     ask = a.session.kernels[0]
     a.fault(p, SLOW, us=20000)
     ask(*p.args(RANDOM, 1, 1, 1))
-    assert a.fault(p, 0) == (5 if p.pool.direct else 4, pool.READERS)
+    # A direct pool first probes the file with a one-page read.
+    assert a.fault(p, 0) == (parts + int(p.pool.direct), pool.READERS)
     a.fault(p, SHORT)
     ask(*p.args(RANDOM, 2, 4, 2))
     a.fault(p, INTERRUPTED, after=1, count=5)

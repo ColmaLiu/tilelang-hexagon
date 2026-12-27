@@ -1153,6 +1153,12 @@ static int tl_pool_create(struct tl_pool *p, const struct tl_pool_request *r,
   p->part = (p->span + TL_POOL_READERS - 1) / TL_POOL_READERS;
   if (p->part < TL_POOL_MIN_PART)
     p->part = TL_POOL_MIN_PART;
+#ifdef __ANDROID__
+  // Keep the phone's readers busy while earlier parts are copied. Split
+  // each reader's share evenly into pieces close to half a MiB.
+  uint64_t waves = (p->part + TL_POOL_MIN_PART / 2) / TL_POOL_MIN_PART;
+  p->part = (p->part + waves - 1) / waves;
+#endif
   p->part = (p->part + TL_POOL_PAGE - 1) / TL_POOL_PAGE * TL_POOL_PAGE;
   p->parts = (uint32_t)((p->span + p->part - 1) / p->part);
   if (tl_lru_init(&p->lru, r->records, r->slots)) {

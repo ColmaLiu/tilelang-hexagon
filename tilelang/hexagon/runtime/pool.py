@@ -36,8 +36,8 @@ _MAX_PATH = 1023  # bytes of a path the agent accepts
 _CONTROL_LINES = 66  # pool_protocol.h, TL_POOL_CLEAN
 _TIMER_HZ = 19.2e6
 
-# On the phone two reads at a time give all of its 4 GB/s, one gives 2.8. A
-# record is read in as many parts as there are readers unless they get small.
+# On the phone two reads at a time give all of its 4 GB/s, one gives 2.8.
+# A reader can take several parts of a large record to overlap reads and copies.
 READERS = 4
 HINT_READERS = 2  # at most, so that a request always finds a free one
 MIN_PART = 512 << 10
