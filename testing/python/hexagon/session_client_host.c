@@ -202,9 +202,20 @@ static void cancels(void) {
 
 // ---- opens and closes ------------------------------------------------------
 
+// A sanitizer may start its own thread on the first pthread_create. Count
+// while this probe is still live and exclude exactly the probe itself.
+static void *count_threads(void *arg) {
+  *(int *)arg = entries("/proc/self/task") - 1;
+  return NULL;
+}
+
 static void opens(void) {
-  close_package(open_package()); // a sanitizer may start a thread of its own
-  int fds = entries("/proc/self/fd"), threads = entries("/proc/self/task");
+  pthread_t probe;
+  int threads;
+  assert(!pthread_create(&probe, NULL, count_threads, &threads));
+  assert(!pthread_join(probe, NULL));
+  int fds = entries("/proc/self/fd");
+  expect_resources(fds, threads);
   sigset_t before, after;
   pthread_sigmask(SIG_SETMASK, NULL, &before);
   for (int i = 0; i < 20; ++i) {
