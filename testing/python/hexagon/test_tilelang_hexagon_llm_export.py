@@ -124,12 +124,13 @@ def _open_live(name, headers, options=None):
     return d, setup
 
 
-@pytest.mark.parametrize("arch", ["v73", "v79"])
-def test_pool_export(arch, no_kernels, tmp_path, monkeypatch):
-    from engine.model.tiny import tiny_lfm2_moe_decode
+@pytest.mark.parametrize("arch, family", [("v73", "lfm2"), ("v79", "lfm2"), ("v79", "qwen3")])
+def test_pool_export(arch, family, no_kernels, tmp_path, monkeypatch):
+    from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe
     from engine.weights.q4 import build_tensors
 
-    c, w = tiny_lfm2_moe_decode()
+    c, w = tiny_lfm2_moe_decode() if family == "lfm2" else tiny_qwen3_moe()
+    slots = 3 * c.moe.top_k
     path = str(tmp_path / "model")
     header = bundle.write(path, c.to_dict(), *build_tensors(c, w, expert_records=True))
     # The stand-in for lowering has no kernel bodies. Keep the pool marker.
@@ -146,9 +147,9 @@ def test_pool_export(arch, no_kernels, tmp_path, monkeypatch):
             tmp_path / "package",
             max_pos=256,
             max_tokens=256,
-            expert_pool=12 * header["records"]["stride"],
+            expert_pool=slots * header["records"]["stride"],
             processes=2,
-            prefill_rows=128,
+            prefill_rows=128 if family == "lfm2" else None,
             executable=False,
         )
     package = load_package(tmp_path / "package")
@@ -161,8 +162,9 @@ def test_pool_export(arch, no_kernels, tmp_path, monkeypatch):
         assert [(p["offset"], p["size"]) for p in r["pieces"]] == [(p["offset"], p["nbytes"]) for p in record["pieces"].values()]
         at += r["records"] * r["stride"]
     assert sum(r["records"] for r in pools) == record["count"]
-    assert sum(r["slots"] for r in pools) == 12
-    assert {"decode", "decode_stream", "prefill"} <= package.programs.keys()
+    assert sum(r["slots"] for r in pools) == slots
+    assert {"decode", "decode_stream"} <= package.programs.keys()
+    assert ("prefill" in package.programs) == (family == "lfm2")
 
 
 @pytest.mark.parametrize("name", EXPORTED)

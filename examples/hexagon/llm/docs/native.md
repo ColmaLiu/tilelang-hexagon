@@ -32,7 +32,7 @@ bundle's [header](qwen3.md#prepare-the-bundle-and-header) is enough:
 
 A package takes 5 to 15 MB. The weights stay in the bundle.
 
-For LFM2-MoE with a [record pool](placements.md), give the records bundle
+For LFM2-MoE with a [record pool](lfm2_moe.md#experts-in-a-pool), give the records bundle
 and the total slot budget in decimal GB. For example, on the board:
 
     python export.py lfm2-8b-a1b-records.bundle --device-bundle /data/local/tmp/lfm2-8b-a1b-records.bundle \

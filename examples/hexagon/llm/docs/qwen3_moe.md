@@ -77,8 +77,8 @@ processes changes.
 A token needs 384 experts, 963 MB. Each that is not in memory is a read of
 2.5 MB. `bench.py` prints the hits, reads and waits per token. A pool needs
 room for the 8 experts of a token in each process. It works with decode
-only: `--streamed`, `--tensor-parallel`, `--overlap`, `--w8a8` and exported
-packages are rejected. When a read fails, the call raises `PoolError`, and
+only. It excludes `--streamed`, `--tensor-parallel`, `--overlap` and `--w8a8`.
+When a read fails, the Python call raises `PoolError`, and
 the `Decoder` can go on after `reset()`.
 
 [LFM2-MoE](lfm2_moe.md#experts-in-a-pool) has the same option.

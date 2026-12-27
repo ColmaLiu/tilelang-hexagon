@@ -218,8 +218,9 @@ needs a bundle that stores each expert as one record:
 
     python quantize.py --model "$MODEL" --rtn --expert-records --out lfm2-8b-a1b-records.bundle
 
-Such a bundle also runs without a pool, on every placement. With a pool,
-`--streamed`, `--tensor-parallel` and exported packages are rejected.
+Such a bundle also runs without a pool, on every placement. A pool works in
+[exported packages](native.md#export) and excludes `--streamed` and
+`--tensor-parallel`.
 [Qwen3-MoE](qwen3_moe.md#experts-in-a-pool) describes the option in full.
 
 The prefill and the decode of a process use the same pool. A batch of 512
