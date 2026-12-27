@@ -282,7 +282,7 @@ class StreamedBundleModel(_DecodeModel):
         return self._head(self._round_input(h), lambda rows: self._projection("head", 0, rows))
 
 
-# The experts' projections, which LFM2-MoE's token-batch prefill converts too.
+# The experts' projections converted by the token-batch prefill.
 MOE_KINDS = frozenset(("moe.w13", "moe.w2"))
 
 
@@ -290,9 +290,9 @@ class BundleModel(_DecodeModel):
     """The reference model on a bundle, with the device's arithmetic.
 
     With token_batch, the projections take the W8A8 prefill's integer
-    arithmetic (prefill_w8a8.py). An LFM2-MoE bundle's then runs prompts in
-    batches of `rows` (prefill_moe_w8a8.py; None: 512 rows below 1024
-    tokens, else 1024, as the adaptive kernel runs them), its experts on the
+    arithmetic (prefill_w8a8.py). A MoE bundle then runs prompts in
+    batches of `rows` (prefill_moe_w8a8.py; default 512 rows, or
+    1024 on LFM2-MoE for prompts of 1024 tokens or more), its experts on the
     rows routed to them (``_moe_prefill``)."""
 
     rows = None
@@ -302,9 +302,7 @@ class BundleModel(_DecodeModel):
         header = bundle.read_header(path)
         c = Config.from_dict(header["config"])
         if c.is_moe and prefill_int8 is not None and not token_batch:
-            raise ValueError("LFM2-MoE bundles have the decode arithmetic and the W8A8 prefill's (token_batch), no fp16 prefill")
-        if c.model_type == "qwen3_moe" and prefill_int8 is not None or token_batch and c.model_type == "qwen3_moe":
-            raise ValueError("Qwen3-MoE has no prefill kernel yet: its bundles have the decode arithmetic only")
+            raise ValueError(f"{c.family} bundles have the decode arithmetic and the W8A8 prefill's (token_batch), no fp16 prefill")
         self.header = header
         self.half_math = backend_half_tables(arch) if token_batch else None
         if token_batch:
@@ -314,7 +312,7 @@ class BundleModel(_DecodeModel):
             validate_q4(header, c)
             if c.is_moe:
                 self.prefill_int8 |= MOE_KINDS
-                self._batched, self.rows = True, rows
+                self._batched, self.rows = True, rows or (512 if c.is_qwen3 else None)
         w = {}
 
         def dequant(name):
@@ -458,7 +456,7 @@ class BundleModel(_DecodeModel):
         return self.half_math[op][x.contiguous().view(torch.int16).int() & 65535]
 
     def _layer(self, layer, x, state, slot):
-        if self.c.model_type != "qwen3" or self.half_math is None:
+        if not self.c.is_qwen3 or self.half_math is None:
             return super()._layer(layer, x, state, slot)
         p = f"model.layers.{layer}."
         h = self.normalize(x, self.w[p + "operator_norm.weight"], self.c.eps)
@@ -482,7 +480,7 @@ class BundleModel(_DecodeModel):
         w1 and w3) for the rows x: fp16, as the kernel stores them."""
         w1, w3 = self.w[p + "w1.weight"], self.w[p + "w3.weight"]
         panels = None
-        if self.half_math is not None and self.c.model_type in ("lfm2", "lfm2_moe") and len(w1.scales) == 1:
+        if self.half_math is not None and self.c.model_type in ("lfm2", "lfm2_moe", "qwen3_moe") and len(w1.scales) == 1:
 
             def safe_weights(w):
                 scale = (w.scales[0] * (1 << w.shifts[0])).view(-1, 64)
@@ -525,7 +523,7 @@ class BundleModel(_DecodeModel):
 
 
 class StreamedW8A8Model(BundleModel):
-    """Qwen3 or LFM2-MoE token-batch arithmetic, holding one layer of
+    """Qwen3, Qwen3-MoE or LFM2-MoE token-batch arithmetic, holding one layer of
     converted int8 panels (an LFM2-MoE layer's 32 experts are 0.35 GB of
     them), in batches of `rows` as BundleModel's.
 
@@ -537,12 +535,12 @@ class StreamedW8A8Model(BundleModel):
         self.header = self.decode_model.header
         c = self.decode_model.c
         validate_q4(self.header, c)
-        if c.model_type not in ("qwen3", "lfm2_moe"):
+        if c.model_type not in ("qwen3", "qwen3_moe", "lfm2_moe"):
             raise ValueError("use BundleModel for tied LFM2 bundles")
         self.prefill_int8 = projection_kinds("all")
         if c.is_moe:
             self.prefill_int8 |= MOE_KINDS
-            self._batched, self.rows, self.w2_slices = True, rows, self.decode_model.w2_slices
+            self._batched, self.rows, self.w2_slices = True, rows or (512 if c.is_qwen3 else None), self.decode_model.w2_slices
         self.half_math = backend_half_tables(arch)
         Model.__init__(self, c, {})
 

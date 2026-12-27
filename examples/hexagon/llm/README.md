@@ -13,7 +13,7 @@ the host.
 | [LFM3-1.7B](docs/lfm3.md) | fp16 bundle, cooperative checkpoints and long contexts up to 256K |
 | [Qwen3-8B](docs/qwen3.md) | GPTQ and RTN, phone and board commands, throughput, context limits and profiling |
 | [LFM2-8B-A1B](docs/lfm2_moe.md) | LFM2-MoE: host reference, RTN bundle, staged decode and W8A8 prefill on the phone and the board |
-| [Qwen3-MoE](docs/qwen3_moe.md) | Host reference, RTN bundle packed shard by shard, and resident decode stages. Qwen3-30B-A3B does not fit yet |
+| [Qwen3-MoE](docs/qwen3_moe.md) | Staged W8A8 prefill and Q4 decode, with resident experts or an expert pool |
 | [Placements](docs/placements.md) | Resident processes, streaming, both SA8650 cDSPs, overlap, tensor parallelism and mapping budgets |
 | [Running without Python](docs/native.md) | Packages that chat and generate on the device: export, `llm`, C interface |
 | [Optimization record](docs/optimization.md) | LFM2 and LFM3 measurements, kernel changes and experiments |
@@ -77,7 +77,7 @@ See the [placements and board commands](docs/lfm2_moe.md#placements).
 | [`engine/weights/`](engine/weights/) | Bundle I/O, GPTQ, RTN, fp16 conversion, panel layouts and host evaluation |
 | [`engine/kernels/common/`](engine/kernels/common/) | Weight streams, attention, KV, normalization, RoPE, sampling and profiling |
 | [`engine/kernels/lfm/`](engine/kernels/lfm/) | Q4 and fp16 decode, staged LFM2-MoE Q4 decode and W8A8 prefill, Q4, W8A8 and fp16 prefill |
-| [`engine/kernels/qwen3/`](engine/kernels/qwen3/) | Staged and tensor-parallel Q4 decode and W8A8 prefill, staged Qwen3-MoE Q4 decode |
+| [`engine/kernels/qwen3/`](engine/kernels/qwen3/) | Staged and tensor-parallel Q4 decode and W8A8 prefill, staged Qwen3-MoE prefill and decode |
 | [`engine/runtime/`](engine/runtime/) | `Decoder`, CLI options, placement checks, buffer planning, pipeline execution and export |
 | [`native/`](native/) | The device program `llm` and its C interface, for exported packages |
 

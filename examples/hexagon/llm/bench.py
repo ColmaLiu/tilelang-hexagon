@@ -15,8 +15,9 @@ Use `--stream-decode` for a dynamic tg run with one event per token.
 
 The bundle is read on the host for its header and on the device for its
 tensors (push it there once). Without a prefill kernel (`--prefill-rows
-none`), ppN runs the prompt through the decode, a token a step. Qwen3 defaults
-to 512-row W8A8 prefill on all placements, including `--tensor-parallel`.
+none`), ppN runs the prompt through the decode, a token a step. Qwen3 and
+Qwen3-MoE default to 512-row W8A8 prefill, including Qwen3 placements with
+`--tensor-parallel` and Qwen3-MoE placements with `--expert-pool`.
 Use four workers for 1024 rows or `--no-w8a8` for forced decode.
 A group-64 LFM2 Q4 bundle prefills with W8A8 on as many workers as
 the DSP runs (`--workers`); `--no-w8a8` runs the 4-bit prefill. The fp16

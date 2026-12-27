@@ -102,12 +102,12 @@ static int current_rank() { return fibers[running].rank; }
 
 WORKERS = """
 #pragma once
-alignas(2048) static uint8_t arenas[2][4][1 << 20];
+alignas(2048) static uint8_t arenas[2][4][2 << 20];
 static unsigned arrived[2], epoch[2];
 // Gang barriers that each member entered and left. From the barrier `failing`
 // on none waits, as after a timeout.
 static unsigned entered[2], left[2], failing;
-static unsigned tl_vtcm_worker_arenas(unsigned n, unsigned shared = 0) { assert(n <= sizeof arenas[0][0]); return n; }
+static unsigned tl_vtcm_worker_arenas(unsigned n, unsigned shared = 0) { assert(4 * n + shared <= 8 << 20); return n; }
 template<class DMA> struct tl_cooperative_dma_scope {
   tl_cooperative_dma_scope(DMA&, int) {}
 };

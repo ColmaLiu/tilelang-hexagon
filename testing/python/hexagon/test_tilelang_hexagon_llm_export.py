@@ -124,8 +124,8 @@ def _open_live(name, headers, options=None):
     return d, setup
 
 
-@pytest.mark.parametrize("arch, family", [("v73", "lfm2"), ("v79", "lfm2"), ("v79", "qwen3")])
-def test_pool_export(arch, family, no_kernels, tmp_path, monkeypatch):
+@pytest.mark.parametrize("arch, family, rows", [("v73", "lfm2", 128), ("v79", "lfm2", 128), ("v79", "qwen3", None), ("v73", "qwen3", 128)])
+def test_pool_export(arch, family, rows, no_kernels, tmp_path, monkeypatch):
     from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe
     from engine.weights.q4 import build_tensors
 
@@ -149,7 +149,7 @@ def test_pool_export(arch, family, no_kernels, tmp_path, monkeypatch):
             max_tokens=256,
             expert_pool=slots * header["records"]["stride"],
             processes=2,
-            prefill_rows=128 if family == "lfm2" else None,
+            prefill_rows=rows,
             executable=False,
         )
     package = load_package(tmp_path / "package")
@@ -164,7 +164,7 @@ def test_pool_export(arch, family, no_kernels, tmp_path, monkeypatch):
     assert sum(r["records"] for r in pools) == record["count"]
     assert sum(r["slots"] for r in pools) == slots
     assert {"decode", "decode_stream"} <= package.programs.keys()
-    assert ("prefill" in package.programs) == (family == "lfm2")
+    assert ("prefill" in package.programs) == (rows is not None)
 
 
 @pytest.mark.parametrize("name", EXPORTED)

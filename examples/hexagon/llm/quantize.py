@@ -40,7 +40,8 @@ token more. WikiText-2 perplexity (40 windows of 1024 tokens; bf16 16.29):
 arithmetic: its dequantized weights, and each projection's input rounded to
 int16 with one scale per row, as the decode kernels do. Use --prefill for
 the FP16 prefill reference or --w8a8 for token-batch integer prefill
-(LFM2-MoE: its W8A8 prefill, each window a 1024-row batch).
+(each window in two 512-row batches on Qwen3-MoE or one 1024-row batch
+on LFM2-MoE).
 """
 
 from __future__ import annotations
@@ -121,9 +122,7 @@ def main():
         config = Config.from_dict(bundle.read_header(args.eval)["config"])
         windows = text_windows(args.model, args.text or _wikitext("test"), config.bos, args.windows)
         if args.prefill or args.w8a8:
-            if config.model_type == "qwen3_moe":
-                p.error("Qwen3-MoE has no prefill kernel yet. Evaluate its bundle without --prefill and --w8a8")
-            if config.model_type in ("qwen3", "lfm2_moe"):
+            if config.is_qwen3 or config.is_moe:
                 if args.prefill:
                     p.error("Qwen3 and LFM2-MoE support --w8a8 or streamed decode evaluation")
                 model = StreamedW8A8Model(args.eval, arch=args.arch)

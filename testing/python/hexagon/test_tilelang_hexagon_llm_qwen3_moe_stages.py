@@ -72,10 +72,10 @@ def test_plan_says_that_the_30b_does_not_fit(tmp_path):
         ({"streamed_kv": True}, "keeps its weights, experts and KV resident"),
         ({"tensor_parallel": True}, "splits its layers over processes only"),
         ({"overlap": True}, "splits its layers over processes only"),
-        ({"w8a8": True}, "no prefill kernel yet"),
-        ({"prefill_rows": 512}, "no prefill kernel yet"),
+        ({"w8a8": True, "prefill_rows": None}, "conflicts with --w8a8"),
+        ({"prefill_rows": 512, "w8a8": False}, "conflicts with --prefill-rows"),
         ({"profile_prefill": True}, "--profile-prefill requires"),
-        ({"prefill_workers": 4}, "--workers requires"),
+        ({"prefill_workers": 4, "prefill_rows": None}, "--workers requires"),
         ({"max_pos": 128}, "256-aligned"),
         ({"processes": 4}, "Qwen3-MoE --processes must be auto or 1 to 3"),
     ],
@@ -91,7 +91,7 @@ def test_bindings(model, host_session, options):
     """Every argument has its registered size times the stage's layers, and
     each stack holds the stage's slice of the bundle."""
     h = bundle.read_header(model)
-    d = Decoder(model, max_pos=512, max_tokens=300, **options)
+    d = Decoder(model, max_pos=512, max_tokens=300, prefill_rows=None, **options)
     try:
         assert d.qwen3 and not d.moe and d.prefill_rows is None and not d.w8a8
         assert len(d.stages) == options.get("processes", len(options.get("domains", [0])))
@@ -127,7 +127,7 @@ def test_decoder_in_the_simulator(model, monkeypatch, tmp_path, processes):
     monkeypatch.setattr(target, "hexagon_arch", lambda _: arch)
     monkeypatch.setattr(runtime, "Session", SimSession)
     monkeypatch.setattr(SimSession, "workdir", tmp_path)
-    d = Decoder(model, max_pos=256, max_tokens=64, processes=processes)
+    d = Decoder(model, max_pos=256, max_tokens=64, processes=processes, prefill_rows=None)
     try:
         assert len(d.stages) == processes
         ids, logits = d.run(PROMPT, 0, STEPS, len(PROMPT))

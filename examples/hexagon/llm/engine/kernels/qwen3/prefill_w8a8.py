@@ -62,7 +62,6 @@ HD = 128
 # HMX requantization fusion. The other 864 KiB overlay the phases.
 PRIVATE_BYTES = (896 - 32) * 1024
 EPILOGUE_OFFSET = 652 * 1024
-RESULT_OFFSET = EPILOGUE_OFFSET + 8 * R * HD
 V_BYTES = 2 * KEYS * HD * 2  # two fp16 slots
 
 
@@ -101,10 +100,29 @@ def _panels(work, width, count):
     return SimpleNamespace(tile=tile, w=weights)
 
 
-def buffers(plan, w, x, hid, partial, eps, profile, split_v, x_base, tp, d_col, f_col):
-    width = max(plan.d, plan.f)
+def buffers(
+    plan,
+    w,
+    x,
+    hid,
+    partial,
+    eps,
+    profile,
+    split_v,
+    x_base,
+    tp,
+    d_col,
+    f_col,
+    *,
+    arena=PRIVATE_BYTES,
+    offset=EPILOGUE_OFFSET,
+    panel_counts=None,
+):
+    if panel_counts is None:
+        panel_counts = {plan.f: plan.pair, plan.d: plan.parts * 2}
+    width = max(panel_counts)
     # A split V load has its own allocation, carved out of the same budget.
-    size = PRIVATE_BYTES - V_BYTES if split_v else PRIVATE_BYTES
+    size = arena - V_BYTES if split_v else arena
     work = T.alloc_shared((size,), "uint8", align=2048)
     return SimpleNamespace(
         plan=plan,
@@ -116,14 +134,15 @@ def buffers(plan, w, x, hid, partial, eps, profile, split_v, x_base, tp, d_col, 
         work=work,
         aq=T.alloc_global((2 * plan.tb, width), "uint8", scope="global.vtcm"),
         sa=T.alloc_global((2 * plan.tb,), "float32", scope="global.vtcm"),
-        panels={k: _panels(work, k, plan.parts * 2 if k == plan.d else plan.pair) for k in sorted({plan.d, plan.f})},
+        panels={k: _panels(work, k, panel_counts[k]) for k in sorted(panel_counts)},
         sw=[T.alloc_shared((B,), "float32") for _ in range(4)],
         bias=[T.alloc_shared((B,), "int32") for _ in range(4)],
         shift=[T.alloc_shared((B,), "int32") for _ in range(4)],
         narrow=[T.alloc_shared((R, B), "int16") for _ in range(4)],
-        gate_out=workspace_view(work, (R, B), "float16", EPILOGUE_OFFSET),
-        acc=workspace_view(work, (R, B), "float32", EPILOGUE_OFFSET),
-        residual=workspace_view(work, (R, B), "float32", EPILOGUE_OFFSET + R * B * 4),
+        offset=offset,
+        gate_out=workspace_view(work, (R, B), "float16", offset),
+        acc=workspace_view(work, (R, B), "float32", offset),
+        residual=workspace_view(work, (R, B), "float32", offset + R * B * 4),
         eps=eps,
         x=x,
         x_base=x_base,
@@ -368,10 +387,10 @@ def head_chunk(bf, row, col, io, layer, base, valid):
     H = int(io.queries.shape[0])
     KH = int(io.k.shape[0])
     max_pos = int(io.cos.shape[0])
-    offset = EPILOGUE_OFFSET
+    offset = bf.offset
     values = workspace_view(bf.work, (R, HD), "float32", offset)
     squares = workspace_view(bf.work, (R, HD), "float32", offset + 4 * R * HD)
-    result = workspace_view(bf.work, (R, HD), "float16", RESULT_OFFSET)
+    result = workspace_view(bf.work, (R, HD), "float16", offset + 8 * R * HD)
     for half in list(range(2)):
         for i, j in T.Parallel(R, B):
             values[i, half * B + j] = pair_sum(bf, row, half, i, j)
@@ -471,7 +490,8 @@ def clear_tail(fa, slot, end):
 
 
 @T.macro
-def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
+def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int, splits: int = 1):
+    """A job owns `group` queries. Large GQA groups use `splits` jobs per KV head."""
     nw = bf.plan.workers
     clock = bf if bf.profile else None
     tiles = T.ceildiv(valid, ATT)
@@ -484,14 +504,14 @@ def flash(bf, io, fa, layer, base, valid, group: int, heads: int, max_pos: int):
         if active:
             for h in T.serial(group):
                 T.dma_copy(io.queries[kvh * group + h, row : row + ATT, :], fa.q[h, :, :])
-            fetch_kv(io, fa, layer, kvh, 0, max_pos)
+            fetch_kv(io, fa, layer, kvh // splits if splits > 1 else kvh, 0, max_pos)
         # A worker may have no job or a shorter prefix. All workers must
         # reach the same checkpoints, each after complete HMX stores.
         for kb in T.serial(T.ceildiv(base + valid, KEYS)):
             if active and kb < blocks:
                 flash_stamp(clock)
                 if kb + 1 < blocks:
-                    fetch_kv(io, fa, layer, kvh, kb + 1, max_pos)
+                    fetch_kv(io, fa, layer, kvh // splits if splits > 1 else kvh, kb + 1, max_pos)
                     T.dma_wait(2)
                 else:
                     T.dma_wait()

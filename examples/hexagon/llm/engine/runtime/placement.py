@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from ..kernels.common import profile_decode as prof
-from ..kernels.qwen3.prefill_w8a8 import schedule
+from ..kernels.qwen3 import prefill_moe_w8a8, prefill_w8a8
 from ..model.config import Config
 from ..weights.w8a8 import validate_q4
 
@@ -67,7 +67,7 @@ def select_w8a8(header: dict, prefill_rows, w8a8: bool | None, *, config=None) -
         except ValueError as error:
             reason = str(error)
     if reason is not None:
-        if w8a8 or (config.model_type in ("qwen3", "lfm2_moe") and prefill_rows is not None):
+        if w8a8 or (config.model_type in ("qwen3", "qwen3_moe", "lfm2_moe") and prefill_rows is not None):
             raise ValueError(f"the W8A8 prefill is unavailable: {reason} (--w8a8)")
         return False
     if config.model_type in ("lfm2", "lfm2_moe") and prefill_rows != "auto" and (prefill_rows <= 0 or prefill_rows % 128):
@@ -150,14 +150,16 @@ def _moe_options(*, streamed_kv, overlap, prefill_rows, w8a8, profile_decode):
 
 
 def _qwen3_moe_options(*, streamed, overlap, tensor_parallel, prefill_rows, w8a8):
-    """Qwen3-MoE runs resident decode stages, and prompts through forced
-    decode. Reject the rest."""
+    """Only the expert weights can be paged."""
     if streamed:
         raise ValueError("Qwen3-MoE keeps its weights, experts and KV resident. Remove --streamed and --streamed-kv")
     if tensor_parallel or overlap:
         raise ValueError("Qwen3-MoE splits its layers over processes only. Remove --tensor-parallel and --overlap")
-    if w8a8 or prefill_rows not in ("auto", None):
-        raise ValueError("Qwen3-MoE has no prefill kernel yet: prompts run through forced decode. Remove --w8a8 and --prefill-rows")
+    if w8a8 is False:
+        if prefill_rows not in ("auto", None):
+            raise ValueError(f"--no-w8a8 uses forced decode on Qwen3-MoE and conflicts with --prefill-rows {prefill_rows}")
+        return None
+    return prefill_rows
 
 
 def _expert_pool_options(c, header, expert_pool, *, streamed, overlap, tensor_parallel):
@@ -229,6 +231,8 @@ def normalize_placement(
     if expert_pool is not None:
         _expert_pool_options(c, header, expert_pool, streamed=streamed, overlap=overlap, tensor_parallel=tensor_parallel)
     if qwen3 and c.is_moe:
+        if profile_prefill:
+            raise ValueError("--profile-prefill requires a model other than Qwen3-MoE")
         prefill_rows = _qwen3_moe_options(
             streamed=streamed, overlap=overlap, tensor_parallel=tensor_parallel, prefill_rows=prefill_rows, w8a8=w8a8
         )
@@ -289,7 +293,7 @@ def normalize_placement(
     arch = None
     if staged or workers is not None:
         arch = "v73" if offline and target is None and domains and 4 in domains else target_arch(target)
-    if c.is_moe and rows and workers is None:
+    if c.is_moe and not qwen3 and rows and workers is None:
         # The DSP's worker capacity, which the stages' cooperative grids take.
         workers = 6 if arch == "v79" and not tensor_parallel else 4
     if qwen3 and rows and workers is None:
@@ -297,7 +301,8 @@ def normalize_placement(
     if tensor_parallel and rows and workers != 4:
         raise ValueError(f"--tensor-parallel W8A8 prefill needs four workers per cDSP, got --workers {workers}")
     if qwen3 and rows:
-        schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
+        kernel = prefill_moe_w8a8 if c.is_moe else prefill_w8a8
+        kernel.schedule(c, {k: t["shape"] for k, t in header["tensors"].items()}, rows, workers)
     if not offline and arch in ("v73", "v79") and workers is not None:
         capacity = 4 if arch == "v73" else 6
         if workers > capacity:

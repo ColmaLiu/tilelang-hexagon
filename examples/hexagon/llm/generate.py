@@ -10,8 +10,9 @@ Each `--prompt` (it repeats) is answered from a fresh conversation; `--chat`
 holds one conversation from stdin, a turn a line. Add `--reuse-prefix` to
 resume a compatible device context between turns. `--temperature` samples, with
 `--seed` (greedy at 0, the default). A group-64 LFM2 Q4 bundle prefills with the
-token-batch W8A8 kernel unless `--no-w8a8`. Qwen3 also defaults to W8A8 and
-uses forced decode with ``--no-w8a8``, and so does LFM2-MoE.
+token-batch W8A8 kernel unless `--no-w8a8`. Qwen3, Qwen3-MoE and LFM2-MoE default
+to W8A8 and use forced decode with `--prefill-rows none`. Both MoE models
+can share an expert pool between prefill and decode (`--expert-pool GB`).
 LFM3's and Qwen3's chat templates have the reply think
 first, in a <think> section; `--no-think` asks for the answer alone. The
 checkpoint directory needs only the tokenizer's files.

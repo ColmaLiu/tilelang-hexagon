@@ -64,13 +64,11 @@ class Decoder:
     four v73 workers. Its 1024-row schedule uses four workers on either.
     Tensor parallelism uses four workers per cDSP. For any Qwen3
     placement, set w8a8=False or prefill_rows=None for decode only.
-    Qwen3-MoE has no prefill: its prompts run through the decode.
-    Set profile_prefill to record phase cycles.
+    Qwen3-MoE uses the same batch sizes. It has no phase profile.
 
     `expert_pool` bytes hold the experts of LFM2-MoE or Qwen3-MoE, over all
-    processes, and everything else stays resident. The kernels, LFM2-MoE's
-    prefill too, read an expert that is not there from `device_path` when a
-    token needs it. The tokens and logits are those of all experts in memory.
+    processes, and everything else stays resident. Both prefill and decode read missing
+    experts from `device_path`. The tokens and logits are those of all experts in memory.
     The bundle needs its experts in records. pool_stats() counts the reads.
     When one fails, the call raises PoolError and leaves a partly updated
     context: reset() before the next one."""
@@ -140,8 +138,9 @@ class Decoder:
                 size = placement.rows * c.dim * 4
                 self._batch_slots = [root.at(i, size) for i in range(0, root.nbytes, size)] if placement.overlap else [root]
                 self.batch_x = self._batch_slots[0]
-                key = "prefill_times" if placement.tensor_parallel else "times"
-                self.phase_times = [bufs[st.index, key] for st in self.stages]
+                if not c.is_moe:
+                    key = "prefill_times" if placement.tensor_parallel else "times"
+                    self.phase_times = [bufs[st.index, key] for st in self.stages]
             if placement.profile_decode:
                 self.decode_times = [bufs[st.index, "times"] for st in self.stages]
         elif self.moe:

@@ -2,7 +2,7 @@
 
 from ..model.config import Config
 from .lfm import decode_moe_q4 as lfm_moe_decode, decode_q4 as lfm_decode, prefill_moe_w8a8 as lfm_moe_prefill, prefill_w8a8 as lfm_prefill
-from .qwen3 import decode_q4 as qwen3_decode, prefill_w8a8 as qwen3_prefill
+from .qwen3 import decode_q4 as qwen3_decode, prefill_moe_w8a8 as qwen3_moe_prefill, prefill_w8a8 as qwen3_prefill
 
 
 def make_decode(c: Config, shapes: dict, max_pos: int, max_tokens: int, layers: range | None = None, *, cooperative: bool = True):
@@ -23,13 +23,15 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, pr
     DSP capacity. Qwen3 runs a layer range with four or six workers, and
     LFM2-MoE with any count (lfm/prefill_moe_w8a8.py)."""
     c.require_device_model(fp16=False)
-    if c.model_type == "qwen3_moe":
-        raise ValueError("Qwen3-MoE has no prefill kernel yet. Forced decode serves its prompts")
-    if c.is_moe:
+    if c.is_moe and not c.is_qwen3:
         return lfm_moe_prefill.make_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, adaptive=adaptive, profile=profile)
-    if c.model_type == "qwen3":
+    if c.is_qwen3:
         if adaptive:
             raise ValueError("Qwen3 uses a fixed batch size per pipeline step")
+        if c.is_moe:
+            if profile:
+                raise ValueError("Qwen3-MoE has no phase profile")
+            return qwen3_moe_prefill.make_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, target=target)
         return qwen3_prefill.make_prefill(c, shapes, tb, max_pos, max_tokens, layers, workers=workers, profile=profile, target=target)
     return lfm_prefill.make_prefill(
         c, shapes, tb, max_pos, max_tokens, layers, workers=workers, profile=profile, adaptive=adaptive, target=target
