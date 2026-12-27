@@ -15,7 +15,7 @@ import tilelang.hexagon.runtime.session as runtime
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 from engine.kernels.lfm import decode_moe_q4 as moe  # noqa: E402
 from engine.kernels.lfm import prefill_moe_w8a8 as moe_prefill  # noqa: E402
-from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
+from engine.kernels.qwen3 import decode_q4 as qwen, prefill_moe_w8a8 as qwen_prefill  # noqa: E402
 from engine.model.config import Config  # noqa: E402
 from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe  # noqa: E402
 from engine.runtime import stages  # noqa: E402
@@ -262,13 +262,20 @@ def test_rejected_requests(packed, monkeypatch, options, message):
         Decoder(path, **{"device_path": path, "max_pos": 256, "max_tokens": 64, "expert_pool": 1 << 30, **options})
 
 
-@pytest.mark.parametrize("options", [{"w8a8": True}, {"prefill_rows": 512}])
-def test_qwen3_moe_has_no_prefill_with_a_pool_either(packed, options):
-    c, _, path, _ = packed
-    if not c.is_qwen3:
-        pytest.skip("LFM2-MoE has one")
-    with pytest.raises(ValueError, match="no prefill kernel yet"):
-        Decoder(path, path, 256, 64, expert_pool=1 << 30, **options)
+def test_qwen3_moe_prefill_buffers(big):
+    c, header = big
+    args = (c, header, 4096, "auto", 4096)
+    _, decode = stages.plan_qwen3(*args, target=V79, expert_pool=8_000_000_000)
+    parts, both = stages.plan_qwen3(*args, target=V79, expert_pool=8_000_000_000, rows="auto")
+    assert both.pools == decode.pools and max(both.check()) <= both.budget
+    assert both.buffers["batch_x"].nbytes == 512 * 2048 * 4
+    for st in parts:
+        i = st.process
+        assert both.views[i, "hid"][2] == both.views[i, "queries"][2] == 512 * 4096 * 2
+        assert both.views[i, "codes"][2] == 512 * 2048
+        assert both.views[i, "expert_out"][2] == 512 * 9 * 2048 * 4
+        assert (i, "partial") not in both.views
+        assert both.check()[i] - decode.check()[i] == both.buffers["batch_x"].nbytes + both.buffers[i, "prefill"].nbytes
 
 
 def test_rejected_bundles(packed, tmp_path):
@@ -296,7 +303,7 @@ def test_bindings(packed, host_session, processes):
     size = sum(p["nbytes"] for p in header["records"]["pieces"].values())
     d = Decoder(path, path, 256, 64, processes=processes, expert_pool=(len(c.moe_layers) * K + 5) * size)
     try:
-        assert (d.prefill_rows, d.w8a8) == ((None, False) if c.is_qwen3 else (512, True))
+        assert (d.prefill_rows, d.w8a8) == (512, True)
         assert len(d.pools) == processes
         assert len(d.stages) == (processes if c.is_qwen3 else c.layers)
         assert sum(pool.slots for pool in d.pools) <= len(c.moe_layers) * K + 5
@@ -312,13 +319,16 @@ def test_bindings(packed, host_session, processes):
             named = dict(zip(args, st.decode))
             assert [named[name].id for name in EXPERTS] == [buf.id for buf in pool.buffers]
             assert named["pool"].id == pool.control.id and named["pool"].offset == 0
-            assert st.decode[len(args) :] == ([len(st.layers), 0] if c.is_qwen3 else [offset])
+            assert st.decode[len(args) :] == ([len(st.layers), offset] if c.is_qwen3 else [offset])
             assert st.first_record == offset and pool.path == path
             offsets[st.process] += sum(map(c.is_moe_layer, st.layers)) * E
             if d.prefill_rows:
-                same = dict(zip(moe_prefill.POOL_ARGS, st.prefill))
-                assert all(same[name] is named[name] for name in (*EXPERTS, "pool", "kv_k", "conv_state"))
-                assert st.prefill[len(moe_prefill.POOL_ARGS) :] == [offset]
+                names = qwen_prefill.buffer_args(c, True) if c.is_qwen3 else moe_prefill.POOL_ARGS
+                same = dict(zip(names, st.prefill))
+                assert all(same[name] is named[name] for name in (*EXPERTS, "pool", "kv_k", "kv_v", "moe.router"))
+                if not c.is_qwen3:
+                    assert same["conv_state"] is named["conv_state"]
+                assert st.prefill[len(names) :] == [offset]
         assert offsets == [p.records for p in pools]
         assert d.pool_stats() == (0,) * 6
     finally:

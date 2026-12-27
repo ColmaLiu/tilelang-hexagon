@@ -9,10 +9,9 @@ weights are scaled to sum to one.
 Qwen3-30B-A3B has 15.4 GB of experts, and a phone's four DSP processes hold
 at most 40 of its 48 layers with all of them. With
 [`--expert-pool`](#experts-in-a-pool), memory holds only some experts and the
-kernels read the others from the bundle while they run. The whole model is
-then planned and compiled for a phone, but it has not run on one yet. On an
-SM8750 phone, a small random model's greedy tokens equal the host reference's
-on one, two and three processes.
+kernels read the others from the bundle while they run. The stages of
+the 30B compile for the SM8750 phone and SA8650P board. The device checks
+below use a small random model.
 
 ## Pack a bundle
 
@@ -47,9 +46,48 @@ A bundle whose experts fit runs through `Decoder`, `generate.py` and
     python generate.py model.bundle /data/local/tmp/model.bundle MODEL_DIR --processes 2 --prompt "What is 17 times 23?"
 
 A process holds up to 10 layers of the 30B's shapes, since the experts' w1
-and w3 of a stage share a buffer below 2 GiB. There is no prefill kernel, so
-a prompt takes one decode step per token. `--streamed`, `--streamed-kv`,
-`--tensor-parallel`, `--overlap` and `--w8a8` are rejected.
+and w3 of a stage share a buffer below 2 GiB. The default prefill runs
+512 rows per batch. Use `--prefill-rows 128`, `256`, `512` or `1024` to
+set it, or `--prefill-rows none` for forced decode, one token per step.
+
+## Prefill kernel
+
+[`prefill_moe_w8a8.py`](../engine/kernels/qwen3/prefill_moe_w8a8.py)
+uses the same Q4 weights and KV cache as decode. It converts weight panels
+to int8 for HMX. The 30B has eight queries per KV head. Each attention
+job handles four queries (two with 1024 rows), with Qwen3's per-head
+normalization and RoPE. Two 2048-column slices of the output projection
+reduce the 4096 attention channels to the 2048 residual channels.
+
+The [shared expert loop](../engine/kernels/common/moe_prefill.py) groups
+rows by expert after softmax routing. It runs each selected expert once
+per batch and folds the routing weight into the input scale of w2. The
+residual adds the eight outputs in selection order. With a pool the first
+worker requests the active experts in that same traversal order and
+releases each slot after every worker has finished reading it.
+
+`generate.py` leaves the last prompt token for decode. Prefill rounds
+activations differently from forced decode, so routes and tokens can
+differ. Use `quantize.py --eval BUNDLE --model MODEL_DIR --w8a8` for the
+host prefill arithmetic and omit `--w8a8` for the decode arithmetic.
+
+### Accuracy
+
+The [tiny model test](../../../../testing/python/hexagon/test_tilelang_hexagon_llm_qwen3_moe_prefill.py)
+uses two layers, 16 experts, four workers and 128-row batches. It applies
+the host head to the prefill residuals and reads the device logits for the
+three tokens that follow. These are the largest absolute differences
+divided by the reference peak, over two prompts and one or two processes.
+
+| device | prefill logits vs W8A8 host | following logits vs host | last prefill logits vs forced decode |
+|---|---:|---:|---:|
+| SM8750 | 0.000006 | 0.00041 | 0.049 |
+| SA8650P | 0.013 | 0.0041 | 0.048 |
+
+Both paths matched their own host reference on all six greedy tokens.
+They agreed with each other on five. On both devices, the residuals,
+KV, logits and tokens with the minimum, middle and full pools matched
+the resident runs bit for bit.
 
 ## Experts in a pool
 
@@ -57,17 +95,21 @@ a prompt takes one decode step per token. `--streamed`, `--streamed-kv`,
 
 `--expert-pool GB` is the memory for experts, over all processes. Each
 process gets a share by its number of layers and keeps the experts that were
-used last. All other weights and the KV cache stay resident. The tokens are
-those of a run with every expert in memory. The planner takes the fewest
-processes that fit. For Qwen3-30B-A3B on a phone at 4096 positions:
+used last. All other weights and the KV cache stay resident. Prefill and
+decode share the pool. With the same batch size their results match a
+resident run bit for bit.
+
+The planner takes the fewest processes that fit. These Qwen3-30B-A3B
+plans for a phone at 4096 positions include a shared 4 MiB residual and
+45 MiB of scratch per process for 512-row batches.
 
 | pool | processes | layers | experts in memory, of 6144 | mapped by a process | all buffers |
 |---|---|---|---|---|---|
-| 4 GB | 2 | 24, 24 | 1594 | 2.8 GB | 5.6 GB |
-| 6 GB | 2 | 24, 24 | 2392 | 3.8 GB | 7.6 GB |
-| 8 GB | 3 | 16, 17, 15 | 3190 | 3.1 to 3.3 GB | 9.6 GB |
-| 10 GB | 4 | 11, 13, 13, 11 | 3988 | 2.8 to 3.0 GB | 11.6 GB |
-| 12 GB | 4 | 11, 13, 13, 11 | 4786 | 3.3 to 3.5 GB | 13.6 GB |
+| 4 GB | 2 | 24, 24 | 1594 | 2.83 GB | 5.66 GB |
+| 6 GB | 2 | 24, 24 | 2392 | 3.83 GB | 7.66 GB |
+| 8 GB | 3 | 16, 17, 15 | 3190 | 3.16 to 3.34 GB | 9.70 GB |
+| 10 GB | 4 | 11, 13, 13, 11 | 3988 | 2.87 to 3.01 GB | 11.75 GB |
+| 12 GB | 4 | 11, 13, 13, 11 | 4786 | 3.33 to 3.56 GB | 13.75 GB |
 
 The w1 and w3 codes of a process's slots share one buffer below 2 GiB, so a
 process holds at most 1365 experts. The kernels do not depend on the pool's
@@ -76,12 +118,19 @@ processes changes.
 
 A token needs 384 experts, 963 MB. Each that is not in memory is a read of
 2.5 MB. `bench.py` prints the hits, reads and waits per token. A pool needs
-room for the 8 experts of a token in each process. It works with decode
-only. It excludes `--streamed`, `--tensor-parallel`, `--overlap` and `--w8a8`.
-When a read fails, the Python call raises `PoolError`, and
-the `Decoder` can go on after `reset()`.
+room for the 8 experts of a token in each process. A long prompt can use all
+128 experts of a layer. At 512 rows that can mean reading all 15.4 GB of
+experts in one cold batch. The memory plan alone does not establish safe
+call durations on a board with a watchdog.
+
+`--streamed`, `--streamed-kv`, `--tensor-parallel`, `--overlap` and phase
+profiling are unsupported with a pool. When a read fails, the Python
+call raises `PoolError`, and the `Decoder` can go on after
+`reset()`.
 
 [LFM2-MoE](lfm2_moe.md#experts-in-a-pool) has the same option.
+
+    python bench.py qwen3-30b-a3b.header /data/local/tmp/qwen3-30b-a3b.bundle --expert-pool 8 --pp 512 --tg 64
 
 ## Decode kernel
 

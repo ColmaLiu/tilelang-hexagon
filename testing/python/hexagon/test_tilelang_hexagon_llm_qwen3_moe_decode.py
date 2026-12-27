@@ -109,7 +109,7 @@ def test_stages_reject_what_the_kernel_cannot_run(real):
     # A stage's experts are one buffer below 2 GiB.
     with pytest.raises(ValueError, match="11 layers exceed one buffer, which holds 10 layers"):
         qwen.make_decode(c, shapes, 4096, 4096, range(11))
-    with pytest.raises(ValueError, match="no prefill kernel yet"):
+    with pytest.raises(ValueError, match="resident experts exceed one buffer"):
         make_prefill(c, shapes, 128, 4096, 4096, workers=4)
 
 

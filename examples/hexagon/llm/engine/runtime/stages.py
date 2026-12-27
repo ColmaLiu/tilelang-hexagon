@@ -24,7 +24,7 @@ from ..kernels.common.profile_prefill import PROFILE_WORDS
 from ..kernels.common.q4 import NW
 from ..kernels.lfm import decode_fp16 as fp, decode_moe_q4 as moe, prefill_fp16, prefill_moe_w8a8 as moe_prefill
 from ..kernels.lfm.decode_q4 import rope_tables as lfm_rope_tables
-from ..kernels.qwen3 import decode_q4 as q, prefill_w8a8
+from ..kernels.qwen3 import decode_q4 as q, prefill_moe_w8a8 as q_moe_prefill, prefill_w8a8
 from ..model.config import Config
 from ..weights import bundle
 from ..weights.panels import TILE
@@ -651,6 +651,23 @@ def slot_limit(header: dict) -> int:
     return min(records["count"], ((1 << 31) - 1) // max(piece["nbytes"] for piece in records["pieces"].values()))
 
 
+def _register_pool(kernel, names):
+    """Register one slot. The binding checks the pool's actual size."""
+    params = kernel[2]
+    for k in map(names.index, EXPERTS):
+        params[k] = replace(params[k], shape=[1, *params[k].shape[1:]])
+
+
+def _check_moe_args(session, pools, st, kernel, names, args):
+    params = session.kernels[kernel].plans[: len(names)]
+    for name, buf, param in zip(names, args, params, strict=True):
+        nbytes = param.nbytes
+        if st.first_record is not None and name in EXPERTS:
+            nbytes *= pools[st.process].slots
+        if buf.nbytes != nbytes:
+            raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {nbytes}")
+
+
 def _bind_pools(stages: list[Stage], plan: BufferPlan, bufs: dict):
     """The slots and the control page of its process's pool among the buffers of each stage that has experts."""
     for st in stages:
@@ -831,7 +848,10 @@ def _qwen3_buffers(
             plan.add("prefill_control", Session.control_bytes(len(stages)))
         # On a streamed process strict turns can share the same workspace.
         for process in range(plan.processes):
-            scratch = {"hid": rows * max(c.dim, c.ff) * 2, "partial": rows * c.dim * 4, "queries": rows * c.dim * 2}
+            if c.is_moe:
+                scratch = {k: _arg_nbytes(v) for k, v in q_moe_prefill.scratch_shapes(c, rows).items()}
+            else:
+                scratch = {"hid": rows * max(c.dim, c.ff) * 2, "partial": rows * c.dim * 4, "queries": rows * c.dim * 2}
             plan.pack((process, "prefill"), [((process, k), size, None) for k, size in scratch.items()], [process])
     plan.add("tokens", max_tokens * 4, sorted({first, last}))
     plan.add("logits", c.vocab * 4, [last])
@@ -861,7 +881,7 @@ def _qwen3_buffers(
         # formal extents. Keep them private to avoid extra endpoint mappings.
         ffn = {"part": c.moe.top_k * c.dim * 4} if c.is_moe else {"ff": c.ff * 4}
         local = {"x": c.dim * 4, "mix": c.heads * c.head_dim * 4, **ffn, "cand": q.NW * 4 * 4}
-        if rows:
+        if rows and not c.is_moe:
             words = -(-max_tokens // rows) * len(st.layers) * workers * PROFILE_WORDS if profile else 1
             local["times"] = words * 8
         if not st.first:
@@ -1069,21 +1089,28 @@ def open_qwen3(
             batch_key = (*key, len(st.layers))
             if batch_key not in batch_indices:
                 batch_indices[batch_key] = len(prefills)
-                slots = PREFILL_SLOTS if overlap else 1
-                fn = prefill_w8a8.make_prefill(
-                    c,
-                    shapes,
-                    rows,
-                    max_pos,
-                    max_tokens,
-                    st.layers,
-                    workers=workers,
-                    profile=profile,
-                    target=target,
-                    slots=slots,
-                    tensor_parallel=tensor_parallel,
-                )
+                if c.is_moe:
+                    fn = q_moe_prefill.make_prefill(
+                        c, shapes, rows, max_pos, max_tokens, st.layers, workers=workers, target=target, slots=pool_slots
+                    )
+                else:
+                    slots = PREFILL_SLOTS if overlap else 1
+                    fn = prefill_w8a8.make_prefill(
+                        c,
+                        shapes,
+                        rows,
+                        max_pos,
+                        max_tokens,
+                        st.layers,
+                        workers=workers,
+                        profile=profile,
+                        target=target,
+                        slots=slots,
+                        tensor_parallel=tensor_parallel,
+                    )
                 prefills.extend(lower_kernels([(fn, [])], target))
+                if pool_slots is not None:
+                    _register_pool(prefills[-1], q_moe_prefill.buffer_args(c, True))
             st.prefill_kernel = batch_indices[batch_key]
 
     options = {"streamed_budget": plan.streamed_budget} if streamed else {}
@@ -1126,7 +1153,13 @@ def open_qwen3(
             st.decode.append(len(st.layers))
             if pool_slots is not None:
                 st.decode.append(st.first_record)
-            if rows:
+            if rows and c.is_moe:
+                names = q_moe_prefill.buffer_args(c, pool_slots is not None)
+                st.prefill = [local(k) for k in names]
+                _check_moe_args(session, plan.pools, st, len(kernels) + st.prefill_kernel, names, st.prefill)
+                if pool_slots is not None:
+                    st.prefill.append(st.first_record)
+            elif rows:
                 st.prefill = [local(k) for k in (*q.STACKS, "embed", "embed.scale", "cos", "sin", "kv_k", "kv_v", "batch_x")]
                 st.prefill += [bufs["hid"] if tensor_parallel else bufs[st.process, "hid"]]
                 st.prefill += [bufs[st.process, k] for k in ("partial", "queries")]
@@ -1670,10 +1703,7 @@ def open_lfm2_moe(c: Config, header: dict, path: str, device_path: str | None, m
     if placement.rows:
         takes |= {len(kernels) + st.prefill_kernel: moe_prefill.POOL_ARGS for st in pooled}
     for i, names in takes.items():
-        # Register one slot. The binding checks the pool's.
-        params = lowered[i][2]
-        for k in map(names.index, EXPERTS):
-            params[k] = replace(params[k], shape=[1, *params[k].shape[1:]])
+        _register_pool(lowered[i], names)
     lowered += lower_kernels([(make_control(max_tokens), [])], target)
     options = {"streamed_budget": plan.streamed_budget} if placement.streamed else {}
     domains = placement.domains
@@ -1705,15 +1735,6 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
     pool of `pools` that of its slots."""
     decodes = len({st.kernel for st in stages})
 
-    def check(st, kernel, names, args):
-        params = session.kernels[kernel].plans[: len(names)]
-        for name, buf, param in zip(names, args, params, strict=True):
-            nbytes = param.nbytes
-            if st.first_record is not None and name in EXPERTS:
-                nbytes *= pools[st.process].slots
-            if buf.nbytes != nbytes:
-                raise ValueError(f"stage {st.index}'s {name} buffer has {buf.nbytes} bytes, its kernel takes {nbytes}")
-
     for st in stages:
 
         def arg(key, st=st):
@@ -1727,7 +1748,7 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
         st.decode = [arg(k) for k in names]
         st.kv = [arg("kv_k"), arg("kv_v")]
         st.conv_state = arg("conv_state")
-        check(st, st.kernel, names, st.decode)
+        _check_moe_args(session, pools, st, st.kernel, names, st.decode)
         if st.rank is not None:
             st.control = bufs["control"]
             st.decode.append(st.rank)
@@ -1747,7 +1768,7 @@ def _bind_lfm2_moe(session: Session, stages: list[Stage], bufs: dict, *, prefill
                 end = names.index("tokens") + 1
                 scratch["times"], names = bufs[st.index, "times"], (*names[:end], "times", *names[end:])
             st.prefill = [scratch[k] if k in scratch else arg(k) for k in names]
-            check(st, decodes + st.prefill_kernel, names, st.prefill)
+            _check_moe_args(session, pools, st, decodes + st.prefill_kernel, names, st.prefill)
             if tp:
                 st.prefill.append(st.rank)
             if slots is not None:
