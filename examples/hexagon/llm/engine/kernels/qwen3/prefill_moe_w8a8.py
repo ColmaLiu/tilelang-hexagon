@@ -12,7 +12,7 @@ from ...weights.q4_layout import SLICE
 from ..common.kv import POS_BLOCK, kv_layouts, kv_plan
 from ..common.moe_prefill import expert_loop, norm_route, pool_state, routing_state
 from ..common.rope import RopeLayout
-from ..common.w8a8 import B, R, ATT, DOWN_ROWS, workspace_view
+from ..common.w8a8 import B, R, ATT, DOWN_ROWS, gate_unroll, workspace_view
 from . import decode_q4 as stage
 from . import prefill_w8a8 as attn
 
@@ -78,12 +78,12 @@ def scratch_shapes(c, tb):
     }
 
 
-def expert_buffers(bf, codes, expert_out):
+def expert_buffers(bf, codes, expert_out, expert_gate_unroll):
     """Reuse the attention panels and arena after the out_proj barrier."""
     plan = bf.plan
     return SimpleNamespace(
         worker=bf.worker,
-        fp32_unroll=2,
+        expert_gate_unroll=expert_gate_unroll,
         tp=False,
         profile=False,
         f_col=0,
@@ -140,6 +140,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
                 sh[key] = (slots, *sh[key][1:])
     rows = kv_plan(c, max_pos, layers)[2]
     split_v = attn.split_v_dma(rows, target)
+    expert_gate_unroll = gate_unroll(target)
     first = layers.start == 0
     rope = RopeLayout(c)
     scratch = scratch_shapes(c, tb)
@@ -194,7 +195,7 @@ def make_prefill(c, shapes, tb, max_pos, max_tokens, layers=None, *, workers, ta
             )
             out_plan = SimpleNamespace(**{**vars(plan), "parts": plan.out_parts})
             bo = SimpleNamespace(**{**vars(bf), "plan": out_plan})
-            be = expert_buffers(bf, codes, expert_out)
+            be = expert_buffers(bf, codes, expert_out, expert_gate_unroll)
             rt = routing_state(tb, E, D, top_k)
             experts = None if slots is None else pool_state(pool, first_record, E, slots, repeat=only >= 0 if by_layer else None, layers=L)
             io = SimpleNamespace(

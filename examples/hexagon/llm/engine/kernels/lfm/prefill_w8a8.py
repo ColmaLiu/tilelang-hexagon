@@ -253,12 +253,13 @@ def down(bf, W, S, layer, base, valid, col, step, has_next, next_col, slab: int,
 
 @T.macro
 def convolve(bf, row, dot, which, bx, taps, col):
+    # Both scaled dot products can spill before conversion to float on v79.
     if which == 0:
-        for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+        for i in T.serial(R, annotations={"hexagon.unroll_count": 2}):
             for j in T.Parallel(B):
                 bx[row + i + 2, j] = dot(i, j)
     elif which == 1:
-        for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+        for i in T.serial(R, annotations={"hexagon.unroll_count": 2}):
             for j in T.Parallel(B):
                 bx[row + i + 2, j] = bx[row + i + 2, j] * dot(i, j)
     else:

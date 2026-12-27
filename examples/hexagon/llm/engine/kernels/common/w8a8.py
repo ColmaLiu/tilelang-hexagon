@@ -4,6 +4,7 @@ import math
 from types import SimpleNamespace
 
 from tilelang.hexagon import language as T
+from tilelang.hexagon.target import hexagon_arch
 
 from ...weights.q4_layout import BLOCK, GROUP, scale_block
 from .profile_prefill import (
@@ -205,11 +206,17 @@ def hidden_row(bf, row, rows: int, at=None):
     return row if at is None else T.max(0, T.min(at + row, int(bf.hid.shape[0]) - rows))
 
 
+def gate_unroll(target):
+    # The expert gate loads scales in the loop. Four rows spill unrounded
+    # products on v79. On v73 the same schedule is lossless and faster.
+    return 4 if hexagon_arch(target) == "v73" else 1
+
+
 @T.macro
-def swiglu(gate, up, sa, row, sg, su, result, out_row, unroll: int = 2):
+def swiglu(gate, up, sa, row, sg, su, result, out_row, fp32_unroll: int = 4):
     dtype = sa.dtype
-    # Four live rows can spill an unrounded QFloat product on v79 in
-    # the FP16 path and in Qwen3-MoE's FP32 fallback.
+    # Four live FP16 rows can spill an unrounded QFloat product on v79.
+    unroll = 2 if dtype == "float16" else fp32_unroll
     for i in T.serial(R, annotations={"hexagon.unroll_count": unroll, OUTLINE: 1}):
         for j in T.Parallel(B):
             g = T.Cast("float16", T.Cast(dtype, gate[i, j]) * sa[row + i] * sg[j])
@@ -268,8 +275,10 @@ def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col
     finish(bf, 2, GATE_WAIT)
     out_row = row % (2 * span)
     start(bf, 2)
-    unroll = getattr(bf, "fp32_unroll", 4)
-    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, bf.cycles if bf.profile else None, unroll)
+    # Dense panels receive a vector of scales and can still use four rows.
+    fp32_unroll = bf.expert_gate_unroll if span == R else 4
+    cycles = bf.cycles if bf.profile else None
+    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, cycles, fp32_unroll)
     finish(bf, 2, GATE_MAP)
     if (chunk + 1) % (span // R) == 0:
         block = chunk // (span // R)
