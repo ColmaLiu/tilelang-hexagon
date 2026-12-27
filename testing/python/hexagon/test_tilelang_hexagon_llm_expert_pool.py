@@ -27,6 +27,7 @@ from qwen3_moe_test_utils import QWEN3_30B_A3B  # noqa: E402
 from test_tilelang_hexagon_llm_qwen3_stages import host_session as host_session  # noqa: E402
 
 V79 = {"kind": "hexagon", "mcpu": "hexagonv79"}
+V73 = {"kind": "hexagon", "mcpu": "hexagonv73"}
 EXPERTS = ["moe.w13", "moe.w13.scale", "moe.w2", "moe.w2.scale"]
 TINY = {"lfm2": tiny_lfm2_moe_decode, "qwen3": lambda: tiny_qwen3_moe(3)}
 
@@ -262,15 +263,19 @@ def test_rejected_requests(packed, monkeypatch, options, message):
         Decoder(path, **{"device_path": path, "max_pos": 256, "max_tokens": 64, "expert_pool": 1 << 30, **options})
 
 
-def test_qwen3_moe_prefill_buffers(big):
+@pytest.mark.parametrize("target", [V73, V79])
+def test_qwen3_moe_prefill_buffers(big, target):
     c, header = big
     args = (c, header, 4096, "auto", 4096)
-    _, decode = stages.plan_qwen3(*args, target=V79, expert_pool=8_000_000_000)
-    parts, both = stages.plan_qwen3(*args, target=V79, expert_pool=8_000_000_000, rows="auto")
+    steps, decode = stages.plan_qwen3(*args, target=target, expert_pool=8_000_000_000)
+    parts, both = stages.plan_qwen3(*args, target=target, expert_pool=8_000_000_000, rows="auto")
+    assert decode.processes == both.processes == 3
+    for split in (steps, parts):
+        assert [len(st.layers) for st in split] == ([1] * c.layers if target == V73 else [16, 17, 15])
+        assert [st.process for st in split for _ in st.layers] == [0] * 16 + [1] * 17 + [2] * 15
     assert both.pools == decode.pools and max(both.check()) <= both.budget
     assert both.buffers["batch_x"].nbytes == 512 * 2048 * 4
-    for st in parts:
-        i = st.process
+    for i in range(both.processes):
         assert both.views[i, "hid"][2] == both.views[i, "queries"][2] == 512 * 4096 * 2
         assert both.views[i, "codes"][2] == 512 * 2048
         assert both.views[i, "expert_out"][2] == 512 * 9 * 2048 * 4
@@ -305,10 +310,11 @@ def test_bindings(packed, host_session, processes):
     try:
         assert (d.prefill_rows, d.w8a8) == (512, True)
         assert len(d.pools) == processes
-        assert len(d.stages) == (processes if c.is_qwen3 else c.layers)
+        assert len(d.stages) == c.layers
         assert sum(pool.slots for pool in d.pools) <= len(c.moe_layers) * K + 5
         args = qwen.kernel_args(c, True).buffers if c.is_qwen3 else moe.POOL_ARGS
         offsets = [0] * processes
+        workspaces = {}
         pools = sorted(d.pools, key=lambda pool: pool.process)
         for st in d.stages:
             if not any(map(c.is_moe_layer, st.layers)):
@@ -326,7 +332,11 @@ def test_bindings(packed, host_session, processes):
                 names = qwen_prefill.buffer_args(c, True) if c.is_qwen3 else moe_prefill.POOL_ARGS
                 same = dict(zip(names, st.prefill))
                 assert all(same[name] is named[name] for name in (*EXPERTS, "pool", "kv_k", "kv_v", "moe.router"))
-                if not c.is_qwen3:
+                if c.is_qwen3:
+                    workspace = tuple(same[k] for k in qwen_prefill.scratch_shapes(c, d.prefill_rows))
+                    assert workspace == workspaces.setdefault(st.process, workspace)
+                    assert all(buf.processes == (st.process,) for buf in workspace)
+                else:
                     assert same["conv_state"] is named["conv_state"]
                 assert st.prefill[len(names) :] == [offset]
         assert offsets == [p.records for p in pools]
@@ -443,7 +453,7 @@ def test_decoder_in_the_simulator(packed, monkeypatch, tmp_path):
         assert stats.bytes_read == stats.misses * size and stats.wait_seconds > 0
         d.close()
 
-    # The planner gives each process one stage. Put three on one.
+    # Force three stages onto one process on both architectures.
     make = stages._stages
 
     def one_process(*args):
@@ -453,8 +463,7 @@ def test_decoder_in_the_simulator(packed, monkeypatch, tmp_path):
         return parts
 
     monkeypatch.setattr(stages, "_stages", one_process)
-    if not c.is_qwen3:
-        monkeypatch.setattr(stages, "_layer_stages", one_process)
+    monkeypatch.setattr(stages, "_layer_stages", one_process)
     d = decoder("shared", processes=3, expert_pool=(K + 3) * size)
     assert [pool.slots for pool in d.pools] == [K + 3] and d.stages[-1].first_record in range(E, L * E, E)
     _check_equal(_run(d), want)

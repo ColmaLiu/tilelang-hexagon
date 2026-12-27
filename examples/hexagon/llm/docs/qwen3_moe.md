@@ -120,13 +120,17 @@ A token needs 384 experts, 963 MB. Each that is not in memory is a read of
 2.5 MB. `bench.py` prints the hits, reads and waits per token. A pool needs
 room for the 8 experts of a token in each process. A long prompt can use all
 128 experts of a layer. At 512 rows that can mean reading all 15.4 GB of
-experts in one cold batch. The memory plan alone does not establish safe
-call durations on a board with a watchdog.
+experts in one cold batch.
+
+On v73 with a pool, prefill and decode dispatch one layer at a time.
+Layers on one process share its slots and prefill workspace. At a grid
+barrier the workers can release the DSP while the agent reads records.
+Check the longest resource hold before running a large model on a board
+with a watchdog.
 
 `--streamed`, `--streamed-kv`, `--tensor-parallel`, `--overlap` and phase
-profiling are unsupported with a pool. When a read fails, the Python
-call raises `PoolError`, and the `Decoder` can go on after
-`reset()`.
+profiling are unsupported with a pool. When a read fails, the Python call
+raises `PoolError`, and the `Decoder` can go on after `reset()`.
 
 [LFM2-MoE](lfm2_moe.md#experts-in-a-pool) has the same option.
 

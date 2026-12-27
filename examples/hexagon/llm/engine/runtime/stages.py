@@ -806,7 +806,8 @@ def _qwen3_buffers(
     """Pack the read-only stacks separately from each stage's K and V, and
     Qwen3-MoE's experts' w1 and w3 apart from the other stacks. With
     `expert_pool` bytes, all experts are in pools."""
-    plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
+    processes = 1 + max(st.process for st in stages)
+    plan = BufferPlan.for_target(processes, arch, streamed=streamed, streamed_kv=streamed_kv, gang=tensor_parallel)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(stages[-2].process if tensor_parallel else last)
 
@@ -846,7 +847,7 @@ def _qwen3_buffers(
             from tilelang.hexagon.runtime.session import Session
 
             plan.add("prefill_control", Session.control_bytes(len(stages)))
-        # On a streamed process strict turns can share the same workspace.
+        # Stages on the same process take turns with one workspace.
         for process in range(plan.processes):
             if c.is_moe:
                 scratch = {k: _arg_nbytes(v) for k, v in q_moe_prefill.scratch_shapes(c, rows).items()}
@@ -988,7 +989,10 @@ def _plan_qwen3(c, header, max_pos, max_tokens, placement: Placement):
                 sizes[min(range(count), key=lambda i: sizes[i] * per_layer + extra[i])] += 1
             bounds = accumulate(sizes, initial=0)
         ranges = [range(a, b) for a, b in pairwise(bounds)]
-        parts = _gang_stages(ranges) if tp else _stages(ranges, streamed)
+        if pool is not None and placement.arch == "v73":
+            parts = _layer_stages(ranges)
+        else:
+            parts = _gang_stages(ranges) if tp else _stages(ranges, streamed)
         try:
             plan = _qwen3_buffers(
                 c,
@@ -1155,7 +1159,8 @@ def open_qwen3(
                 st.decode.append(st.first_record)
             if rows and c.is_moe:
                 names = q_moe_prefill.buffer_args(c, pool_slots is not None)
-                st.prefill = [local(k) for k in names]
+                scratch = q_moe_prefill.scratch_shapes(c, rows)
+                st.prefill = [bufs[st.process, k] if k in scratch else local(k) for k in names]
                 _check_moe_args(session, plan.pools, st, len(kernels) + st.prefill_kernel, names, st.prefill)
                 if pool_slots is not None:
                     st.prefill.append(st.first_record)
