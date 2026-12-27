@@ -270,6 +270,15 @@ barrier and does not release resources or drain DMA. See the
   compiler workaround enabled; v75 has simulator coverage, not device
   qualification.
 
+- **Scalar loops.** When a serial loop ends by storing an independent
+  FP32 sigmoid or exponential to a private contiguous array,
+  `BatchScalarActivations` can save the inputs there and evaluate 32
+  lanes at once. It leaves a scalar tail and preserves loop-carried
+  dependencies. A scalar sine or cosine of invariant loads can move
+  before a nonempty loop if the loop writes no overlapping buffer.
+  `SpecializeScalarBounds` checks up to two invariant bounds once
+  before a small pair of nested loops. If either fails, the original
+  loop still guards every read and write.
 - **Interleaved FP16 and FP32 fields.** A fixed zero-based serial or
   unrolled loop can read fields with a stride of 2, 3 or 4 and write
   contiguous arrays, or write all fields of an interleaved destination
