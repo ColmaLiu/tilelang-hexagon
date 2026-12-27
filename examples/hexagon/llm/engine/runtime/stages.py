@@ -1724,6 +1724,7 @@ def _lfm2_moe_prefills(c: Config, header: dict, stages: list[Stage], max_pos: in
                     max_tokens,
                     layers,
                     adaptive=adaptive,
+                    target=target,
                     slots=slots,
                     by_layer=slots is not None and layer_batches(placement, max_tokens),
                     **grid,

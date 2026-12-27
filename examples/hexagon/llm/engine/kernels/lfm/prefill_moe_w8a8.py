@@ -97,7 +97,7 @@ from ..common.profile_prefill import (
     start,
     wait,
 )
-from ..common.w8a8 import ATT, B, R, DOWN_ROWS, GATE_ROWS, gate_up, quantize_down, weight_tile, workspace_view
+from ..common.w8a8 import ATT, B, R, DOWN_ROWS, GATE_ROWS, gate_unroll, gate_up, quantize_down, weight_tile, workspace_view
 from . import decode_moe_q4 as stage
 from .prefill_w8a8 import convolve, down, flash, flash_workspace, project
 from .prefill_w8a8 import qkv, quantize, residual, shared_col
@@ -347,6 +347,7 @@ def make_prefill(
     slots: int | None = None,
     prefetch: bool = False,
     by_layer: bool = False,
+    target=None,
 ):
     """The prefill kernel of stage `layers` (all of them by default) of config
     c, for the bundle's tensor `shapes`: batch `batch` of the n rows from
@@ -371,6 +372,7 @@ def make_prefill(
     or the whole stage (-1). Each batch keeps its own residual."""
     layers = range(c.layers) if layers is None else layers
     tp = tensor_parallel
+    expert_gate_unroll = gate_unroll(target)
     a = prefill_shapes(c, shapes, layers, tb, max_pos, max_tokens, tensor_parallel=tp, slots=slots)
     if prefetch and slots is None:
         raise ValueError("only a pool of experts can prefetch them")
@@ -549,6 +551,7 @@ def make_prefill(
             bf = SimpleNamespace(
                 worker=w,
                 tp=tp,
+                expert_gate_unroll=expert_gate_unroll,
                 # The first of this cDSP's columns of a shared row.
                 d_col=member * LD if tp else 0,
                 f_col=member * LF if tp else 0,
