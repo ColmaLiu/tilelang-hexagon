@@ -1,11 +1,12 @@
 // The kernel's side of a pool on the instruction simulator, with its actual
 // cache instructions. There is one thread: reading the timer lets the agent's
-// part, played here, go on, and moves the time by 1 ms.
+// part, played here, go on, and normally moves the time by 1 ms.
 #include <HAP_perf.h>
 #include <qurt.h>
 #include <stdio.h>
 
 static uint64_t ticks, cleaned;
+static uint32_t tick_step = 19200;
 static unsigned cleans, wrong;
 static bool cache_fails;
 static uint64_t sim_time();
@@ -50,10 +51,22 @@ static void agent_step() {
   at(TL_POOL_STATE)[1] = hinted = load(at(TL_POOL_HINT));
   publish(at(TL_POOL_STATE), asked);
 }
+#ifdef TL_POOL_YIELD
+static unsigned peer_after, agent_after;
+#endif
 static uint64_t sim_time() {
+#ifdef TL_POOL_YIELD
+  if (peer_after && !--peer_after) {
+    auto &s = tl_records::state(control);
+    tl_records::set(s.failed, 0);
+    tl_records::set(s.call, at(TL_POOL_STATE)[2]);
+  }
+  if (agent_after && !--agent_after)
+    agent = true;
+#endif
   if (agent)
     agent_step();
-  return ticks += 19200;
+  return ticks += tick_step;
 }
 static void begin(uint32_t call) {
   at(TL_POOL_STATE)[2] = call;
@@ -89,7 +102,9 @@ int main() {
   // only one window of it, and the workers still do the invalidations.
   answers = SLOTS;
   CHECK(tl_pool_request(control, ids, 8) == 0);
+  agent = false;
   CHECK(tl_records::needs_yield());
+  agent = true;
   tl_records::wait_unlocked();
   CHECK(!tl_records::needs_yield() && cleans == 0);
   CHECK(tl_pool_wait(control, 0) == ids[0] % SLOTS && cleans == 2);
@@ -109,6 +124,53 @@ int main() {
   CHECK(tl_pool_wait(control, 0) == 0);
   CHECK(ticks - start < 6 * 19200ull);
   CHECK(tl_gang::load(at(TL_POOL_FAILED)) == 2);
+
+  // Arrive after the grant deadline. A peer is entering the call and
+  // the agent needs a few us to take a list before it can be reused.
+  begin(3);
+  tick_step = 96; // 5 us
+  tl_records::begin_kernel();
+  ticks += tl_records::limit;
+  auto &s = tl_records::state(control);
+  s.entering = 3;
+  peer_after = 3;
+  tl_records::enter(control);
+  CHECK(s.call == 3 && !s.failed);
+  CHECK(tl_pool_request(control, ids, 1) == 0);
+  agent = false;
+  agent_after = 3;
+  CHECK(tl_pool_request(control, ids + 1, 1) == 0 && agent);
+  // A missing acknowledgement still times out promptly.
+  agent = false;
+  start = ticks;
+  CHECK(tl_pool_request(control, ids + 2, 1) != 0);
+  CHECK(ticks - start >= 1920 && ticks - start < 3840);
+  CHECK(tl_gang::load(at(TL_POOL_FAILED)) == 3);
+
+  // The last worker arrives before the agent publishes the hits.
+  begin(4);
+  agent = true;
+  answers = SLOTS;
+  tl_records::begin_kernel();
+  CHECK(tl_pool_request(control, ids, SLOTS) == 0);
+  agent = false;
+  agent_after = 3;
+  CHECK(!tl_records::needs_yield() && agent);
+  CHECK(tl_pool_wait(control, 1) == ids[1] % SLOTS);
+
+  // A missing reply yields without failing the call. Even an all-hit
+  // request must give back the grant once its deadline has passed.
+  CHECK(tl_pool_request(control, ids, SLOTS) == 0);
+  agent = false;
+  start = ticks;
+  CHECK(tl_records::needs_yield() && !s.failed);
+  CHECK(ticks - start < 1920);
+  agent = true;
+  tl_records::wait_unlocked();
+  CHECK(tl_pool_request(control, ids, SLOTS) == 0);
+  agent_step();
+  ticks += tl_records::limit;
+  CHECK(tl_records::needs_yield() && !s.failed);
 #else
   begin(1);
   generation = 7;

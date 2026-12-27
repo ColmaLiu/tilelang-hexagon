@@ -991,14 +991,17 @@ second, so that a normal cancel leaves a valid step. After that it fails too.
 
 On v79 a wait times out after five seconds. The SA8650 (v73) needs frequent
 breaks for its cDSP safety self-test. In a cooperative kernel, put a grid
-barrier after a request and after freeing slots for a longer list. If records
-are missing at the barrier, the workers save VTCM and give back the compute
+barrier after a request and after freeing slots for a longer list. The last
+worker polls for up to 16 µs for the agent to report hits. If records
+are still missing, the workers save VTCM and give back the compute
 resources. The owner waits up to five seconds for as many replies as fit in
 the pool before taking the resources back. The usual waits still invalidate
 the slots. Only the last pool marked for the barrier gets this treatment.
 
 While holding resources, v73 polls share a 12 ms deadline from dispatch or
-the last yield. A cooperative barrier also yields at that deadline. Keep
+the last yield. A peer entering the call and the agent acknowledging the
+previous list each get at least 100 µs to finish their handshake. A
+cooperative barrier still yields at the grant deadline. Keep
 compute between barriers short enough for the 40 ms limit on a continuous
 hold. The deadline cannot interrupt compute or a DMA.
 

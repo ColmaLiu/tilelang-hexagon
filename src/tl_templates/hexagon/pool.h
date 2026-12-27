@@ -61,6 +61,17 @@ static inline bool expired(uint64_t start, uint64_t waited) {
 #endif
 }
 
+// A peer entering the call or the agent taking the previous ids may
+// still be publishing at the grant deadline. Allow 100 us for either
+// handshake. This does not extend a wait for a record.
+static inline bool handshake_expired(uint64_t start, uint64_t waited) {
+#ifdef TL_POOL_YIELD
+  if (waited < ticks_per_ms / 10)
+    return false;
+#endif
+  return expired(start, waited);
+}
+
 // In DSP cache only, one per pool. Workers of one process share it.
 struct local {
   uint32_t ticket, hint; // the last ones published
@@ -160,7 +171,7 @@ static inline void enter(page p) {
   }
   const uint64_t start = HAP_perf_get_qtimer_count();
   uint64_t waited = 0;
-  while (get(s.call) != call && !expired(start, waited)) {
+  while (get(s.call) != call && !handshake_expired(start, waited)) {
     idle(waited);
     waited = HAP_perf_get_qtimer_count() - start;
   }
@@ -287,8 +298,18 @@ static inline bool ready(page p, uint64_t deadline) {
 }
 
 static inline bool needs_yield() {
-  if (pending && !ready(pending, 0))
-    return true;
+  if (pending && !ready(pending, 0)) {
+    // The barrier can beat even an all-hit reply. Give the whole
+    // window 16 us before paying for a VTCM save and restore.
+    const uint64_t start = HAP_perf_get_qtimer_count();
+    const uint64_t grace = 16 * ticks_per_ms / 1000;
+    do {
+      uint64_t now = HAP_perf_get_qtimer_count();
+      if (now - start >= grace || now - acquired >= limit)
+        return true;
+      idle(0);
+    } while (!ready(pending, 0));
+  }
   pending = nullptr;
   return HAP_perf_get_qtimer_count() - acquired >= limit;
 }
@@ -317,7 +338,7 @@ tl_pool_request(void *control, const int32_t *ids, int32_t n) {
   const uint64_t start = HAP_perf_get_qtimer_count();
   uint64_t waited = 0;
   while (!get(s.failed) && load(line(p, TL_POOL_STATE)) != s.ticket) {
-    if (expired(start, waited))
+    if (handshake_expired(start, waited))
       give_up(p, TL_POOL_EXPIRED);
     idle(waited);
     waited = HAP_perf_get_qtimer_count() - start;
