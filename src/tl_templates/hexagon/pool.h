@@ -33,13 +33,44 @@ constexpr uint64_t ticks_per_ms = 19200;
 // The SA8650 (v73) runs a safety self-test on each cDSP every 170 ms. When that
 // cannot finish within 200 ms, the board shuts the cDSP down until a reboot.
 #ifndef TL_POOL_LIMIT_MS
-#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ < 79
-#define TL_POOL_LIMIT_MS 50
+#if defined(TL_POOL_YIELD) ||                                                  \
+    (defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ == 73)
+#define TL_POOL_LIMIT_MS 12
 #else
 #define TL_POOL_LIMIT_MS 5000
 #endif
 #endif
 constexpr uint64_t limit = TL_POOL_LIMIT_MS * ticks_per_ms;
+
+#ifdef TL_POOL_YIELD
+// One dispatch at a time per PD. The next cooperative barrier can wait
+// outside the resource grant. Other polls share the grant's deadline.
+TL_HEXAGON_SESSION_STATE page pending;
+TL_HEXAGON_SESSION_STATE uint64_t acquired;
+static inline void begin_kernel() {
+  pending = nullptr;
+  acquired = HAP_perf_get_qtimer_count();
+}
+#endif
+
+static inline bool expired(uint64_t start, uint64_t waited) {
+#ifdef TL_POOL_YIELD
+  return start + waited - acquired >= limit;
+#else
+  return waited >= limit;
+#endif
+}
+
+// A peer entering the call or the agent taking the previous ids may
+// still be publishing at the grant deadline. Allow 100 us for either
+// handshake. This does not extend a wait for a record.
+static inline bool handshake_expired(uint64_t start, uint64_t waited) {
+#ifdef TL_POOL_YIELD
+  if (waited < ticks_per_ms / 10)
+    return false;
+#endif
+  return expired(start, waited);
+}
 
 // In DSP cache only, one per pool. Workers of one process share it.
 struct local {
@@ -140,7 +171,7 @@ static inline void enter(page p) {
   }
   const uint64_t start = HAP_perf_get_qtimer_count();
   uint64_t waited = 0;
-  while (get(s.call) != call && waited < limit) {
+  while (get(s.call) != call && !handshake_expired(start, waited)) {
     idle(waited);
     waited = HAP_perf_get_qtimer_count() - start;
   }
@@ -193,7 +224,7 @@ static inline bool clean(page p, uint32_t slot, uint32_t generation) {
     // without end: the slot holds no dirty lines.
     const uint64_t start = HAP_perf_get_qtimer_count();
     uint64_t waited = 0;
-    while (waited < limit) {
+    while (!expired(start, waited)) {
       if (get(done) == generation)
         return true;
       if (get(state(p).failed))
@@ -209,8 +240,8 @@ static inline bool clean(page p, uint32_t slot, uint32_t generation) {
 }
 
 // Until the agent answered id i. False when the call has failed.
-static __attribute__((noinline)) bool answered(page p, page reply,
-                                               uint32_t ticket) {
+static __attribute__((noinline)) bool
+answered(page p, page reply, uint32_t ticket, uint64_t outside = 0) {
   auto &s = state(p);
   const uint64_t start = HAP_perf_get_qtimer_count();
   uint64_t waited = 0;
@@ -220,7 +251,7 @@ static __attribute__((noinline)) bool answered(page p, page reply,
       ok = false;
       break;
     }
-    if (waited >= limit) {
+    if (outside ? start + waited >= outside : expired(start, waited)) {
       give_up(p, TL_POOL_EXPIRED);
       ok = false;
       break;
@@ -236,7 +267,10 @@ static __attribute__((noinline)) bool answered(page p, page reply,
         break;
       }
     }
-    idle(waited);
+    if (outside)
+      qurt_sleep(QURT_TIMER_MIN_DURATION);
+    else
+      idle(waited);
     waited = HAP_perf_get_qtimer_count() - start;
   }
   waited = HAP_perf_get_qtimer_count() - start;
@@ -245,6 +279,49 @@ static __attribute__((noinline)) bool answered(page p, page reply,
                  [](uint64_t ticks) { return (uint32_t)(ticks >> 4); });
   return ok;
 }
+
+#ifdef TL_POOL_YIELD
+// Only look ahead as far as free slots allow. A longer list can advance
+// again after a release. No worker changes the list during a checkpoint.
+static inline bool ready(page p, uint64_t deadline) {
+  auto &s = state(p);
+  if (get(s.failed))
+    return true;
+  const uint32_t first = get(s.released) - s.base;
+  for (uint32_t i = first; i < s.count && i - first < p[1]; ++i) {
+    page reply = line(p, TL_POOL_REPLIES) + TL_POOL_REPLY_WORDS * i;
+    if (load(reply) != s.ticket &&
+        (!deadline || !answered(p, reply, s.ticket, deadline)))
+      return false;
+  }
+  return true;
+}
+
+static inline bool needs_yield() {
+  if (pending && !ready(pending, 0)) {
+    // The barrier can beat even an all-hit reply. Give the whole
+    // window 16 us before paying for a VTCM save and restore.
+    const uint64_t start = HAP_perf_get_qtimer_count();
+    const uint64_t grace = 16 * ticks_per_ms / 1000;
+    do {
+      uint64_t now = HAP_perf_get_qtimer_count();
+      if (now - start >= grace || now - acquired >= limit)
+        return true;
+      idle(0);
+    } while (!ready(pending, 0));
+  }
+  pending = nullptr;
+  return HAP_perf_get_qtimer_count() - acquired >= limit;
+}
+
+// Only the owner calls this, after every worker has unlocked and VTCM
+// has been returned. The normal wait still checks and invalidates the slot.
+static inline void wait_unlocked() {
+  if (pending)
+    ready(pending, HAP_perf_get_qtimer_count() + 5000 * ticks_per_ms);
+  begin_kernel();
+}
+#endif
 } // namespace tl_records
 
 // Ask for the records `ids`. Ends the use of the last request's slots. Returns
@@ -261,7 +338,7 @@ tl_pool_request(void *control, const int32_t *ids, int32_t n) {
   const uint64_t start = HAP_perf_get_qtimer_count();
   uint64_t waited = 0;
   while (!get(s.failed) && load(line(p, TL_POOL_STATE)) != s.ticket) {
-    if (waited >= limit)
+    if (handshake_expired(start, waited))
       give_up(p, TL_POOL_EXPIRED);
     idle(waited);
     waited = HAP_perf_get_qtimer_count() - start;
@@ -279,6 +356,9 @@ tl_pool_request(void *control, const int32_t *ids, int32_t n) {
        TL_POOL_REQUEST, ticket);
   set(s.ticket, ticket);
   set(s.open, (uint32_t)n);
+#ifdef TL_POOL_YIELD
+  __atomic_store_n(&pending, p, __ATOMIC_RELEASE);
+#endif
   return 0;
 }
 
@@ -342,6 +422,10 @@ static __attribute__((noinline, unused)) int32_t tl_pool_release(void *control,
       continue;
     publish_shared(line(p, TL_POOL_RELEASE), s.released,
                    [](uint32_t value) { return value; });
+#ifdef TL_POOL_YIELD
+    if (count > p[1])
+      __atomic_store_n(&pending, p, __ATOMIC_RELEASE);
+#endif
     break;
   }
   return 0;

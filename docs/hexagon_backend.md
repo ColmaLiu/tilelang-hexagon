@@ -989,11 +989,21 @@ pipeline stops after the step. The Session stays usable. When a dynamic
 pipeline is cancelled, the current step still gets its records for up to one
 second, so that a normal cancel leaves a valid step. After that it fails too.
 
-The time limit of a wait is five seconds on v79 and 50 ms on v73. An SA8650
-runs a safety self-test on each cDSP every 170 ms. When kernels keep it from
-finishing within 200 ms, the board shuts the cDSP down, and only a reboot
-brings it back. So a kernel for that board should also not wait for many
-misses in one call.
+On v79 a wait times out after five seconds. The SA8650 (v73) needs frequent
+breaks for its cDSP safety self-test. In a cooperative kernel, put a grid
+barrier after a request and after freeing slots for a longer list. The last
+worker polls for up to 16 µs for the agent to report hits. If records
+are still missing, the workers save VTCM and give back the compute
+resources. The owner waits up to five seconds for as many replies as fit in
+the pool before taking the resources back. The usual waits still invalidate
+the slots. Only the last pool marked for the barrier gets this treatment.
+
+While holding resources, v73 polls share a 12 ms deadline from dispatch or
+the last yield. A peer entering the call and the agent acknowledging the
+previous list each get at least 100 µs to finish their handshake. A
+cooperative barrier still yields at the grant deadline. Keep
+compute between barriers short enough for the 40 ms limit on a continuous
+hold. The deadline cannot interrupt compute or a DMA.
 
 The pool opens the file once. A file that is removed later still works, one
 that is overwritten gives the new bytes. Do not change it while a pool uses it.

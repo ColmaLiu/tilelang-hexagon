@@ -142,12 +142,22 @@ def agent_source(iface: str, *, dynamic: int, recycle: int, scans: bool = False)
     )
 
 
-# The skel's parts. The first is for before its dispatcher, which passes every
-# kernel's status through CHECKED.
+# Include before the cooperative runtime, also in separate kernel units.
+SKEL_INCLUDE = """#if defined(__HEXAGON_ARCH__) && __HEXAGON_ARCH__ == 73
+#define TL_POOL_YIELD 1
+#endif
+#include <tl_templates/hexagon/pool.h>
+"""
+
+
 SKEL_STATUS = f"""
 static int tl_pool_wrong;
 __attribute__((visibility("hidden"))) void tl_pool_wrong_control() {{ __atomic_store_n(&tl_pool_wrong, 1, __ATOMIC_RELAXED); }}
-static AEEResult tl_pool_checked(AEEResult status) {{
+template<class F> static AEEResult tl_pool_dispatch(F invoke) {{
+#ifdef TL_POOL_YIELD
+  tl_records::begin_kernel();
+#endif
+  AEEResult status = invoke();
   int wrong = __atomic_exchange_n(&tl_pool_wrong, 0, __ATOMIC_RELAXED);
   return wrong && status == AEE_SUCCESS ? {fastrpc.KERNEL_STATUS_BASE + STATUS:#x} : status;
 }}
