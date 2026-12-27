@@ -2,7 +2,7 @@
 
 An :class:`OfflineSession` lowers and builds its kernels like a
 :class:`~.session.Session` but contacts no device. It records the allocations,
-host writes, file loads, kernel calls and sequences made on it as the package's
+host writes, file loads, pools, kernel calls and sequences made on it as the package's
 *setup*. A *program* is one more request, kept as a template whose
 :class:`Param` scalars are filled in for each call:
 
@@ -36,7 +36,7 @@ from dataclasses import dataclass, field, replace
 from itertools import islice
 from typing import NamedTuple
 
-from . import sequence, session
+from . import pool, sequence, session
 from .client import Executable, build_executable
 from .config import hlos
 from .sequence import Run, SequenceResult, SequenceTiming
@@ -270,6 +270,36 @@ class _Call:
 
 
 # ---- the session --------------------------------------------------------------
+class _OfflinePool(pool.Pool):
+    """The agent owns a recorded pool for the life of the package's session."""
+
+    def _open(self) -> tuple[int, bool]:
+        s = self.session
+        name = s._file_name(self.path)
+        end = self.start + (self.records - 1) * self.stride + max(at + size for at, size in self.pieces)
+        if end > s._files[name].nbytes:
+            raise ValueError(f"pool records need {end} bytes of {name!r}, declared size is {s._files[name].nbytes}")
+        number = len(s._pools)
+        pieces = [{"id": buf.id, "offset": at, "size": size} for buf, (at, size) in zip(self.buffers, self.pieces, strict=True)]
+        s._record(
+            "pool",
+            b"".join(self._setup()),
+            id=number,
+            file=name,
+            process=self.process,
+            control=self.control.id,
+            records=self.records,
+            slots=self.slots,
+            start=self.start,
+            stride=self.stride,
+            pieces=pieces,
+        )
+        return number, False
+
+    def _request(self, op: int) -> None:
+        raise ValueError("an offline Session only records the creation of a pool")
+
+
 class OfflineSession(Session):
     """A :class:`Session` that records its calls and contacts no device.
 
@@ -335,9 +365,10 @@ class OfflineSession(Session):
         if self._captured is not None:
             raise ValueError(f"{what} belongs in the setup, not in a program's call")
 
-    def pool(self, *args, **kwargs):
-        """Raises: packages have no pools yet."""
-        raise NotImplementedError("an offline Session cannot record a pool, packages do not support them yet")
+    def pool(self, path, records, pieces, slots, *, process=0, start=0, stride=None):
+        """Record a pool of a declared file, using the same buffers as a live Session."""
+        self._outside_program("Session.pool")
+        return _OfflinePool(self, path, records, pieces, slots, process, start, stride)
 
     def _allocate(self, request: bytes) -> int:
         self._allocation_request = request
@@ -383,11 +414,15 @@ class OfflineSession(Session):
             self._setup_bytes += len(raw) + -len(raw) % _ALIGN
         self._record_load(bid, offset, len(raw), SETUP, self._stored[key], len(raw))
 
-    def _load(self, bid: int, offset: int, nbytes: int, path: str, start: int) -> int:
-        self._outside_program("DeviceBuffer.load")
+    def _file_name(self, path: str) -> str:
         name = next((name for name, spec in self._files.items() if spec.device_path == path), None)
         if name is None:
             raise ValueError(f"declare {path!r} in files= to load it offline")
+        return name
+
+    def _load(self, bid: int, offset: int, nbytes: int, path: str, start: int) -> int:
+        self._outside_program("DeviceBuffer.load")
+        name = self._file_name(path)
         start = sequence._integer(start, "a load's start")
         if start < 0:
             raise ValueError("a load starts at byte 0 or later")
@@ -570,7 +605,7 @@ class OfflineSession(Session):
             raise ValueError(f"a view needs a name of its own, not {name!r}")
         if buffer.session is not self:
             raise ValueError("a view's buffer must belong to this session")
-        buffer._live_allocation()
+        buffer._check_host_change("cannot expose a writable package view")
         self._views[name] = {"name": name, "buffer": buffer.id, "offset": buffer.offset, "size": buffer.nbytes}
         self._pinned.setdefault(buffer.id, f"view {name!r}")
 

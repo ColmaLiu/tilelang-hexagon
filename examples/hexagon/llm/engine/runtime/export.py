@@ -133,10 +133,17 @@ def config(d: Decoder, path: str, exported: dict) -> dict:
 
 
 def check_weights(d: Decoder) -> None:
-    """Every tensor must be a load from the bundle, and none a copy in setup.bin."""
+    """Every tensor comes from a bundle load or pool, never a copy in setup.bin."""
     loads = [record for record in d.session.setup if record["op"] == "load"]
+    spans = [(r["start"], r["start"] + r["expect"]) for r in loads if r["file"] == BUNDLE]
+    for r in d.session.setup:
+        if r["op"] == "pool" and r["file"] == BUNDLE:
+            for i in range(r["records"]):
+                for piece in r["pieces"]:
+                    at = r["start"] + i * r["stride"] + piece["offset"]
+                    spans.append((at, at + piece["size"]))
     loaded = []  # disjoint [first, end) in order
-    for first, end in sorted((r["start"], r["start"] + r["expect"]) for r in loads if r["file"] == BUNDLE):
+    for first, end in sorted(spans):
         if loaded and first <= loaded[-1][1]:
             loaded[-1][1] = max(loaded[-1][1], end)
         else:
@@ -176,8 +183,6 @@ def export_decoder(
     `executable` is as for write_package."""
     if options.get("profile_prefill") or options.get("profile_decode"):
         raise ValueError("a package has no profiling. Use bench.py")
-    if options.get("expert_pool") is not None:
-        raise ValueError("a package cannot hold a pool of experts yet. Export without --expert-pool")
     header = bundle.read_header(header_path)
     extra, text = {}, {}
     if checkpoint is not None:  # refused before the long part

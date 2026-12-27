@@ -6,6 +6,7 @@ TL_HEXAGON_POOL_BENCHMARK=1.
 """
 
 import contextlib
+import json
 import os
 from pathlib import Path
 import re
@@ -21,8 +22,8 @@ from types import SimpleNamespace
 import pytest
 
 from tilelang.engine.param import KernelParam
-from tilelang.hexagon.runtime import client, fastrpc, pool, session
-from tilelang.hexagon.runtime.package import OfflineSession
+from tilelang.hexagon.runtime import build, client, fastrpc, pool, session
+from tilelang.hexagon.runtime.package import FileSpec, OfflineSession
 from tilelang.hexagon.runtime.session import Copy, PoolError, Run, SequenceError
 from test_tilelang_hexagon_sequence import native_agent as native_agent
 
@@ -600,6 +601,68 @@ def test_only_scans_turn_on_their_policy(call, scans):
     assert ("tl_templates/hexagon/pool_scan.h" in session.gen_dsp("x", kernels)) == bool(scans)
 
 
-def test_packages_refuse_pools():
-    with pytest.raises(NotImplementedError, match="offline Session"):
-        OfflineSession.pool(None, "/x", 1, [(0, 128)], 1)
+def test_packaged_pool(built, tmp_path, records, monkeypatch):
+    """Replay setup with a path override, then read real records on the fake DSP."""
+    skel = tmp_path / "libpool_skel.so"
+    skel.write_bytes(b"skel")
+    monkeypatch.setattr(build, "build_cmake_fastrpc", lambda *a, **kw: build.FastRPCArtifacts(dsp_skel=str(skel)))
+    monkeypatch.setenv("TILELANG_HEXAGON_HLOS", "android")
+    sdk = SimpleNamespace(dsp_arch="v79")
+    sdk.validate = lambda: sdk
+    package, result = tmp_path / "package", tmp_path / "result"
+    files = {"weights": FileSpec("/replaced", records.stat().st_size)}
+    with OfflineSession.of_lowered([(*k, []) for k in KERNELS], sdk=sdk, worker_capacity=4, files=files) as s:
+        with pytest.raises(ValueError, match="declare"):
+            s.pool("/missing", 1, PIECES, 1)
+        with pytest.raises(ValueError, match="records need"):
+            s.pool("/replaced", RECORDS + 1, PIECES, 1, start=START, stride=STRIDE)
+        p = s.pool("/replaced", RECORDS, PIECES, 4, start=START, stride=STRIDE)
+        with pytest.raises(ValueError, match="pool"):
+            s.view("bad", p.buffers[0])
+        with pytest.raises(ValueError, match="offline"):
+            p.stats()
+        out = s.buffer(128)
+        out.write(bytes(8))
+        out.write(struct.pack("<4i", START // 4096, STRIDE // 4096, PIECES[0][0], PIECES[1][0]), 32)
+        s.program("walk", lambda: s.kernels[0](p.control, *p.buffers, out, IN_ORDER, 20, 2, 9))
+        s.view("out", out)
+        s.write_package(package)
+        (tmp_path / client.WIRE_HEADER).write_text(client.gen_wire_header(s._iface, "android", "v79"))
+
+    agent = built(embedded=True)
+    host = Path(client.template_dir())
+    objects = []
+    for name in (*client.CLIENT_SOURCES["android"], client.TOOL_SOURCE):
+        obj = tmp_path / (name + ".o")
+        subprocess.run(["cc", "-std=gnu11", "-I", tmp_path, "-c", host / name, "-o", obj], check=True, timeout=60)
+        objects.append(obj)
+    tool = tmp_path / "client"
+    subprocess.run(
+        [
+            "c++",
+            "-std=c++17",
+            "-pthread",
+            "-I",
+            agent.parent,
+            "-I",
+            host.parents[2],
+            HERE / "session_pool_host.cc",
+            f"{agent}.o",
+            *objects,
+            "-o",
+            tool,
+        ],
+        check=True,
+        timeout=60,
+    )
+    args = [tool, package, "--file", f"weights={records}", "--run", "walk", "--read", f"out={result}"]
+    subprocess.run(args, check=True, timeout=30)
+    wrong, count = struct.unpack_from("<2i", result.read_bytes())
+    assert wrong == 0 and count >= 20
+    manifest = package / "manifest.json"
+    data = json.loads(manifest.read_text())
+    setup = next(r for r in data["setup"] if r["op"] == "pool")
+    setup["pieces"][0]["offset"] += 128
+    manifest.write_text(json.dumps(data))
+    failed = subprocess.run(args, capture_output=True, text=True, timeout=30)
+    assert failed.returncode and "differs from its request" in failed.stderr

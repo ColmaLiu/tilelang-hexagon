@@ -949,7 +949,7 @@ of 128. Each piece has a buffer of its own, below 2 GiB. A Session has at most
 16 pools. A pool belongs to one process (`process=`). The host can read its
 buffers but not write them. All kinds of calls can use pools, also next to
 streamed buffers. A Session whose kernels do not call the helpers has none of
-this code, and a package cannot contain a pool yet.
+this code.
 
 **Scans.** A kernel that goes through nearly all records once, in order, says
 so with `tl_pool_request_scan` and `tl_pool_prefetch_scan`, which take the
@@ -1075,7 +1075,9 @@ wire = load_package("model.package").programs["decode"].encode(first=0, steps=16
   Buffer ids and generations follow the agent's rule, the smallest free id.
   Host writes are stored in `setup.bin`, equal ones once, and become loads
   from it. A load assumes the size declared in `files`, and the package names
-  the file so that a client can choose another path. Inline tensors,
+  the file so that a client can choose another path. A pool uses the same
+  file names and path overrides. Setup opens it with empty slots and keeps
+  it until the session closes. Its buffers cannot be package views. Inline tensors,
   `DeviceBuffer.read` and pipelines outside a program raise.
 - **Programs.** `program(name, call)` keeps the one kernel call, pipeline or
   sequence that `call()` makes as request bytes and a list of patches. A

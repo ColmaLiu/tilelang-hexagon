@@ -18,7 +18,7 @@ from engine.kernels.lfm import prefill_moe_w8a8 as moe_prefill  # noqa: E402
 from engine.kernels.qwen3 import decode_q4 as qwen  # noqa: E402
 from engine.model.config import Config  # noqa: E402
 from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe  # noqa: E402
-from engine.runtime import export, stages  # noqa: E402
+from engine.runtime import stages  # noqa: E402
 from engine.runtime.decoder import Decoder  # noqa: E402
 from engine.weights import bundle  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
@@ -286,8 +286,6 @@ def test_rejected_bundles(packed, tmp_path):
         Decoder(stacked, stacked, 512, 64, expert_pool=1 << 30)
     with pytest.raises(ValueError, match="has no experts"):
         build_tensors(dense, w, q, expert_records=True)
-    with pytest.raises(ValueError, match="cannot hold a pool"):
-        export.export_decoder(path, path, tmp_path / "out", expert_pool=1 << 30)
 
 
 @pytest.mark.parametrize("processes", [1, 2])

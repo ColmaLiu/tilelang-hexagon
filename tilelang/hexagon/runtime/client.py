@@ -72,7 +72,7 @@ def template_dir() -> str:
 
 def gen_wire_header(iface: str, hlos: str, arch: str) -> str:
     """The constants the client shares with :mod:`.session` and :mod:`.package`."""
-    from . import package
+    from . import package, pool
 
     page = session._SchedulePage
     strings = {
@@ -101,6 +101,12 @@ def gen_wire_header(iface: str, hlos: str, arch: str) -> str:
         "AGENT_IN_USE": session.AGENT_IN_USE,
         "AGENT_UNUSABLE": session.AGENT_UNUSABLE,
         "OP_SEQUENCE": sequence.OP_SEQUENCE,
+        "OP_POOL": pool.OP_POOL,
+        "POOL_PIECES": pool.MAX_PIECES,
+        "POOL_RECORDS": pool.MAX_RECORDS,
+        "POOL_LIMIT": pool.MAX_POOLS,
+        "POOL_LINES": pool._CONTROL_LINES,
+        "POOL_PAGE": pool.PAGE,
     }
     for op in (
         *("RUN", "SHUTDOWN", "ALLOC", "FREE", "WRITE", "READ", "LOAD", "TIMING", "PIPELINE", "WORKER_CAPACITY", "STREAM", "STAGES"),

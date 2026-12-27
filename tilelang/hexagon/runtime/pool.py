@@ -182,8 +182,6 @@ class Pool:
     """
 
     def __init__(self, session: Session, path: str, records: int, pieces, slots: int, process: int, start: int, stride: int | None):
-        from .session import _KernelError
-
         if session._closed:
             raise ValueError("the Hexagon session is closed")
         if not session._pools_built:
@@ -233,29 +231,39 @@ class Pool:
             buffers.append(control)
             for _, nbytes in checked:
                 buffers.append(session.buffer(nbytes * slots, [process]))
-            raw = path.encode()
-            wire = struct.pack("<BiiIIIQQI", OP_POOL, process, control.id, records, slots, len(checked), start, stride, len(raw))
-            for buffer, (offset, nbytes) in zip(buffers[1:], checked):
-                wire += struct.pack("<iQQ", buffer.id, offset, nbytes)
-            with session._exchange():
-                session._sock.sendall(wire + raw)
-                number, direct, length = struct.unpack("<iii", session._recv(12))
-                error = session._recv(length).decode(errors="replace")
-                if number < 0:
-                    raise _KernelError(f"Hexagon session: could not create the pool: {error}")
-                self._id = number
-                session._pools[number] = self
+            self.control: DeviceBuffer = control
+            self.buffers: tuple[DeviceBuffer, ...] = tuple(buffers[1:])
+            self._id, self.direct = self._open()
+            session._pools[self._id] = self
         except BaseException:
             if not session._closed:
                 for buffer in buffers:
                     buffer.free()
             raise
-        self.direct = bool(direct)
-        self.control: DeviceBuffer = control
-        self.buffers: tuple[DeviceBuffer, ...] = tuple(buffers[1:])
         control._allocation.pool = "control"
         for buffer in self.buffers:
             buffer._allocation.pool = "slots"
+
+    def _setup(self) -> tuple[bytes, bytes]:
+        """The request without the file path or its length, as stored in a package."""
+        head = struct.pack(
+            "<BiiIIIQQ", OP_POOL, self.process, self.control.id, self.records, self.slots, len(self.pieces), self.start, self.stride
+        )
+        parts = b"".join(struct.pack("<iQQ", buf.id, *piece) for buf, piece in zip(self.buffers, self.pieces, strict=True))
+        return head, parts
+
+    def _open(self) -> tuple[int, bool]:
+        from .session import _KernelError
+
+        head, parts = self._setup()
+        raw = self.path.encode()
+        with self.session._exchange():
+            self.session._sock.sendall(head + struct.pack("<I", len(raw)) + parts + raw)
+            number, direct, length = struct.unpack("<iii", self.session._recv(12))
+            error = self.session._recv(length).decode(errors="replace")
+            if number < 0:
+                raise _KernelError(f"Hexagon session: could not create the pool: {error}")
+        return number, bool(direct)
 
     def _request(self, op: int) -> None:
         self.session._sock.sendall(struct.pack("<Bi", op, self._id))
