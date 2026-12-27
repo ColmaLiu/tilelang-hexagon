@@ -43,6 +43,11 @@ Config read_config(const tl_json *manifest) {
   c.control_tag = control.integer("tag", INT_MIN, INT_MAX);
   c.conv_states = fields.strings("conv_states");
   std::vector<std::string> programs = fields.strings("programs");
+  c.prefill_group = 1;
+  while (c.prefill_group < 4 &&
+         std::count(programs.begin(), programs.end(),
+                    "prefill_group" + text(c.prefill_group + 1)))
+    ++c.prefill_group;
   c.prefill_step = std::count(programs.begin(), programs.end(), "prefill_step");
   return c;
 }
@@ -128,7 +133,7 @@ void Decoder::write_stops(const Tokens &stops) {
   write("stops", ids.data(), ids.size() * sizeof(int32_t));
 }
 
-void Decoder::run(const char *program, std::initializer_list<Param> params,
+void Decoder::run(const char *program, const std::vector<Param> &params,
                   Window *window, tl_program_result *result) {
   check_cancel();
   std::vector<tl_param> given;
@@ -346,9 +351,17 @@ Tokens Decoder::stream_window(const Tokens &forced, int64_t pos0, int64_t n_new,
 double Decoder::prefill_batches(int64_t pos0, int64_t n, int64_t rows) {
   double seconds = 0;
   int64_t total = batches(n, rows);
-  for (int64_t first = 0; first < total; first += config_.call_steps) {
-    int64_t steps = std::min<int64_t>(config_.call_steps, total - first);
-    if (steps == 1 && config_.prefill_step)
+  int64_t limit =
+      config_.prefill_group > 1 ? config_.prefill_group : config_.call_steps;
+  for (int64_t first = 0; first < total; first += limit) {
+    int64_t steps = std::min(limit, total - first);
+    if (steps > 1 && config_.prefill_group > 1) {
+      const char *names[] = {"batch0", "batch1", "batch2", "batch3"};
+      std::vector<Param> params = {{"pos0", pos0}, {"n", n}};
+      for (int i = 0; i < steps; ++i)
+        params.push_back({names[i], first + i});
+      run(("prefill_group" + text(steps)).c_str(), params);
+    } else if (steps == 1 && config_.prefill_step)
       run("prefill_step", {{"pos0", pos0}, {"n", n}, {"first", first}});
     else
       run("prefill",
