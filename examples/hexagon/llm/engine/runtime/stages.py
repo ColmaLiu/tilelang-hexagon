@@ -1247,7 +1247,7 @@ def _lfm2_moe_buffers(
     process's scratch (prefill_moe_w8a8.profile_shape).
 
     With `expert_pool` bytes, all experts are in pools."""
-    plan = BufferPlan.for_target(1 if streamed else len(stages), arch, streamed=streamed)
+    plan = BufferPlan.for_target(1 + max(st.process for st in stages), arch, streamed=streamed)
     first, last = stages[0].process, stages[-1].process
     plan.add_generation(last)
     shapes = {k: tuple(t["shape"]) for k, t in header["tensors"].items()}
@@ -1493,6 +1493,7 @@ def plan_lfm2_moe(
     prefill's buffers ("auto": the adaptive kernel's 1024 rows), None prompts
     through forced decode. Tensor parallel takes the fewest process pairs that
     fit, cut alike. `expert_pool` bytes hold the experts, instead of all of them.
+    On v73 a process with a pool runs one layer at a time.
     """
     placement = normalize_placement(
         c,
@@ -1511,6 +1512,13 @@ def plan_lfm2_moe(
     return _plan_lfm2_moe(c, header, max_pos, max_tokens, placement)
 
 
+def _layer_stages(parts):
+    # A dispatch gives the compute resources back even on an all-hit run.
+    return [
+        Stage(i, range(i, i + 1), process, first=i == 0, last=i == parts[-1].stop - 1) for process, part in enumerate(parts) for i in part
+    ]
+
+
 def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, placement: Placement):
     from tilelang.hexagon.runtime.session import Session
 
@@ -1522,7 +1530,10 @@ def _plan_lfm2_moe(c: Config, header: dict, max_pos: int, max_tokens: int, place
     rows = 1024 if placement.adaptive else placement.rows
 
     def plan(parts):
-        stages = _gang_stages(parts) if placement.tensor_parallel else _stages(parts, streamed)
+        if placement.expert_pool is not None and placement.arch == "v73":
+            stages = _layer_stages(parts)
+        else:
+            stages = _gang_stages(parts) if placement.tensor_parallel else _stages(parts, streamed)
         return stages, _checked_moe_buffers(c, header, max_pos, max_tokens, stages, placement, rows)
 
     failure = None

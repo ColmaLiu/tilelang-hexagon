@@ -81,6 +81,35 @@ int main() {
   for (int i = 0; i < 300; ++i)
     ids[i] = 3 * i + 1;
 
+#ifdef TL_POOL_YIELD
+  begin(1);
+  generation = 7;
+  tl_records::begin_kernel();
+  // The agent hasn't seen the list at the barrier. The owner waits for
+  // only one window of it, and the workers still do the invalidations.
+  answers = SLOTS;
+  CHECK(tl_pool_request(control, ids, 8) == 0);
+  CHECK(tl_records::needs_yield());
+  tl_records::wait_unlocked();
+  CHECK(!tl_records::needs_yield() && cleans == 0);
+  CHECK(tl_pool_wait(control, 0) == ids[0] % SLOTS && cleans == 2);
+  tl_pool_release(control, SLOTS - 1);
+  CHECK(tl_records::needs_yield());
+  // A slow read times out outside the grant.
+  uint64_t start = ticks;
+  tl_records::wait_unlocked();
+  CHECK(ticks - start >= 5000 * 19200ull);
+  CHECK(tl_gang::load(at(TL_POOL_FAILED)) == 1);
+  begin(2);
+  tl_records::begin_kernel();
+  answers = 0;
+  CHECK(tl_pool_request(control, ids, 1) == 0);
+  ticks += 9 * 19200;
+  start = ticks;
+  CHECK(tl_pool_wait(control, 0) == 0);
+  CHECK(ticks - start < 6 * 19200ull);
+  CHECK(tl_gang::load(at(TL_POOL_FAILED)) == 2);
+#else
   begin(1);
   generation = 7;
   CHECK(tl_pool_request(control, ids, 200) == 0);
@@ -170,6 +199,7 @@ int main() {
   CHECK(tl_pool_request(control, ids, 1) == 0);
   CHECK(tl_pool_request(control, ids, 1) != 0);
   CHECK(tl_gang::load(at(TL_POOL_FAILED)) == 7);
+#endif
   puts(bad ? "FAILED" : "passed");
   return bad;
 }

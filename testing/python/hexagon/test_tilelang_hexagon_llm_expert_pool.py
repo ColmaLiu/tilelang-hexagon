@@ -299,19 +299,29 @@ def test_bindings(packed, host_session, processes):
     d = Decoder(path, path, 256, 64, processes=processes, expert_pool=(len(c.moe_layers) * K + 5) * size)
     try:
         assert (d.prefill_rows, d.w8a8) == ((None, False) if c.is_qwen3 else (512, True))
-        assert len(d.pools) == processes == len(d.stages)
+        assert len(d.pools) == processes
+        assert len(d.stages) == (processes if c.is_qwen3 else c.layers)
         assert sum(pool.slots for pool in d.pools) <= len(c.moe_layers) * K + 5
         args = qwen.kernel_args(c, True).buffers if c.is_qwen3 else moe.POOL_ARGS
-        for st, pool in zip(d.stages, sorted(d.pools, key=lambda pool: pool.process), strict=True):
+        offsets = [0] * processes
+        pools = sorted(d.pools, key=lambda pool: pool.process)
+        for st in d.stages:
+            if not any(map(c.is_moe_layer, st.layers)):
+                assert st.first_record is None
+                continue
+            pool = pools[st.process]
+            offset = offsets[st.process]
             named = dict(zip(args, st.decode))
             assert [named[name].id for name in EXPERTS] == [buf.id for buf in pool.buffers]
             assert named["pool"].id == pool.control.id and named["pool"].offset == 0
-            assert st.decode[len(args) :] == ([len(st.layers), 0] if c.is_qwen3 else [0])
-            assert pool.records == sum(map(c.is_moe_layer, st.layers)) * E and pool.path == path
+            assert st.decode[len(args) :] == ([len(st.layers), 0] if c.is_qwen3 else [offset])
+            assert st.first_record == offset and pool.path == path
+            offsets[st.process] += sum(map(c.is_moe_layer, st.layers)) * E
             if d.prefill_rows:
                 same = dict(zip(moe_prefill.POOL_ARGS, st.prefill))
                 assert all(same[name] is named[name] for name in (*EXPERTS, "pool", "kv_k", "conv_state"))
-                assert st.prefill[len(moe_prefill.POOL_ARGS) :] == [0]
+                assert st.prefill[len(moe_prefill.POOL_ARGS) :] == [offset]
+        assert offsets == [p.records for p in pools]
         assert d.pool_stats() == (0,) * 6
     finally:
         d.close()
@@ -435,6 +445,8 @@ def test_decoder_in_the_simulator(packed, monkeypatch, tmp_path):
         return parts
 
     monkeypatch.setattr(stages, "_stages", one_process)
+    if not c.is_qwen3:
+        monkeypatch.setattr(stages, "_layer_stages", one_process)
     d = decoder("shared", processes=3, expert_pool=(K + 3) * size)
     assert [pool.slots for pool in d.pools] == [K + 3] and d.stages[-1].first_record in range(E, L * E, E)
     _check_equal(_run(d), want)

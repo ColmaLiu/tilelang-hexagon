@@ -212,6 +212,9 @@ static inline int tl_resource_owner_yield(tl_cooperative_run *run,
   // Publish only the request snapshot selected before the collective. A later
   // callback remains pending even if this physical release also satisfied it.
   run->served_seq = snapshot;
+#ifdef TL_POOL_YIELD
+  tl_records::wait_unlocked();
+#endif
   if (tl_vtcm_take())
     return tl_resource_fail(
         run, TL_ERR_VTCM,

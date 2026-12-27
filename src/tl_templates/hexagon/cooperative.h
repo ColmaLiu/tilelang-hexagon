@@ -25,7 +25,8 @@ static inline void tl_cooperative_pause() { asm volatile("pause(#8)"); }
 static inline bool tl_cooperative_safe(tl_cooperative_run *run) {
   return !__atomic_load_n(&run->unsafe, __ATOMIC_ACQUIRE);
 }
-static inline void tl_cooperative_barrier(tl_cooperative_group *group) {
+static inline void tl_cooperative_barrier(tl_cooperative_group *group,
+                                          [[maybe_unused]] bool sleep = false) {
   unsigned phase = __atomic_load_n(&group->phase, __ATOMIC_ACQUIRE);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (__atomic_add_fetch(&group->phase_arrived, 1u, __ATOMIC_ACQ_REL) ==
@@ -33,8 +34,15 @@ static inline void tl_cooperative_barrier(tl_cooperative_group *group) {
     __atomic_store_n(&group->phase_arrived, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&group->phase, phase + 1u, __ATOMIC_RELEASE);
   } else {
-    while (__atomic_load_n(&group->phase, __ATOMIC_ACQUIRE) == phase)
+    while (__atomic_load_n(&group->phase, __ATOMIC_ACQUIRE) == phase) {
+#ifdef TL_POOL_YIELD
+      if (sleep) {
+        qurt_sleep(QURT_TIMER_MIN_DURATION);
+        continue;
+      }
+#endif
       tl_cooperative_pause();
+    }
   }
 }
 
@@ -91,7 +99,7 @@ static inline int tl_cooperative_yield(tl_cooperative_group *group,
   }
   if (!wid && !tl_resource_error(run))
     tl_resource_owner_yield(run, requests);
-  tl_cooperative_barrier(group);
+  tl_cooperative_barrier(group, true);
   if (!tl_resource_error(run))
     tl_cooperative_copy_stripe(group, wid, true);
   tl_cooperative_barrier(group);
@@ -127,6 +135,9 @@ static inline int tl_cooperative_checkpoint(int32_t worker, DMA &dma) {
     group->slots[(epoch + 1u) & 1u] = {epoch + 1u, TL_CP_WAIT, 0u, 0u};
     slot.requests = tl_resource_request_snapshot(run);
     slot.yield = tl_resource_request_pending(run);
+#ifdef TL_POOL_YIELD
+    slot.yield |= tl_records::needs_yield();
+#endif
     unsigned expected = TL_CP_WAIT;
     __atomic_compare_exchange_n(&slot.state, &expected,
                                 tl_resource_error(run) ? TL_CP_ABORTED

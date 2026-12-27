@@ -310,7 +310,7 @@ def test_errors_and_cancel_device(device, pool_of):
         p.rows(12)
         walk(*p.args(12, 0, 0))
         p.check(12)
-        # More ids than slots and no release. The wait takes 5 s.
+        # More ids than slots and no release. The wait must time out.
         p.rows(15)
         ids = np.arange(ROWS * MAX_IDS, dtype=np.int32) % 14
         p.ids.write(ids.tobytes())
@@ -352,11 +352,21 @@ def test_pool_latency_device(tmp_path):
                 records = nbytes // size
                 pool = s.pool(path, records, [(0, size)], 16)
 
-                def measure(chosen, together, pool=pool):
+                # The timing kernel has no cooperative checkpoints. Keep
+                # samples on v73 within its per-dispatch polling budget.
+                batch = 4 if s._dsp_arch == "v73" else 80
+
+                def sample(chosen, together, pool=pool):
                     ids.write(np.asarray(chosen, dtype=np.int32).tobytes())
                     s.kernels[0](pool.control, ids, ticks, total, len(chosen), together)
                     each = np.frombuffer(ticks.read(4 * len(chosen)), dtype=np.int32) / 19.2
                     return each, np.frombuffer(total.read(4), dtype=np.int32)[0] / 19.2e6
+
+                def measure(chosen, together, sample=sample, batch=batch):
+                    if batch == 80:
+                        return sample(chosen, together)
+                    runs = [sample(chosen[i : i + batch], together) for i in range(0, len(chosen), batch)]
+                    return np.concatenate([x for x, _ in runs]), sum(seconds for _, seconds in runs)
 
                 order = np.random.default_rng(0).permutation(records)[:80]
                 misses, _ = measure(order, 0)
@@ -366,7 +376,7 @@ def test_pool_latency_device(tmp_path):
                 rate = 80 * size / seconds / 1e9
                 print(
                     f"{size / 1e6:.1f} MB direct={pool.direct}: hit us median={hit:.2f} p95={slow_hit:.2f}, "
-                    f"miss us median={miss:.0f} p95={slow_miss:.0f}, list of 80 GB/s={rate:.2f}, {pool.stats()}",
+                    f"miss us median={miss:.0f} p95={slow_miss:.0f}, list of {batch} GB/s={rate:.2f}, {pool.stats()}",
                     flush=True,
                 )
                 pool.free()

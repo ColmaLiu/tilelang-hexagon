@@ -568,13 +568,15 @@ def test_agent_refuses_malformed_pools(built, records):
 
 # ---- the kernels' side with its actual instructions ----------------------------------
 @pytest.mark.skipif(os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1", reason="set TL_HEXAGON_SIMULATOR_TEST=1 to run the simulator")
-@pytest.mark.parametrize("arch", ["v73", "v79"])
-def test_kernel_side_on_the_simulator(arch, tmp_path):
+@pytest.mark.parametrize("arch, yields", [("v73", False), ("v79", False), ("v73", True)])
+def test_kernel_side_on_the_simulator(arch, yields, tmp_path):
     tools = Path(os.environ["HEXAGON_TOOLS_ROOT"]) / "Tools/bin"
     root = Path(os.environ["HEXAGON_SDK_ROOT"])
     includes = [HERE.parents[2] / "src", root / "incs", root / "incs/stddef", root / f"rtos/qurt/compute{arch}/include/qurt"]
     executable = tmp_path / "pool"
     command = [tools / "hexagon-clang++", f"-m{arch}", "-O2", "-std=c++17", "-Wall", *(f"-I{path}" for path in includes)]
+    if yields:
+        command.append("-DTL_POOL_YIELD=1")
     result = subprocess.run(
         [*map(str, command), str(HERE / "session_pool_sim.cc"), "-o", str(executable)], capture_output=True, text=True, timeout=180
     )

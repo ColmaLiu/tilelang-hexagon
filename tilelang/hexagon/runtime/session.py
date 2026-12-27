@@ -295,7 +295,7 @@ def _skel_headers(iface: str, pools: bool = False, scans: bool = False) -> str:
         + "#include <tl_templates/hexagon/worker_capacity.h>\n#include <tl_templates/hexagon/gang.h>\n"
         + "#include <tl_templates/hexagon/schedule.h>\n"
         + "#include <tl_templates/hexagon/stream_access.h>\n"
-        + ("#include <tl_templates/hexagon/pool.h>\n" if pools else "")
+        + (pool.SKEL_INCLUDE if pools else "")
         + ("#include <tl_templates/hexagon/pool_scan.h>\n" if scans else "")
     )
 
@@ -344,7 +344,7 @@ def gen_dsp(iface: str, kernels: Sequence[tuple[str, str, list]], external: dict
     calls = "".join(f"  case {i}: return tl_session_call_{i}(a);\n" for i in range(len(kernels))) + "".join(ahead)
     max_params = max([len(plans) for _, _, plans in kernels] + [1])
     if pools:
-        parts += [pool.SKEL_STATUS, _dispatch_source(calls, "tl_pool_checked(tl_session_invoke(kernel, args))")]
+        parts += [pool.SKEL_STATUS, _dispatch_source(calls, "tl_pool_dispatch([&]() { return tl_session_invoke(kernel, args); })")]
     else:
         parts.append(_dispatch_source(calls))
     pool_address = pool.SKEL if pools else ""
