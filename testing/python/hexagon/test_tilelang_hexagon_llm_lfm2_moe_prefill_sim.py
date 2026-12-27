@@ -25,9 +25,8 @@ from test_tilelang_hexagon_llm_qwen3_decode_sim import _simulate
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/hexagon/llm"))
 from engine.kernels.common import moe_prefill as mp  # noqa: E402
 from engine.kernels.common.moe import route, router_logits  # noqa: E402
-from engine.kernels.lfm import prefill_moe_w8a8 as pk  # noqa: E402
 from engine.kernels.common.w8a8 import ATT, R  # noqa: E402
-from engine.kernels.lfm.prefill_w8a8 import DOWN_ROWS, GATE_ROWS, gate_scales, quantize_down, write_gate_chunk  # noqa: E402
+from engine.kernels.common.w8a8 import DOWN_ROWS, GATE_ROWS, gate_scales, quantize_down, write_gate_chunk  # noqa: E402
 from engine.weights import moe  # noqa: E402
 from engine.weights.evaluate import BundleModel  # noqa: E402
 from engine.weights.w8a8 import quantize_rows, requantize_block  # noqa: E402
@@ -75,9 +74,9 @@ def test_router_rows_and_routes(arch, tmp_path):
     ):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
-            rt = pk.routing_state(rows, E, D, K)
-            group = T.alloc_shared((pk.ROUTE_ROWS, D), "float32")
-            logit = T.alloc_shared((pk.ROUTE_ROWS, E), "float32")
+            rt = mp.routing_state(rows, E, D, K)
+            group = T.alloc_shared((mp.ROUTE_ROWS, D), "float32")
+            logit = T.alloc_shared((mp.ROUTE_ROWS, E), "float32")
             T.copy(router, rt.rv)
             for g in T.serial(rows // 8):
                 T.copy(X[g * 8 : g * 8 + 8, :], group)
@@ -144,12 +143,12 @@ def _norm_route_kernel(valid_rows):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
             T.annotate_dma_only(X, codes)
-            rt = pk.routing_state(TB, E, D, K)
-            work = T.alloc_shared((pk.route_bytes(D, E),), "uint8", align=2048)
+            rt = mp.routing_state(TB, E, D, K)
+            work = T.alloc_shared((mp.route_bytes(D, E),), "uint8", align=2048)
             T.copy(router[0, :, :], rt.rv)
             for w in list(range(WORKERS)):
                 bf = SimpleNamespace(worker=w, profile=False, work=work, x=X, codes=codes, eps=EPS)
-                pk.norm_route(bf, rt, norm, 0, bias, 0, valid_rows, D, WORKERS)
+                mp.norm_route(bf, rt, norm, 0, bias, 0, valid_rows, D, WORKERS)
             T.copy(rt.sa, sa)
             T.copy(rt.sel, sel)
             T.copy(rt.wts, wts)
@@ -208,13 +207,13 @@ def test_routing_table(arch, tmp_path):
         valid: T.int32,
     ):
         with T.Kernel(1):
-            rt = pk.routing_state(tb, E, 64, K)
+            rt = mp.routing_state(tb, E, 64, K)
             T.copy(sel, rt.sel)
             T.copy(wts, rt.wts)
-            for g in T.serial(tb // pk.ROUTE_ROWS):
-                pk.count_routes(rt, g, valid)
+            for g in T.serial(tb // mp.ROUTE_ROWS):
+                mp.count_routes(rt, g, valid)
             for w in list(range(WORKERS)):
-                pk.route_table(rt, valid, w, WORKERS)
+                mp.route_table(rt, valid, w, WORKERS)
             T.copy(rt.offsets, offsets)
             T.copy(rt.toks, toks)
             T.copy(rt.tw, tw)
@@ -266,10 +265,10 @@ def _gather_kernel():
     ):
         with T.Kernel(1):
             T.annotate_dma_only(codes)
-            rt = pk.routing_state(TB, E, 64, K)
+            rt = mp.routing_state(TB, E, 64, K)
             aq = T.alloc_global((TB, D), "uint8", scope="global.vtcm")
             sa_e = T.alloc_global((TB,), "float32", scope="global.vtcm")
-            work = T.alloc_shared((2 * pk.GATHER * D,), "uint8", align=2048)
+            work = T.alloc_shared((2 * mp.GATHER * D,), "uint8", align=2048)
             T.annotate_layout({aq: make_hmx_activation_layout(aq)})
             T.copy(scales, rt.sa)
             T.copy(toks, rt.toks)
@@ -277,7 +276,7 @@ def _gather_kernel():
             T.clear(sa_e)
             for w in list(range(WORKERS)):
                 bf = SimpleNamespace(worker=w, profile=False, work=work, codes=codes, aq=aq, sa=sa_e)
-                pk.gather(bf, rt, at, count, D, WORKERS)
+                mp.gather(bf, rt, at, count, D, WORKERS)
             T.copy(aq, rows)
             T.copy(sa_e, sa)
 
@@ -298,7 +297,7 @@ def test_gather_waves(arch, tmp_path):
     results = _simulate(tmp_path, arch, _gather_kernel(), cases, 4)
     for args, (rows, sa, _, _) in zip(cases, results):
         at, count = int(args[-2]), int(args[-1])
-        padded = -(-count // pk.GATHER) * pk.GATHER
+        padded = -(-count // mp.GATHER) * mp.GATHER
         picked = toks[[min(at + j, at + count - 1) for j in range(padded)]].long()
         assert torch.equal(rows[:padded], codes[picked]) and torch.equal(sa[:padded], scales[picked])
         assert not rows[padded:].any() and not sa[padded:].any()
@@ -375,7 +374,7 @@ def test_hidden_rows_with_routing_weights(arch, tmp_path, rows, span):
         T.annotate_pass_configs({"tl.enable_fast_math": True})
         with T.Kernel(1):
             T.annotate_dma_only(hid)
-            rt = pk.routing_state(TB, E, 64, K)
+            rt = mp.routing_state(TB, E, 64, K)
             aq = T.alloc_global((parts * slab, fq), "uint8", scope="global.vtcm")
             sa_e = T.alloc_global((parts * slab,), "float32", scope="global.vtcm")
             column = T.alloc_shared((2 * DOWN_ROWS * F * 2,), "uint8", align=2048)
@@ -529,12 +528,12 @@ def test_combine_in_top_k_order(arch, tmp_path):
     def kernel(x: T.Tensor((TB, D), "float32"), y: T.Tensor((slots, D), "float32"), pos: T.Tensor((TB, K), "int32"), valid: T.int32):
         with T.Kernel(1):
             T.annotate_dma_only(x, y)
-            rt = pk.routing_state(TB, E, 64, K)
-            work = T.alloc_shared((2 * pk.COMBINE * (K + 1) * D * 4,), "uint8", align=2048)
+            rt = mp.routing_state(TB, E, 64, K)
+            work = T.alloc_shared((2 * mp.COMBINE * (K + 1) * D * 4,), "uint8", align=2048)
             T.copy(pos, rt.pos)
             for w in list(range(WORKERS)):
                 bf = SimpleNamespace(worker=w, profile=False, work=work, x=x, expert_out=y)
-                pk.combine_rows(bf, rt, valid, D, WORKERS)
+                mp.combine_rows(bf, rt, valid, D, WORKERS)
 
     rng = np.random.default_rng(21)
     x = rng.normal(0, 1, (TB, D)).astype(np.float32)

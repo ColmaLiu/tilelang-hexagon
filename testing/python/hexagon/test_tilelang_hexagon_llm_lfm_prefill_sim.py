@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
 def test_token_batch_gate_scale_guard_on_simulator(arch, tmp_path):
     import numpy as np
     from engine.kernels.common.profile_prefill import COUNTERS, FALLBACK_CHUNKS, FAST_CHUNKS
-    from engine.kernels.lfm.prefill_w8a8 import gate_epilogue, gate_scales, swiglu
+    from engine.kernels.common.w8a8 import gate_epilogue, gate_scales, swiglu
     from engine.weights.w8a8 import backend_half_tables
 
     @T.prim_func

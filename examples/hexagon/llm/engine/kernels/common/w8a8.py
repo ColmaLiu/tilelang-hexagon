@@ -6,7 +6,23 @@ from types import SimpleNamespace
 from tilelang.hexagon import language as T
 
 from ...weights.q4_layout import BLOCK, GROUP, scale_block
-from .profile_prefill import HIDDEN_PEAK, HIDDEN_SUBMIT, PREPARE, WEIGHT_SUBMIT, finish, start
+from .profile_prefill import (
+    HIDDEN_PEAK,
+    HIDDEN_SUBMIT,
+    PREPARE,
+    WEIGHT_SUBMIT,
+    finish,
+    start,
+    wait,
+    EPILOGUE,
+    FALLBACK_CHUNKS,
+    FAST_CHUNKS,
+    GATE_MAP,
+    GATE_WAIT,
+    GEMM,
+    QUANTIZE,
+    WEIGHT_WAIT,
+)
 
 B = R = 64
 PANELS_PER_BLOCK = BLOCK // B
@@ -177,3 +193,187 @@ def store_hidden(bf, values, row, col, count: int):
     start(bf, 2)
     T.dma_copy(values, bf.hid[row : row + count, col : col + B])
     finish(bf, 2, HIDDEN_SUBMIT)
+
+
+DOWN_ROWS = 4
+GATE_ROWS = ATT
+
+
+def hidden_row(bf, row, rows: int, at=None):
+    """Row `row` of bf.hid, or of the rows from `at` on. `at` is data, so
+    DMA lowering needs the clamp to bound a copy of `rows` rows."""
+    return row if at is None else T.max(0, T.min(at + row, int(bf.hid.shape[0]) - rows))
+
+
+@T.macro
+def swiglu(gate, up, sa, row, sg, su, result, out_row):
+    dtype = sa.dtype
+    # Four live FP16 rows can spill an unrounded QFloat product on v79.
+    unroll = 2 if dtype == "float16" else 4
+    for i in T.serial(R, annotations={"hexagon.unroll_count": unroll, OUTLINE: 1}):
+        for j in T.Parallel(B):
+            g = T.Cast("float16", T.Cast(dtype, gate[i, j]) * sa[row + i] * sg[j])
+            u = T.Cast("float16", T.Cast(dtype, up[i, j]) * sa[row + i] * su[j])
+            result[out_row + i, j] = (g * T.sigmoid(g)) * u
+
+
+def half_scale_ok(x):
+    # A normal scale <= 1 cannot enlarge the rounded int16 dot. Keep small
+    # scales in FP32 so an early half conversion cannot erase a projection.
+    return (x >= T.float32(2**-14)) & (x <= T.float32(1))
+
+
+@T.macro
+def gate_scales(sg, su, hg, hu, panel_ok):
+    flags = T.alloc_shared((B,), "int32")
+    for j in T.Parallel(B):
+        flags[j] = T.Select(half_scale_ok(sg[j]) & half_scale_ok(su[j]), 1, -1)
+    T.reduce_min(flags, panel_ok, dim=0)
+    if panel_ok[0] > 0:
+        T.copy(sg, hg)
+        T.copy(su, hu)
+
+
+@T.macro
+def gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, result, out_row, valid, cycles=None):
+    flags = T.alloc_shared((R,), "int32")
+    row_ok = T.alloc_local((1,), "int32")
+    ha = T.alloc_shared((R,), "float16")
+    for i in T.Parallel(R):
+        flags[i] = T.Select(half_scale_ok(sa[row + i]), 1, -1)
+    T.reduce_min(flags, row_ok, dim=0)
+    # Full tiles make the host decision independent of padded token values.
+    if panel_ok[0] > 0 and row_ok[0] > 0 and row + R <= valid:
+        if cycles is not None:
+            cycles[FAST_CHUNKS] += T.int64(1)
+        T.copy(sa[row : row + R], ha)
+        swiglu(gate, up, ha, 0, hg, hu, result, out_row)
+    else:
+        if cycles is not None:
+            cycles[FALLBACK_CHUNKS] += T.int64(1)
+        swiglu(gate, up, sa, row, sg, su, result, out_row)
+
+
+@T.macro
+def write_gate_chunk(bf, gate, up, sa, row, sg, su, hg, hu, panel_ok, chunk, col, valid, span: int = GATE_ROWS, at=None):
+    start(bf, 0)
+    # Two slots of `span` rows. Both are free after the panel waits. Drain the
+    # old slot only when it will be overwritten, keeping the newer write in flight.
+    start(bf, 2)
+    if chunk % (span // R) == 0 and chunk >= 2 * (span // R):
+        wait(bf, 1)
+    else:
+        # Four prefetched weight/scale groups and one older output may remain.
+        wait(bf, 5)
+    finish(bf, 2, GATE_WAIT)
+    out_row = row % (2 * span)
+    start(bf, 2)
+    gate_epilogue(gate, up, sa, row, sg, su, hg, hu, panel_ok, bf.out_ring, out_row, valid, bf.cycles if bf.profile else None)
+    finish(bf, 2, GATE_MAP)
+    if (chunk + 1) % (span // R) == 0:
+        block = chunk // (span // R)
+        first = block * span
+        begin = block % 2 * span
+        store_hidden(bf, bf.out_ring[begin : begin + span, :], hidden_row(bf, first, span, at), col, span)
+    finish(bf, 0, EPILOGUE)
+
+
+@T.macro
+def fetch_first_panel(bf, layer, W, S, col, tile):
+    # Workers past the last output column have no panel to fetch.
+    if col < int(W.shape[2]):
+        fetch_panel(bf, W, S, layer, 0, col, tile, 0)
+
+
+@T.macro
+def gate_up(bf, W, S, layer, col, wave, valid, D: int, F: int, nw: int, then=None, span: int = GATE_ROWS, at=None, out_col=0):
+    """`then` is the next phase's first panel (W, S, column, tile), fetched
+    into the free raw slot once this worker's last panels are converted.
+    The rows run in blocks of `span`, a multiple of 64: the hidden rows of
+    each block go out together, and a block's rows past `valid` are computed
+    too. They go to bf.hid's rows from `at` (hidden_row) and its columns from
+    out_col + col: a gang member's F columns are some of the shared rows'."""
+    tile = bf.weights[D]
+    su = T.alloc_shared((B,), "float32")
+    bias = T.alloc_shared((B,), "int32")
+    shift = T.alloc_shared((B,), "int32")
+    up = T.alloc_shared((R, B), "int16")
+    if wave == 0:
+        fetch_panel(bf, W, S, layer, 0, col, tile, 0)
+        fetch_panel(bf, W, S, layer, 0, col + F, tile, 1)
+    wait(bf, 2, WEIGHT_WAIT)
+    prepare(bf, tile, 0, tile.w, bf.sw, bf.bias, bf.shift, D, outline=False)
+    wait(bf, 0, WEIGHT_WAIT)
+    after = col + nw * B
+    if after < F:
+        fetch_panel(bf, W, S, layer, 0, after, tile, 0)
+    prepare(bf, tile, 1, bf.up_weight, su, bias, shift, D, outline=False)
+    if after < F:
+        fetch_panel(bf, W, S, layer, 0, after + F, tile, 1)
+    elif then is not None:
+        fetch_first_panel(bf, layer, *then)
+    panel_ok = T.alloc_shared((1,), "int32")
+    hg = T.alloc_shared((B,), "float16")
+    hu = T.alloc_shared((B,), "float16")
+    start(bf, 0)
+    gate_scales(bf.sw, su, hg, hu, panel_ok)
+    finish(bf, 0, EPILOGUE)
+    for chunk in T.serial(T.ceildiv(valid, span) * (span // R)):
+        row = chunk * R
+        start(bf, 0)
+        gemm_chunk(bf.aq, row, tile.w, bf.narrow, bf.bias, bf.shift, D)
+        gemm_chunk(bf.aq, row, bf.up_weight, up, bias, shift, D)
+        finish(bf, 0, GEMM)
+        write_gate_chunk(bf, bf.narrow, up, bf.sa, row, bf.sw, su, hg, hu, panel_ok, chunk, out_col + col, valid, span, at)
+
+
+@T.macro
+def quantize_down(bf, base, valid, slab: int, parts: int, K: int, nw: int, weight=None, span: int = ATT, at=None):
+    """The hidden rows [base, base + valid) for down, each K-slice with its
+    own scale, in blocks of `span` rows, the rows past valid of the last too.
+    weight(r), if given, multiplies the scale of row base + r: a MoE expert's
+    routing weight. The rows are bf.hid's from `at` on (hidden_row)."""
+    start(bf, 0)
+    rows = DOWN_ROWS
+    width = parts * K
+    ring = bf.down_ring
+    codes = bf.down_codes
+    stats = T.alloc_shared((rows * parts,), "float32")
+    lanes = T.ceildiv(rows * parts, 32) * 32
+    den = T.alloc_shared((lanes,), "float32")
+    rec = T.alloc_shared((lanes,), "float32")
+    groups = T.ceildiv(valid, span) * (span // rows)
+    waves = T.ceildiv(groups - bf.worker, nw)
+    if bf.worker < groups:
+        first = hidden_row(bf, base + bf.worker * rows, rows, at)
+        T.dma_copy(bf.hid[first : first + rows, :width], ring[0, :, :])
+    for wave in T.serial(waves):
+        local = (wave * nw + bf.worker) * rows
+        row = base + local
+        slot = wave % 2
+        if wave + 1 < waves:
+            after = hidden_row(bf, row + nw * rows, rows, at)
+            T.dma_copy(bf.hid[after : after + rows, :width], ring[(wave + 1) % 2, :, :])
+            wait(bf, 1)
+        else:
+            wait(bf)
+        hidden_peaks(bf, ring, slot, stats, rows, parts, K)
+        for i in T.Parallel(lanes):
+            peak = stats[i % (rows * parts)]
+            den[i] = T.Select(peak > 0, peak, T.float32(1))
+        # The scale stores read the peaks as scalars, from a local copy.
+        peaks = T.alloc_local((lanes,), "float32")
+        for i in T.vectorized(lanes):
+            peaks[i] = stats[i % (rows * parts)]
+        quant_multipliers(den, rec, 0)
+        for part in T.serial(parts):
+            off = part * K
+            dst = part * slab + local
+            for i in T.serial(rows):
+                if weight is None:
+                    bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127)
+                else:
+                    bf.sa[dst + i] = peaks[i * parts + part] * T.float32(1 / 127) * weight(local + i)
+            quantize_hidden(ring, slot, rec, codes, off, parts, part)
+            T.copy(codes, bf.aq[dst : dst + rows, :K])
+    finish(bf, 0, QUANTIZE)

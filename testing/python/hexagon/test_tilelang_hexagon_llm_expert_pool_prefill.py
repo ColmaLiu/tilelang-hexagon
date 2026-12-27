@@ -297,7 +297,9 @@ def test_an_early_release_shows(records, resident, pool_session, monkeypatch):
     """The harness notices a slot that is given back while workers still read it."""
     from tilelang.hexagon import language as T
 
-    wait = moe_prefill.wait_expert
+    from engine.kernels.common import moe_prefill as common
+
+    wait = common.wait_expert
 
     @T.macro
     def wait_and_release(bf, pool):
@@ -305,6 +307,6 @@ def test_an_early_release_shows(records, resident, pool_session, monkeypatch):
         if bf.worker == 0:
             T.evaluate(T.call_extern("int32", "tl_pool_release", pool.control.access_ptr("rw"), pool.order[0]))
 
-    monkeypatch.setattr(moe_prefill, "wait_expert", wait_and_release)
+    monkeypatch.setattr(common, "wait_expert", wait_and_release)
     with pytest.raises(AssertionError):
         _check(records, resident, 1, records[0].moe.top_k, monkeypatch)

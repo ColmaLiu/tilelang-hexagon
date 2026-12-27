@@ -72,43 +72,35 @@ from tilelang.hexagon.intrinsics.panel import make_hvx_panel_layout
 from ...model.config import Config
 from ..common.attention import KEYS
 from ..common.gang import gang_barrier, ready
-from ..common.moe import route, router_logits
 from ..common.moe_prefill import (
     COMBINE,
     GATHER,
     ROUTE_ROWS,
     clamp,
-    combine_rows,
-    count_routes,
-    expert_down,
-    expert_slot,
-    gather,
     in_order_sum,
     pool_state,
-    prefetch_experts,
-    release_expert,
-    request_experts,
-    route_table,
     routing_state,
-    wait_expert,
+    NORM_BYTES,
+    MARK,
+    norm_route,
+    route_bytes,
+    expert_loop,
+    settle,
 )
 from ..common.profile_prefill import (
     BARRIER,
     MOE_COUNTERS,
     MOE_PHASES,
-    QUANTIZE,
-    ROUTER_LOGITS,
-    ROUTES,
     finish,
     moe_profile_words,
     profile_batches,
     start,
     wait,
 )
-from ..common.w8a8 import ATT, B, OUTLINE, R, activation_code, quant_multipliers, weight_tile, workspace_view
+from ..common.w8a8 import ATT, B, R, DOWN_ROWS, GATE_ROWS, gate_up, quantize_down, weight_tile, workspace_view
 from . import decode_moe_q4 as stage
-from .prefill_w8a8 import DOWN_ROWS, GATE_ROWS, convolve, down, flash, flash_workspace, gate_up, project
-from .prefill_w8a8 import qkv, quantize, quantize_down, residual, shared_col
+from .prefill_w8a8 import convolve, down, flash, flash_workspace, project
+from .prefill_w8a8 import qkv, quantize, residual, shared_col
 
 # The kernel's buffer arguments, in order: the decode's weights, KV cache and
 # conv state (decode_moe_q4.stage_shapes), then the prefill's own. The scalars
@@ -123,12 +115,8 @@ GANG_ARGS = (*BUFFER_ARGS[:-1], "hidden", "routes", "tokens", "control")
 # With a pool of experts, whose first record of the stage's follows, before pos0.
 POOL_ARGS = (*BUFFER_ARGS, "pool")
 MEMBERS = stage.MEMBERS
-NORM_BYTES = 108  # a norm pass's workspace, a column: 8-row ring, rows, codes and weight (LFM2's quantize)
 SLAB = 512  # rows of a w2 pass, whose fp32 sums each worker holds
 ROUTE_SPAN = ROUTE_ROWS * stage.NW  # consecutive rows that a gang member's workers route
-# A worker's profile timestamps after the three that profile_prefill.start
-# keeps (_clock): the last barrier's exit, and the current expert's start.
-MARK, EXPERT = 3, 4
 
 
 @dataclass(frozen=True)
@@ -278,12 +266,6 @@ def _clock(profile: bool) -> dict:
     return {"names": MOE_COUNTERS, "start": T.alloc_local((5,), "int64"), "cycles": T.alloc_local((len(MOE_COUNTERS),), "int64")}
 
 
-def route_bytes(D: int, E: int) -> int:
-    """A routing pass's workspace: LFM2's norm pass's, then the router
-    logits of a group of rows."""
-    return NORM_BYTES * D + ROUTE_ROWS * E * 4
-
-
 @T.macro
 def attention_inputs(bf, W, S, ai, base, valid, H: int, KVH: int, max_pos: int, nw: int):
     """An attention layer's queries, keys and values, a head a worker in
@@ -320,91 +302,6 @@ def conv_inputs(bf, W, S, taps_w, state, ci, valid, D: int, nw: int):
                     convolve, (which, bx, taps, shared_col(bf, col)),
                 )  # fmt: skip
             T.copy(bx[valid : valid + 2, :], state[ci, :, col : col + B])
-
-
-@T.macro
-def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
-    """The FFN-norm pass of a MoE layer, eight rows of the residual a wave:
-    each row normalized, routed (rt.sel, rt.wts) and quantized, its codes to
-    bf.codes and its scale to rt.sa. LFM2's quantize normalizes and codes the
-    rows alike."""
-    nrows = ROUTE_ROWS
-    E = int(rt.rv.shape[0])
-    top_k = int(rt.sel.shape[1])
-    src = bf.x
-    ring = workspace_view(bf.work, (2, nrows, K), "float32")
-    rows = workspace_view(bf.work, (nrows, K), "float32", 8 * nrows * K)
-    qrows = workspace_view(bf.work, (nrows, K), "uint8", 12 * nrows * K)
-    weight = workspace_view(bf.work, (K,), "float32", 13 * nrows * K)
-    # The router logits, behind LFM2's quantize's buffers.
-    logit = workspace_view(bf.work, (nrows, E), "float32", NORM_BYTES * K)
-    T.copy(norm[layer, :], weight)
-    stats = T.alloc_shared((nrows,), "float32")
-    den = T.alloc_shared((32,), "float32")
-    scales = T.alloc_shared((32,), "float32")
-    rec = T.alloc_shared((32,), "float32")
-    groups = T.ceildiv(valid, ATT) * (ATT // nrows)
-    waves = T.ceildiv(groups - bf.worker, nw)
-    if bf.worker < groups:
-        first = T.min(bf.worker * nrows, int(src.shape[0]) - nrows)
-        T.dma_copy(src[first : first + nrows, :K], ring[0, :, :])
-    for wave in T.serial(waves):
-        row = T.min((wave * nw + bf.worker) * nrows, int(src.shape[0]) - nrows)
-        slot = wave % 2
-        if wave + 1 < waves:
-            after = T.min(row + nw * nrows, int(src.shape[0]) - nrows)
-            T.dma_copy(src[after : after + nrows, :K], ring[(wave + 1) % 2, :, :])
-            # The last wave's codes store completes too: qrows is free.
-            wait(bf, 1)
-        else:
-            wait(bf)
-        # The norm and the codes count as quantize, as in LFM2's pass.
-        start(bf, 0)
-        for i, k in T.Parallel(nrows, K):
-            rows[i, k] = ring[slot, i, k] * ring[slot, i, k]
-        T.reduce_sum(rows, stats, dim=1)
-        for i in T.Parallel(32):
-            rec[i] = T.rsqrt(stats[i % nrows] * T.float32(1 / K) + T.float32(bf.eps))
-        for i, k in T.Parallel(nrows, K):
-            rows[i, k] = ring[slot, i, k] * rec[i] * weight[k]
-        finish(bf, 0, QUANTIZE)
-        start(bf, 0)
-        router_logits(rt.rv, rows, logit)
-        finish(bf, 0, ROUTER_LOGITS)
-        start(bf, 0)
-        for r in T.serial(nrows):
-            route(
-                lambda j, r=r: logit[r, j],
-                lambda j: bias[mi, j],
-                rt.s,
-                rt.score,
-                rt.idx,
-                rt.best,
-                rt.besti,
-                rt.sel_r,
-                rt.wts_r,
-                E,
-                top_k,
-            )
-            for k in T.unroll(top_k):
-                rt.sel[row + r, k] = rt.sel_r[k]
-                rt.wts[row + r, k] = rt.wts_r[k]
-        count_routes(rt, row // nrows, valid)
-        finish(bf, 0, ROUTES)
-        start(bf, 0)
-        T.reduce_absmax(rows, stats, dim=1)
-        for i in T.Parallel(32):
-            peak = stats[i % nrows]
-            den[i] = T.Select(peak > 0, peak, T.float32(1))
-            scales[i] = peak * T.float32(1 / 127)
-        T.copy(scales[:nrows], rt.sa[row : row + nrows])
-        quant_multipliers(den, rec, 0)
-        for i, k in T.Parallel(nrows, K, annotations={OUTLINE: 1}):
-            v = rows[i, k] * rec[i]
-            qrows[i, k] = activation_code(v, "float32", "int32")
-        T.dma_copy(qrows, bf.codes[row : row + nrows, :])
-        finish(bf, 0, QUANTIZE)
-    wait(bf)
 
 
 def _route_fields(rt) -> list:
@@ -493,7 +390,7 @@ def make_prefill(
     La, Lc = len(attention), L - len(attention)
     Ld = sum(not c.is_moe_layer(i) for i in layers)  # the dense layers come first
     Lm = L - Ld
-    parts, fq, parts_e, fq_e = plan.parts, plan.fq, plan.parts_e, plan.fq_e
+    parts, fq, fq_e = plan.parts, plan.fq, plan.fq_e
     width = max(D, fq, fq_e)
     # The body's `and` and `or` build TIR conditions: decide these here.
     widths = sorted({D, fq_e} | ({fq} if Ld else set()))
@@ -527,7 +424,6 @@ def make_prefill(
 
     phase = {name: i for i, name in enumerate(MOE_PHASES)}
     P, C = len(MOE_PHASES), len(MOE_COUNTERS)
-    rows_word, cycles_word = P * (1 + C), P * (1 + C) + E
 
     @T.macro
     def meet(bf, times, batch, layer, index: int, page=None):
@@ -553,64 +449,7 @@ def make_prefill(
         wait(bf)
         meet(bf, times, batch, layer, index, page)
 
-    @T.macro
-    def settle(bf):
-        """In a gang, end a phase's transfers under its ready(). The queue's
-        plan does not relate that condition to a later wait, and would carry
-        the copies through the layer loop."""
-        if bf.tp:
-            wait(bf)
-
-    # `at` is the expert's first row in expert_out. In a gang (bf.tp) also in
-    # bf.hid, which then holds every expert's hidden rows.
-    # With a `pool`, `index` does not count: the wait gives the expert's slot.
-    @T.macro
-    def gate_expert(bf, rt, W, S, index, at, valid, times, batch, layer, pool=None):
-        """An expert's `valid` rows from codes, then its hidden rows."""
-        if ready(bf, valid > 0):
-            gather(bf, rt, at, valid, D, workers)
-            settle(bf)
-        boundary(bf, times, batch, layer, phase["gather"])
-        if pool is not None and valid > 0:
-            wait_expert(bf, pool)
-        if ready(bf, valid > 0):
-            for wave in T.serial(T.ceildiv(LFe // B, workers)):
-                col = (wave * workers + bf.worker) * B
-                if col < LFe:
-                    # 64-row blocks: an expert has 32 rows at
-                    # the median, and padding them to 128
-                    # computed 2.27 rows for each at 512.
-                    gate_up(
-                        bf, W, S, index if pool is None else expert_slot(pool), col, wave,
-                        valid, D, LFe, workers, None, R, at if tp else None, bf.f_col,
-                    )  # fmt: skip
-            settle(bf)
-        boundary(bf, times, batch, layer, phase["gate/up"])
-
-    @T.macro
-    def down_expert(bf, rt, W, S, index, at, valid, batch_valid, times, batch, layer):
-        """An expert's `valid` weighted output rows from its hidden rows, in a
-        batch of `batch_valid` rows."""
-        for stripe in T.serial(T.ceildiv(batch_valid, plan.slab_e)):
-            row0 = T.min(stripe * plan.slab_e, tb - plan.slab_e)
-            rows = T.min(valid - row0, plan.slab_e)
-            if ready(bf, rows > 0):
-                quantize_down(
-                    bf, row0, rows, plan.slab_e, parts_e, fq_e, workers,
-                    lambda i, at=at, row0=row0: rt.tw[clamp(at + row0 + i, tb * top_k - 1)], R, at if tp else None,
-                )  # fmt: skip
-                settle(bf)
-            boundary(bf, times, batch, layer, phase["hidden quantize"])
-            if ready(bf, rows > 0):
-                for wave in T.serial(T.ceildiv(LD // B, workers)):
-                    col = (wave * workers + bf.worker) * B
-                    if col < LD:
-                        expert_down(
-                            bf, W, S, index, row0, rows, col, wave, col + workers * B < LD, col + workers * B,
-                            plan.slab_e, parts_e, fq_e, at,
-                        )  # fmt: skip
-                settle(bf)
-            boundary(bf, times, batch, layer, phase["down"])
+    run_experts = expert_loop(c, plan, Lm, workers, members, boundary, meet, profile=profile, prefetch=prefetch)
 
     @T.prim_func
     def prefill_moe(
@@ -888,54 +727,7 @@ def make_prefill(
                     else:
                         norm_route(bf, rt, ffn_norm, layer, bias, mi, valid, D, workers)
                         boundary(bf, times, batch, layer, phase["norm and route"])
-                    if ready(bf):
-                        route_table(rt, valid, w, workers)
-                    meet(bf, times, batch, layer, phase["routing table"])
-                    if slots is not None:
-                        experts.order[0] = 0
-                        if w == 0:
-                            request_experts(experts, rt, mi)
-                            # The next batch starts with the first layer again.
-                            if prefetch and T.Or(mi + 1 < Lm, (batch + 1) * batch_rows < n):
-                                prefetch_experts(experts, T.Select(mi + 1 < Lm, mi + 1, 0))
-                    # Every worker meets at every barrier, whatever an
-                    # expert's count: the grid's control flow must not
-                    # depend on data. An expert without rows does nothing.
-                    for e in T.serial(E):
-                        # An expert takes a row at most once: at most tb rows.
-                        count = T.min(rt.offsets[e + 1] - rt.offsets[e], tb)
-                        at = rt.offsets[e]
-                        index = clamp(mi * E + e, Lm * E - 1)
-                        if profile:
-                            bf.start[EXPERT] = bf.start[MARK]
-                        gate_expert(be if tp else bf, rt, e13_w, e13_s, index, at, count, times, batch, layer, experts)
-                        if not tp:
-                            place = index if slots is None else expert_slot(experts)
-                            down_expert(be, rt, e2_w, e2_s, place, at, count, valid, times, batch, layer)
-                        if slots is not None and count > 0:
-                            release_expert(bf, experts)
-                        if profile:
-                            times[batch, layer, w, rows_word + e] = T.Cast("int64", count)
-                            times[batch, layer, w, cycles_word + e] = bf.start[MARK] - bf.start[EXPERT]
-                    if tp:
-                        # An expert's stores cover whole 64-row blocks and so
-                        # write into the next experts' rows. Those experts
-                        # store later, after a grid barrier, and the peer
-                        # writes other columns: here every row is complete.
-                        meet(bf, times, batch, layer, phase["gate/up"], page)
-                        for e in T.serial(E):
-                            count = T.min(rt.offsets[e + 1] - rt.offsets[e], tb)
-                            at = rt.offsets[e]
-                            index = clamp(mi * E + e, Lm * E - 1)
-                            if profile:
-                                bf.start[EXPERT] = bf.start[MARK]
-                            down_expert(be, rt, e2_w, e2_s, index, at, count, valid, times, batch, layer)
-                            if profile:
-                                times[batch, layer, w, cycles_word + e] += bf.start[MARK] - bf.start[EXPERT]
-                    if ready(bf):
-                        combine_rows(bf, rt, valid, LD, workers, bf.d_col if tp else None)
-                        settle(bf)
-                    boundary(bf, times, batch, layer, phase["combine"], page)
+                    run_experts(bf, be, rt, e13_w, e13_s, e2_w, e2_s, experts, mi, valid, w, times, batch, layer, page, batch_rows, n)
 
     # Only the arguments that this kernel has: the others would change its
     # source and cache key.
