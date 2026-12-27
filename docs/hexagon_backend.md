@@ -279,7 +279,7 @@ barrier and does not release resources or drain DMA. See the
   `SpecializeScalarBounds` checks up to two invariant bounds once
   before a small pair of nested loops. If either fails, the original
   loop still guards every read and write.
-- **Interleaved FP16 and FP32 fields.** A fixed zero-based serial or
+- **Interleaved fields.** For FP16 and FP32, a fixed zero-based serial or
   unrolled loop can read fields with a stride of 2, 3 or 4 and write
   contiguous arrays, or write all fields of an interleaved destination
   in order. For example, `y[2*i] = x[2*i+1]` and `y[2*i+1] = x[2*i]`
@@ -289,6 +289,10 @@ barrier and does not release resources or drain DMA. See the
   iterations. Sources and destinations must be independent. Aliasing,
   indirect addressing, conditional stores and incomplete destination
   groups keep their previous lowering.
+  A loop that packs two, three or four contiguous int32 or uint32
+  sources directly into an interleaved destination can use the same
+  register permutations. The shuffle preserves every bit. Arithmetic
+  on the words and strided word sources keep their original loops.
 
 - **Widening products.** In a 128-lane map, cast byte loads and a
   broadcast byte coefficient to the result type before multiplying.
