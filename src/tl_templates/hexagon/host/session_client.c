@@ -28,10 +28,13 @@ enum {
   READY_TIMEOUT_MS = 30000, // to open the DSP processes
   CLOSE_TIMEOUT_MS = 10000,
   MAX_MANIFEST = 64 << 20,
-  STEPS_OFFSET = 5,      // in every pipeline request
-  STATIC_HEADER = 9,     // op, stages, steps
-  GROUPED_HEADER = 21,   // op, groups, steps, stages, budget, flags
-  RUN_HEADER = 17,       // op, kernel, arguments, output bytes, process
+  STEPS_OFFSET = 5,    // in every pipeline request
+  STATIC_HEADER = 9,   // op, stages, steps
+  GROUPED_HEADER = 21, // op, groups, steps, stages, budget, flags
+  RUN_HEADER = 17,     // op, kernel, arguments, output bytes, process
+  POOL_HEADER =
+      37, // op, process, control, records, slots, pieces, start, stride
+  POOL_PIECE = 20,       // buffer, offset, bytes
   SEQUENCE_HEADER = 9,   // op, payload bytes, operations
   EVENT_HEADER = 4,      // kind, process, count
   FINAL_FRAME = 7,       // kind, status, steps, flags
@@ -44,6 +47,8 @@ enum {
 struct buffer {
   int live, streamed;
   int64_t size, generation;
+  uint32_t mask;
+  int pooled;
 };
 
 struct view {
@@ -848,7 +853,7 @@ static void describe(const tl_json *record, char *text, size_t size) {
 struct step {
   const uint8_t *request;
   size_t size;
-  const struct file *file; // of a load
+  const struct file *file; // of a load or pool
   int64_t expect;          // an allocation's id, a load's byte count
   struct sequence sequence;
 };
@@ -879,7 +884,7 @@ static int check_alloc(tl_session *s, struct place at, const tl_json *record,
   struct buffer *buffer = &s->buffers[id];
   if (buffer->live || generation != buffer->generation + 1)
     return bad(s, at, "reuses a buffer id out of order");
-  *buffer = (struct buffer){1, streamed, size, generation};
+  *buffer = (struct buffer){1, streamed, size, generation, mask, 0};
   request[0] = !streamed         ? TL_WIRE_OP_ALLOC
                : s->recycle_iova ? TL_WIRE_OP_IOVA_STREAM
                                  : TL_WIRE_OP_STREAM;
@@ -904,6 +909,8 @@ static int check_free(tl_session *s, struct place at, const tl_json *record,
     return TL_SESSION_FAILED;
   if (!s->buffers[id].live || s->buffers[id].streamed != streamed)
     return bad(s, at, "frees a buffer that is not allocated");
+  if (s->buffers[id].pooled)
+    return bad(s, at, "frees a buffer owned by a pool");
   s->buffers[id].live = 0;
   request[0] = streamed ? TL_WIRE_OP_FREE_STREAM : TL_WIRE_OP_FREE;
   int32_t word = (int32_t)id;
@@ -929,6 +936,8 @@ static int check_load(tl_session *s, struct place at, const tl_json *record,
       get_string(s, at, record, "file", &name))
     return TL_SESSION_FAILED;
   const struct buffer *buffer = &s->buffers[id];
+  if (buffer->pooled)
+    return bad(s, at, "loads into a buffer owned by a pool");
   if (!buffer->live || range[0] > buffer->size ||
       range[1] > buffer->size - range[0])
     return bad(s, at, "loads outside an allocated buffer");
@@ -951,11 +960,86 @@ static int check_load(tl_session *s, struct place at, const tl_json *record,
   return 0;
 }
 
+static int pool_buffer(tl_session *s, struct place at, int64_t id,
+                       int64_t process, int64_t size) {
+  struct buffer *b = &s->buffers[id];
+  if (!b->live || b->pooled || b->streamed || b->size != size ||
+      b->mask != (1u << process))
+    return bad(s, at, "needs a private resident buffer of the pool's size");
+  b->pooled = 1;
+  return 0;
+}
+
+// Pool._setup stores the fixed fields and pieces. Replay inserts the
+// length of the resolved file name between them, and appends the name.
+static int check_pool(tl_session *s, struct place at, const tl_json *record,
+                      struct step *step, int number) {
+  int64_t process, control, records, slots, start, stride;
+  const char *name;
+  if (get_integer(s, at, record, "id", 0, TL_WIRE_POOL_LIMIT - 1,
+                  &step->expect) ||
+      get_integer(s, at, record, "process", 0, s->processes - 1, &process) ||
+      get_integer(s, at, record, "control", 0, TL_WIRE_MAX_BUFFERS - 1,
+                  &control) ||
+      get_integer(s, at, record, "records", 1, TL_WIRE_POOL_RECORDS,
+                  &records) ||
+      get_integer(s, at, record, "slots", 1, records, &slots) ||
+      get_integer(s, at, record, "start", 0, INT64_C(1) << 59, &start) ||
+      get_integer(s, at, record, "stride", 1, UINT32_MAX, &stride) ||
+      get_string(s, at, record, "file", &name))
+    return TL_SESSION_FAILED;
+  for (size_t i = 0; i < s->file_count; ++i)
+    if (!strcmp(s->files[i].name, name))
+      step->file = &s->files[i];
+  if (!step->file || step->expect != number || start % TL_WIRE_POOL_PAGE ||
+      stride % TL_WIRE_POOL_PAGE)
+    return bad(s, at, "invalid pool file, number or alignment");
+  const tl_json *pieces = tl_json_get(record, "pieces");
+  if (tl_json_typeof(pieces) != TL_JSON_ARRAY || !tl_json_length(pieces) ||
+      tl_json_length(pieces) > TL_WIRE_POOL_PIECES)
+    return bad(s, at, "invalid pool pieces");
+  uint32_t count = (uint32_t)tl_json_length(pieces);
+  if (pool_buffer(s, at, control, process,
+                  128 * TL_WIRE_POOL_LINES + 8 * slots))
+    return TL_SESSION_FAILED;
+  uint8_t request[POOL_HEADER + TL_WIRE_POOL_PIECES * POOL_PIECE];
+  uint32_t header[] = {(uint32_t)process, (uint32_t)control, (uint32_t)records,
+                       (uint32_t)slots, count};
+  int64_t place[] = {start, stride};
+  request[0] = TL_WIRE_OP_POOL;
+  memcpy(request + 1, header, sizeof(header));
+  memcpy(request + 1 + sizeof(header), place, sizeof(place));
+  size_t n = POOL_HEADER;
+  for (const tl_json *piece = tl_json_first(pieces); piece;
+       piece = tl_json_next(piece)) {
+    int64_t id, offset, size;
+    if (get_integer(s, at, piece, "id", 0, TL_WIRE_MAX_BUFFERS - 1, &id) ||
+        get_integer(s, at, piece, "offset", 0, INT32_MAX, &offset) ||
+        get_integer(s, at, piece, "size", 1, INT32_MAX, &size))
+      return TL_SESSION_FAILED;
+    if (size % 128 || offset + size > stride ||
+        start + (records - 1) * stride + offset + size > step->file->size)
+      return bad(s, at,
+                 "pool piece exceeds the record or file, or lacks padding");
+    if (pool_buffer(s, at, id, process, slots * size))
+      return TL_SESSION_FAILED;
+    int32_t buffer = (int32_t)id;
+    memcpy(request + n, &buffer, 4);
+    memcpy(request + n + 4, &offset, 8);
+    memcpy(request + n + 12, &size, 8);
+    n += POOL_PIECE;
+  }
+  if (step->size != n || memcmp(step->request, request, n))
+    return bad(s, at, "differs from its request");
+  return 0;
+}
+
 static int read_setup(tl_session *s, struct step **steps, size_t *count) {
   const tl_json *array;
   if (get_records(s, "setup", sizeof(**steps), &array, (void **)steps))
     return TL_SESSION_FAILED;
   struct place at = {"setup", 0};
+  int pools = 0;
   for (const tl_json *v = tl_json_first(array); v; v = tl_json_next(v)) {
     struct step *step = &(*steps)[at.index];
     const char *op;
@@ -970,6 +1054,9 @@ static int read_setup(tl_session *s, struct step **steps, size_t *count) {
         return TL_SESSION_FAILED;
     } else if (!strcmp(op, "load")) {
       if (check_load(s, at, v, step))
+        return TL_SESSION_FAILED;
+    } else if (!strcmp(op, "pool")) {
+      if (check_pool(s, at, v, step, pools++))
         return TL_SESSION_FAILED;
     } else if (!strcmp(op, "run")) {
       if (!valid_run(s, step->request, step->size))
@@ -992,6 +1079,28 @@ static int replay_step(tl_session *s, const char *what,
                        const struct step *step) {
   int64_t got = 0;
   uint8_t op = step->request[0];
+  if (op == TL_WIRE_OP_POOL) {
+    int32_t reply[3]; // id, direct reads, error text length
+    char error[1280];
+    uint32_t length = (uint32_t)strlen(step->file->path);
+    if (send_all(s, step->request, POOL_HEADER) ||
+        send_all(s, &length, sizeof(length)) ||
+        send_all(s, step->request + POOL_HEADER, step->size - POOL_HEADER) ||
+        send_all(s, step->file->path, length) ||
+        receive(s, reply, sizeof(reply)))
+      return TL_SESSION_BROKEN;
+    if ((uint32_t)reply[2] >= sizeof(error))
+      return fail(s, TL_SESSION_BROKEN, "invalid pool reply length");
+    if (receive(s, error, (size_t)reply[2]))
+      return TL_SESSION_BROKEN;
+    error[reply[2]] = 0;
+    if (reply[0] != step->expect || reply[2] || (unsigned)reply[1] > 1)
+      return fail(s, TL_SESSION_FAILED,
+                  "%s could not open pool %lld for %s: %s", what,
+                  (long long)step->expect, step->file->path,
+                  reply[2] ? error : "unexpected pool reply");
+    return 0;
+  }
   if (send_all(s, step->request, step->size))
     return TL_SESSION_BROKEN;
   if (op == TL_WIRE_OP_LOAD) {
@@ -1254,8 +1363,8 @@ static int read_views(tl_session *s) {
       return TL_SESSION_FAILED;
     if (tl_view_size(s, view->name) >= 0)
       return bad(s, at, "has the name of another view");
-    if (!s->buffers[id].live || offset > s->buffers[id].size ||
-        size > s->buffers[id].size - offset)
+    if (!s->buffers[id].live || s->buffers[id].pooled ||
+        offset > s->buffers[id].size || size > s->buffers[id].size - offset)
       return bad(s, at, "is outside an allocated buffer");
     view->buffer = (int)id;
     view->offset = (uint64_t)offset;

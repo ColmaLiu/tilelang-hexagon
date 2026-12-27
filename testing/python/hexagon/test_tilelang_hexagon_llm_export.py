@@ -124,6 +124,49 @@ def _open_live(name, headers, options=None):
     return d, setup
 
 
+@pytest.mark.parametrize("arch, family", [("v73", "lfm2"), ("v79", "lfm2"), ("v79", "qwen3")])
+def test_pool_export(arch, family, no_kernels, tmp_path, monkeypatch):
+    from engine.model.tiny import tiny_lfm2_moe_decode, tiny_qwen3_moe
+    from engine.weights.q4 import build_tensors
+
+    c, w = tiny_lfm2_moe_decode() if family == "lfm2" else tiny_qwen3_moe()
+    slots = 3 * c.moe.top_k
+    path = str(tmp_path / "model")
+    header = bundle.write(path, c.to_dict(), *build_tensors(c, w, expert_records=True))
+    # The stand-in for lowering has no kernel bodies. Keep the pool marker.
+    lower = session.lower_kernels
+
+    def kernels(*args, **kwargs):
+        return [(name, "tl_pool_request(", params, out) for name, _, params, out in lower(*args, **kwargs)]
+
+    monkeypatch.setattr(session, "lower_kernels", kernels)
+    with target(monkeypatch, arch):
+        export.export_decoder(
+            path,
+            DEVICE_BUNDLE,
+            tmp_path / "package",
+            max_pos=256,
+            max_tokens=256,
+            expert_pool=slots * header["records"]["stride"],
+            processes=2,
+            prefill_rows=128 if family == "lfm2" else None,
+            executable=False,
+        )
+    package = load_package(tmp_path / "package")
+    pools = sorted((r for r in package.manifest["setup"] if r["op"] == "pool"), key=lambda r: r["start"])
+    assert len(pools) == 2 and {r["process"] for r in pools} == {0, 1}
+    record = header["records"]
+    at = header["data_offset"] + record["offset"]
+    for r in pools:
+        assert r["file"] == "bundle" and r["start"] == at and r["stride"] == record["stride"]
+        assert [(p["offset"], p["size"]) for p in r["pieces"]] == [(p["offset"], p["nbytes"]) for p in record["pieces"].values()]
+        at += r["records"] * r["stride"]
+    assert sum(r["records"] for r in pools) == record["count"]
+    assert sum(r["slots"] for r in pools) == slots
+    assert {"decode", "decode_stream"} <= package.programs.keys()
+    assert ("prefill" in package.programs) == (family == "lfm2")
+
+
 @pytest.mark.parametrize("name", EXPORTED)
 def test_a_package_holds_the_live_setup_and_calls(name, wired, headers, monkeypatch, tmp_path):
     """Its setup leaves the buffers as the Decoder's, and its programs make

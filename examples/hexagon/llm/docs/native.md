@@ -32,6 +32,17 @@ bundle's [header](qwen3.md#prepare-the-bundle-and-header) is enough:
 
 A package takes 5 to 15 MB. The weights stay in the bundle.
 
+For LFM2-MoE with a [record pool](lfm2_moe.md#experts-in-a-pool), give the records bundle
+and the total slot budget in decimal GB. For example, on the board:
+
+    python export.py lfm2-8b-a1b-records.bundle --device-bundle /data/local/tmp/lfm2-8b-a1b-records.bundle \
+        --expert-pool 3 --processes 2 --prefill-rows 128 --max-pos 512 --target v73 --out moe-v73
+
+The package creates one pool per process. The device reads missing experts
+from the bundle during generation. Pools start empty and keep their records
+between turns. On v73, pooled layers run one at a time and can give up the
+DSP resources while waiting for storage.
+
 ## Run
 
 Copy the bundle to `--device-bundle` and the package to a directory from
@@ -61,7 +72,8 @@ With IDs, it prints each token as it is sampled, then the speeds. Without
 `--stop` it generates all `--max-new` tokens. Each line of a `--turns` file is a
 whole prompt, and reuses the context of the one before.
 
-`--bundle PATH` replaces the path given at the export. The program compares the
+`--bundle PATH` replaces the path given at the export for both resident
+weights and pool reads. The program compares the
 bundle's size and header with the exported ones before it loads the weights.
 
 `bench` measures as `bench.py` does, with the same prompts. For LFM2 Q4,
