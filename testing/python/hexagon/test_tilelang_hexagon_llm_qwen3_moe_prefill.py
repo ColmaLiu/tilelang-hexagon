@@ -146,6 +146,40 @@ def check_equal(got, want):
 
 
 @pytest.mark.skipif(
+    os.environ.get("TL_HEXAGON_DEVICE_TEST") != "1" or os.environ.get("HEXAGON_DSP_ARCH") != "v79",
+    reason="requires a v79 device",
+)
+def test_expert_rows_device(model, monkeypatch):
+    """The fifth routed row of an expert used to lose bits in the w2 epilogue."""
+    from engine.runtime.stages import BufferPlan
+
+    # Keep the bundle in the Session's private directory for its lifetime.
+    allocate = BufferPlan.allocate
+
+    def stage(plan, session, path, device_path):
+        return allocate(plan, session, path, session._conn.push(path))
+
+    monkeypatch.setattr(BufferPlan, "allocate", stage)
+    record = sum(p["nbytes"] for p in bundle.read_header(model)["records"]["pieces"].values())
+    prompt = list(range(128))
+
+    def run(slots):
+        with closing(
+            Decoder(model, model, 256, 256, processes=1, prefill_rows=128, prefill_workers=4, expert_pool=slots * record or None)
+        ) as d:
+            names = kernel.buffer_args(d.c, bool(slots))
+            output = d.stages[0].prefill[names.index("expert_out")]
+            d.prefill(prompt)
+            nbytes = len(prompt) * d.c.dim * 4
+            rows = output.read(nbytes * d.c.moe.top_k)
+            result = torch.frombuffer(bytearray(rows + d.batch_x.read(nbytes)), dtype=torch.float32)
+            assert torch.isfinite(result).all()
+            return result.view(torch.uint8)
+
+    assert torch.equal(run(0), run(8))
+
+
+@pytest.mark.skipif(
     os.environ.get("TL_HEXAGON_SIMULATOR_TEST") != "1" or os.environ.get("HEXAGON_DSP_ARCH") != "v73",
     reason="requires the v73 SDK simulator with the gang harness's HMX stand-in",
 )

@@ -123,9 +123,7 @@ def norm_route(bf, rt, norm, layer, bias, mi, valid, K: int, nw: int):
         router_logits(rt.rv, rows, logit)
         finish(bf, 0, ROUTER_LOGITS)
         start(bf, 0)
-        # Keep the softmax arithmetic in the same function with and
-        # without the pool calls in the enclosing layer loop.
-        for r in T.serial(nrows, annotations={OUTLINE: 1} if bias is None else None):
+        for r in T.serial(nrows):
             if bias is None:
                 route_softmax(lambda j, r=r: logit[r, j], rt.s, rt.score, rt.idx, rt.best, rt.besti, rt.sel_r, rt.wts_r, E, top_k)
             else:
@@ -351,7 +349,11 @@ def expert_down(bf, W, S, index, first, count, col, step, has_next, next_col, sl
             gemm_chunk(bf.aq, src_row, tile.w, bf.narrow, bf.bias, bf.shift, K)
             finish(bf, 0, GEMM)
             start(bf, 0)
-            for i in T.serial(R, annotations={"hexagon.unroll_count": 4}):
+            # In the single-slice epilogue four live rows can spill the
+            # first product as qf32 on v79. Reloading it loses precision
+            # before conversion to float32 and the second multiply.
+            unroll = 2 if parts == 1 else 4
+            for i in T.serial(R, annotations={"hexagon.unroll_count": unroll}):
                 for j in T.Parallel(B):
                     v = T.Cast("float32", bf.narrow[i, j]) * bf.sa[src_row + i] * bf.sw[j]
                     total = T.if_then_else(part == 0, v, acc[row + i, j] + v) if parts > 1 else v
