@@ -187,7 +187,7 @@ def test_fp16_prefill_only_decodes_chunks_that_cross_the_cache_end(pos0, n, capa
 
     decoder = Decoder.__new__(Decoder)
     decoder.fp16, decoder.max_pos, decoder.max_tokens, decoder.prefill_rows = True, 256, capacity, 128
-    decoder.c = SimpleNamespace(vocab=4096)
+    decoder.c, decoder.prefill_first = SimpleNamespace(vocab=4096), 1
     writes, actual = [], []
     decoder.tokens = SimpleNamespace(write=lambda ids: writes.extend(ids.tolist()))
     decoder.stages = [SimpleNamespace(prefill=[], decode=[])]
