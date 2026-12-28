@@ -105,6 +105,9 @@ def host(request, native_agent, tmp_path_factory):
         buffers = _setup(s, bundle)
         for name, call in _programs(s, *buffers, Param).items():
             s.program(name, call, **({"max_steps": 8} if name in PIPELINES else {}))
+        if len(domains) == 2:
+            k = s.kernels[0]
+            s.program("resident", lambda: s.pipeline([(k, 0, [buffers[0], 3]), (k, 1, [buffers[1], 4])], 1))
         for name, buffer in zip("abc", buffers):
             s.view(name, buffer)
         s.write_package(root / "package", user={"model": "test"})
@@ -223,6 +226,12 @@ def test_calls_cancels_and_opens(host, case, sanitizer):
     prefix = ["setarch", "-R"] if sanitizer == "thread" else []
     result = _run(*prefix, program, case, host.package, TEST_FAIL_AT=str(len(host.domains) - 1))
     assert result.stdout.endswith("ok\n")
+
+
+def test_failed_join_keeps_the_process_alive(host):
+    if len(host.domains) == 2:
+        program = host.compiled("client_test", [HERE / "session_client_host.c"])
+        _run(program, "failed_join", host.package, TL_TEST_FAIL_JOIN="1")
 
 
 def test_the_tool_reports_errors(host, tmp_path):

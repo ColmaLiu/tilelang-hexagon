@@ -222,6 +222,10 @@ static void opens(void) {
     tl_session *s = open_package();
     assert(entries("/proc/self/task") > threads);
     check_whole(s);
+    if (atoi(getenv("TEST_FAIL_AT"))) {
+      assert(!tl_program_run(s, "resident", NULL, 0, NULL, NULL, NULL));
+      assert(entries("/proc/self/task") >= threads + 3);
+    }
     // One at a time.
     assert(!tl_session_open(package, NULL, error, sizeof(error)));
     assert(strstr(error, "another session is open"));
@@ -341,7 +345,14 @@ int main(int argc, char **argv) {
     cancels();
   else if (!strcmp(argv[1], "opens"))
     opens();
-  else if (!strcmp(argv[1], "uses"))
+  else if (!strcmp(argv[1], "failed_join")) {
+    tl_session *s = open_package();
+    assert(!tl_program_run(s, "resident", NULL, 0, NULL, NULL, NULL));
+    assert(tl_session_close(s, error, sizeof(error)) == TL_SESSION_BROKEN);
+    assert(strstr(error, "did not finish"));
+    assert(!tl_session_open(package, NULL, error, sizeof(error)));
+    assert(strstr(error, "another session is open"));
+  } else if (!strcmp(argv[1], "uses"))
     uses();
   else
     return 2;

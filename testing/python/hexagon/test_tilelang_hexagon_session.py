@@ -1164,9 +1164,9 @@ def test_session_agent_pm_qos_lifetime(tmp_path):
         pytest.skip("a host C compiler is required")
     agent = session.gen_agent("tl_session_x")
     # Exercise the generated startup and teardown with two mock handles.
-    helper = agent[agent.index("#pragma weak remote_handle64_control") : agent.index("static int serve_session(")]
-    start = agent[agent.index("  int opened = 0, voted") : agent.index("  for (int i = 0; i < MAX_BUFFERS; ++i)\n    if (free_buffer(i))")]
-    start = start.replace("  stop_callers();\n", "")
+    helper = agent[agent.index("#pragma weak remote_handle64_control") : agent.index("// Serve one client")]
+    helper += agent[agent.index("static int open_session(") : agent.index("// Release everything, also after")]
+    start = agent[agent.index("  int opened, voted, result = 1;") : agent.index("  return close_session(opened, voted, result);")]
     stop = agent[agent.index("  int close_status = 0;") : agent.index("  for (int p = 0; p < opened;")]
     source = tmp_path / "votes.c"
     source.write_text(

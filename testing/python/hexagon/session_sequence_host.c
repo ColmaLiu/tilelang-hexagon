@@ -82,7 +82,7 @@ static int test_pthread_join(pthread_t thread, void **result) {
   int status = pthread_join(thread, result);
   if (status == 0)
     ++threads_joined;
-  return status;
+  return getenv("TL_TEST_FAIL_JOIN") ? EINVAL : status;
 }
 
 static struct allocation *by_fd(int fd) {
