@@ -1091,14 +1091,15 @@ with OfflineSession(kernels, files={"weights": FileSpec(path, size)}) as s:
 wire = load_package("model.package").programs["decode"].encode(first=0, steps=16)
 ```
 
-- **Setup.** Allocations, frees, host writes, file loads, kernel calls and
-  sequences and fixed pipeline batches are recorded in order, and each must succeed when replayed.
+- **Setup.** Allocations, frees, host writes, file loads, kernel calls,
+  sequences and fixed pipeline batches are recorded in order, and each must
+  succeed when replayed.
   Buffer ids and generations follow the agent's rule, the smallest free id.
   Host writes are stored in `setup.bin`, equal ones once, and become loads
   from it. A load assumes the size declared in `files`, and the package names
   the file so that a client can choose another path. Inline tensors,
   `DeviceBuffer.read` and pipelines outside a program raise.
-- **Programs.** `program(name, call)` keeps the one kernel call, pipeline or
+- **Programs.** `program(name, call)` keeps the one kernel call, pipeline,
   sequence or batch that `call()` makes as request bytes and a list of patches. A
   `Param` stands for a scalar argument, the `k` of `Session.STEP + k` or a
   pipeline's `steps`, and has one type. With variable steps the streamed and
