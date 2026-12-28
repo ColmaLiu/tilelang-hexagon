@@ -23,7 +23,7 @@ import pytest
 
 from tilelang.engine.param import KernelParam
 from tilelang.hexagon.runtime import build, client, fastrpc, pool, session
-from tilelang.hexagon.runtime.package import FileSpec, OfflineSession
+from tilelang.hexagon.runtime.package import FileSpec, OfflineSession, load_package
 from tilelang.hexagon.runtime.session import Copy, PoolError, Run, SequenceError
 from test_tilelang_hexagon_sequence import native_agent as native_agent
 
@@ -605,7 +605,7 @@ def test_only_scans_turn_on_their_policy(call, scans):
 
 
 def test_packaged_pool(built, tmp_path, records, monkeypatch):
-    """Replay setup with a path override, then read real records on the fake DSP."""
+    """A pool, batch and local view transfers share one agent and its latency vote."""
     skel = tmp_path / "libpool_skel.so"
     skel.write_bytes(b"skel")
     monkeypatch.setattr(build, "build_cmake_fastrpc", lambda *a, **kw: build.FastRPCArtifacts(dsp_skel=str(skel)))
@@ -614,7 +614,8 @@ def test_packaged_pool(built, tmp_path, records, monkeypatch):
     sdk.validate = lambda: sdk
     package, result = tmp_path / "package", tmp_path / "result"
     files = {"weights": FileSpec("/replaced", records.stat().st_size)}
-    with OfflineSession.of_lowered([(*k, []) for k in KERNELS], sdk=sdk, worker_capacity=4, files=files) as s:
+    monkeypatch.setenv("TL_TEST_POOL_PM_QOS", "1")
+    with OfflineSession.of_lowered([(*k, []) for k in KERNELS], sdk=sdk, worker_capacity=4, files=files, rpc_pm_qos=True) as s:
         with pytest.raises(ValueError, match="declare"):
             s.pool("/missing", 1, PIECES, 1)
         with pytest.raises(ValueError, match="records need"):
@@ -627,7 +628,11 @@ def test_packaged_pool(built, tmp_path, records, monkeypatch):
         out = s.buffer(128)
         out.write(bytes(8))
         out.write(struct.pack("<4i", START // 4096, STRIDE // 4096, PIECES[0][0], PIECES[1][0]), 32)
-        s.program("walk", lambda: s.kernels[0](p.control, *p.buffers, out, IN_ORDER, 20, 2, 9))
+        arguments = [p.control, *p.buffers, out, IN_ORDER, 20, 2, 9]
+        items = [[(s.kernels[0], 0, arguments)]]
+        s.pipeline_batch(items, call_limit_ms=5000)
+        s.program("batch", lambda: s.pipeline_batch(items, call_limit_ms=5000))
+        s.program("walk", lambda: s.kernels[0](*arguments))
         s.view("out", out)
         s.write_package(package)
         (tmp_path / client.WIRE_HEADER).write_text(client.gen_wire_header(s._iface, "android", "v79"))
@@ -658,14 +663,49 @@ def test_packaged_pool(built, tmp_path, records, monkeypatch):
         check=True,
         timeout=60,
     )
-    args = [tool, package, "--file", f"weights={records}", "--run", "walk", "--read", f"out={result}"]
-    subprocess.run(args, check=True, timeout=30)
+    loaded = load_package(package)
+    assert loaded.manifest["target"]["rpc_pm_qos"]
+    assert loaded.programs["batch"].record["items"] == 1
+    # A local write and read must not dispatch a pool free or clear.
+    marker = tmp_path / "marker"
+    marker.write_bytes(b"ok")
+    args = [
+        tool,
+        package,
+        "--file",
+        f"weights={records}",
+        "--run",
+        "batch",
+        "--reopen",
+        "--write",
+        f"out={marker}@16",
+        "--run",
+        "batch",
+        "--run",
+        "walk",
+        "--read",
+        f"out={result}",
+    ]
+    played = subprocess.run(args, capture_output=True, text=True, check=True, timeout=30)
+    assert played.stdout.count("items=1 batch_ns=") == 2
+    assert result.read_bytes()[16:18] == b"ok"
     wrong, count = struct.unpack_from("<2i", result.read_bytes())
-    assert wrong == 0 and count >= 20
+    assert (wrong, count) == (0, 60)
     manifest = package / "manifest.json"
     data = json.loads(manifest.read_text())
     setup = next(r for r in data["setup"] if r["op"] == "pool")
-    setup["pieces"][0]["offset"] += 128
-    manifest.write_text(json.dumps(data))
-    failed = subprocess.run(args, capture_output=True, text=True, timeout=30)
-    assert failed.returncode and "differs from its request" in failed.stderr
+    batch = next(r for r in data["setup"] if r["op"] == "batch")
+    for entry, key, error in (
+        (setup["pieces"][0], "offset", "differs from its request"),
+        (batch, "items", "batch"),
+        (data["programs"][0], "call_limit_ms", "batch"),
+        (data["target"], "rpc_pm_qos", "rpc_pm_qos"),
+    ):
+        original = entry[key]
+        entry[key] = original + 1
+        manifest.write_text(json.dumps(data))
+        entry[key] = original
+        with pytest.raises(ValueError, match=error):
+            load_package(package)
+        failed = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        assert failed.returncode and error in failed.stderr

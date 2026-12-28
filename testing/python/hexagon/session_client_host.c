@@ -222,6 +222,10 @@ static void opens(void) {
     tl_session *s = open_package();
     assert(entries("/proc/self/task") > threads);
     check_whole(s);
+    if (atoi(getenv("TEST_FAIL_AT"))) {
+      assert(!tl_program_run(s, "resident", NULL, 0, NULL, NULL, NULL));
+      assert(entries("/proc/self/task") >= threads + 3);
+    }
     // One at a time.
     assert(!tl_session_open(package, NULL, error, sizeof(error)));
     assert(strstr(error, "another session is open"));
@@ -278,8 +282,36 @@ static void expect(tl_session *s, int got, int status, const char *text) {
   exit(1);
 }
 
+static void fill(void *dest, size_t size, void *user) {
+  tl_session *s = user;
+  assert(size == 256);
+  assert(tl_session_close(s, error, sizeof(error)) == TL_SESSION_BUSY);
+  memset(dest, 7, size);
+}
+
 static void uses(void) {
   tl_session *s = open_package();
+  assert(tl_view_fill(s, "a", 256, NULL, s) == TL_SESSION_INVALID);
+  assert(tl_view_fill(s, "a", 255, fill, s) == TL_SESSION_INVALID);
+  assert(tl_view_fill(s, "c", 256, fill, s) == TL_SESSION_INVALID);
+  assert(tl_view_fill(s, "unknown", 256, fill, s) == TL_SESSION_INVALID);
+  uint8_t saved[256], observed[256];
+  assert(!tl_view_read(s, "a", 0, saved, sizeof(saved)));
+  assert(!tl_view_fill(s, "a", sizeof(observed), fill, s));
+  assert(!tl_view_read(s, "a", 0, observed, sizeof(observed)));
+  for (size_t i = 0; i < sizeof(observed); ++i)
+    assert(observed[i] == 7);
+  // Copy unaligned slices in both directions. The streamed path must still
+  // go through the agent, even in a package that also has resident views.
+  for (const char *names[] = {"a", "c", NULL}, **v = names; *v; ++v) {
+    assert(!tl_view_write(s, *v, 9, saved, 57));
+    memset(observed, 0xff, sizeof(observed));
+    assert(!tl_view_read(s, *v, 9, observed + 3, 57));
+    assert(!memcmp(observed + 3, saved, 57));
+    assert(observed[2] == 0xff && observed[60] == 0xff);
+  }
+  assert(!tl_view_write(s, "a", 0, saved, sizeof(saved)));
+
   tl_param x = tl_param_integer("x", 5), steps = tl_param_integer("steps", 3);
   int32_t word = 0;
   int64_t ns;
@@ -341,7 +373,14 @@ int main(int argc, char **argv) {
     cancels();
   else if (!strcmp(argv[1], "opens"))
     opens();
-  else if (!strcmp(argv[1], "uses"))
+  else if (!strcmp(argv[1], "failed_join")) {
+    tl_session *s = open_package();
+    assert(!tl_program_run(s, "resident", NULL, 0, NULL, NULL, NULL));
+    assert(tl_session_close(s, error, sizeof(error)) == TL_SESSION_BROKEN);
+    assert(strstr(error, "did not finish"));
+    assert(!tl_session_open(package, NULL, error, sizeof(error)));
+    assert(strstr(error, "another session is open"));
+  } else if (!strcmp(argv[1], "uses"))
     uses();
   else
     return 2;

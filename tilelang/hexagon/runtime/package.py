@@ -526,9 +526,28 @@ class OfflineSession(Session):
         self._captured.append(_Call(encode, describe, buffers, steps, len(stages)))
         return PipelineResult(0, False)
 
+    def pipeline_batch(self, items, *, call_limit_ms, control=None) -> session.PipelineBatchResult:
+        """Record a fixed batch, including its per-item limit. Timings are zero."""
+        if self._closed:
+            raise ValueError("the Hexagon session is closed")
+        used = set()
+        wire, temporary = self._batch_request(items, call_limit_ms, control, used)
+        fields = {"items": len(items), "call_limit_ms": call_limit_ms}
+        if self._captured is None:
+            self._record("batch", wire, **fields)
+            if temporary is not None:
+                temporary.free()
+        else:
+
+            def describe():
+                return {"reply": "batch", "retire": [session._STREAM_ERROR, session._TURN_TIMEOUT], **fields}
+
+            self._captured.append(_Call(lambda fill, steps: wire, describe, lambda: used))
+        return session.PipelineBatchResult((0,) * len(items), 0)
+
     # ---- export -----------------------------------------------------------
     def program(self, name: str, call: Callable[[], object], *, max_steps: int | None = None) -> Program:
-        """Export the one kernel call, pipeline or sequence that ``call()``
+        """Export the one kernel call, pipeline, fixed batch or sequence that ``call()``
         makes on this session as the program ``name``.
 
         A :class:`Param` can replace a scalar argument, the ``k`` of
@@ -649,6 +668,7 @@ class OfflineSession(Session):
                 "streamed_budget": self.streamed_budget,
                 "iova_budget": self.iova_budget,
                 "recycle_iova": self._recycle_iova,
+                "rpc_pm_qos": self._rpc_pm_qos,
             },
             "data": [{"name": SETUP, "size": self._setup_bytes}, {"name": REQUESTS, "size": len(requests)}],
             "files": [{"name": name, "path": spec.device_path, "size": spec.nbytes} for name, spec in self._files.items()],
@@ -776,6 +796,42 @@ class Package:
         return self.requests[at : at + size]
 
 
+def _check_batch(record: dict, wire: bytes) -> None:
+    if len(wire) > 13 and not record.get("params") and not record.get("patches"):
+        op, items, size, limit = struct.unpack_from("<BIII", wire)
+        if (
+            op == session._OP_BATCH
+            and 0 < items <= session._MAX_BATCH_ITEMS
+            and size == len(wire) - 13 <= session._MAX_BATCH_BYTES
+            and 0 < limit <= (1 << 31) - 6001
+            and type(record.get("items")) is int
+            and record["items"] == items
+            and type(record.get("call_limit_ms")) is int
+            and record["call_limit_ms"] == limit
+        ):
+            return
+    raise ValueError("the batch differs from its request")
+
+
+def _check_pool(record: dict, wire: bytes, number: int, files: set[str]) -> None:
+    try:
+        pieces = [(p["id"], p["offset"], p["size"]) for p in record["pieces"]]
+        fields = (record["process"], record["control"], record["records"], record["slots"], record["start"], record["stride"])
+        if (
+            type(record["id"]) is int
+            and record["id"] == number
+            and record["file"] in files
+            and all(type(v) is int for v in fields)
+            and all(type(v) is int for piece in pieces for v in piece)
+            and 1 <= len(pieces) <= pool.MAX_PIECES
+            and b"".join(pool._setup_request(*fields, pieces)) == wire
+        ):
+            return
+    except (KeyError, TypeError, struct.error):
+        pass
+    raise ValueError("the pool differs from its request or uses an undeclared file")
+
+
 def load_package(path) -> Package:
     """Read a package directory and check that its parts fit together."""
     path = os.fspath(path)
@@ -792,10 +848,25 @@ def load_package(path) -> Package:
             raise ValueError(f"{path}: {name} is missing")
     with open(os.path.join(path, REQUESTS), "rb") as f:
         package = Package(path, manifest, f.read(), {})
+    if not isinstance(manifest["target"].get("rpc_pm_qos", False), bool):
+        raise ValueError("rpc_pm_qos must be a bool")
+    files = {spec["name"] for spec in manifest["files"]}
+    pools = 0
     for record in manifest["setup"]:
-        package.request(record)
+        wire = package.request(record)
+        if record["op"] == "pool":
+            _check_pool(record, wire, pools, files)
+            pools += 1
+        elif record["op"] == "batch":
+            _check_batch(record, wire)
+        elif wire[0] in (pool.OP_POOL, session._OP_BATCH):
+            raise ValueError("the setup operation differs from its request")
     for record in manifest["programs"]:
         program = Program(record, package.request(record))
+        if record["reply"] == "batch":
+            _check_batch(record, program.request)
+        elif program.request[0] == session._OP_BATCH:
+            raise ValueError("the reply differs from its batch request")
         if any(not 0 <= patch["offset"] <= len(program.request) - 4 for patch in record["patches"]):
             raise ValueError(f"{path}: a patch of program {record['name']!r} lies outside its request")
         package.programs[record["name"]] = program

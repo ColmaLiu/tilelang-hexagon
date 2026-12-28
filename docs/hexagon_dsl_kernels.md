@@ -18,6 +18,13 @@ register.** This one fact drives everything:
   the emitted op (`uint8_t64 & ...`) lowers to a full-register op that **over-reads and
   faults on device**.
 
+A single unguarded map such as
+`y[i] = T.Cast("uint8", x[i] + bias[i // 32 % 2 * 128 + i % 32])`
+can read each group of 32 int32 elements separately. Cast separation
+stages four full word vectors for each 128-byte output vector. The
+groups may be separated in memory. Each group must support a vector
+load and the entire byte store must fit the loop.
+
 The vectorizer enforces this from two target attributes (`src/hexagon/target.cc`):
 `max_vector_bits` = 1024 sets the vector width, and `min_vector_bits` = 1024 requires the
 final vector size to be a multiple of `1024 / min_dtype_bits`
@@ -77,7 +84,7 @@ over the inputs (relative, or absolute for log, tanh, sigmoid and erf):
 | erf | 176.1 | 1.5e-6 | 44.1 | 1.1e-4 |
 | a / b | 26.1 | 2.4e-7 | 16.0 | 1.1e-5 |
 
-On fp16 lanes the fast exp, exp2 and sigmoid compute in qf16, 64 lanes a register,
+On v79 fp16 lanes the fast exp, exp2 and sigmoid compute in qf16, 64 lanes a register,
 instead of two fp32 registers: in cycles per fp16 register, with the error of the fp16
 results (relative, absolute for sigmoid), against the fp32 kernels on the same lanes:
 
@@ -92,6 +99,14 @@ exp and exp2 give 0 below their range (a softmax masks with -inf), and sigmoid g
 below -9.703125, where its value is under the smallest normal fp16. A map that rounds its
 result to fp16 anyway, a SwiGLU into an fp16 activation or a softmax into an fp16 P,
 computes in fp16 to take them (`T.Cast("float16", ...)`).
+
+On v73, fast fp16 `T.exp2` evaluates 64 lanes in one register. It interpolates a
+32-interval correction to the linear relation between an exponent and the bit
+pattern of its result, using Q15 halfwords. The relative error is below 8e-4
+on [-14, 16). Smaller arguments give subnormals or zero with at most one
+subnormal step of absolute error. Inputs at or below -25 (including masked
+scores of negative infinity) return zero. Inputs at or above 16 return positive
+infinity. Standard math, fp32, and the v75 and v79 paths are unchanged.
 
 Comparisons of vectors give lane masks, integers of the compared lanes' width, and a vector
 `T.Select` prints as `tl_vec_select` (`common.h`), one `vcmp` and one `vmux`; `vec_type` also
@@ -335,12 +350,29 @@ converts fp32 on the way. Row pairs of a row-contiguous matrix move as HVX regis
 column-contiguous fp16 matrix (a transposed weight in row-major storage) goes through a
 32x32 word transpose in registers; other strides go element by element.
 
+On v73, a vectorized loop that copies a contiguous prefix of fp32 rows from
+global memory and pads the remaining rows with zero can feed this row copier
+directly. The following `T.copy` must pack the entire staging matrix into a
+tile-aligned column range of an fp16 activation buffer. The compiler checks
+that no later read needs the staged values. It clears the padded row pairs
+in the destination before packing the live rows. For an odd prefix length,
+this also clears the companion of the last live row. An empty prefix issues
+no source access.
+
 HVX code works on Crouton buffers directly, so chained gemms and the maps between them
 (the flash attention softmax on `S`, an FFN gate `silu(h1) * h3`) convert no layouts.
 A `T.copy` between two matching Crouton layouts moves tile-aligned FP16
 regions a register at a time. For stacks, each pair of corresponding matrices
 moves in leading-axis order. Slices may start at different matrices or tiles
 at each endpoint.
+
+On v73, an unpack to a temporary fp32 matrix, a parallel
+`temp[i, j] = temp[i, j] + bias[j]` and a pack can also move whole fp16
+tiles directly. HVX adds the same fp32 column bias to both rows of each
+register before narrowing. A transposed pack needs complete pairs of
+32-row tiles. Source and destination must be disjoint or describe the
+same elements in the same order. The compiler keeps the original sequence
+if a later read can observe the temporary.
 
 A Crouton layout's physical shape is `[tiles, 16 row pairs, 64 lanes]`, and a
 single-thread `T.Parallel` that writes every element of a buffer with a layout iterates
@@ -355,6 +387,15 @@ broadcasts each row pair's group of two lanes. `T.reduce_*` of a whole Crouton m
 along its rows or columns is one `tl_crouton_reduce` call (`crouton.h`), with the
 transpose trees of the row-major reductions: fp32 widening splits a row pair register
 into its two rows, and an fp16 max or min deals the pair's halfwords apart.
+
+On v73 a complete in-place half map with a row broadcast can accumulate
+a following clearing fp32 row sum as it stores each register. The loop
+visits one row pair at a time, in column order, before the same transpose
+tree combines the partial sums. This uses the rounded half value both in
+memory and in the sum. The pass requires disjoint worker buffers, a single
+pointwise store and row-major tile order. For at least 20 column tiles,
+the main loop unrolls by five and a final loop handles any remaining
+columns of tiles in order. Shorter rows keep separate loops.
 
 fp32 register sums in these trees are spelled out as `sf + sf` through qf32 and back
 (`tl_reduce_combine`), as the `hvx_math.h` adds are. hexagon-clang 19 miscompiled long

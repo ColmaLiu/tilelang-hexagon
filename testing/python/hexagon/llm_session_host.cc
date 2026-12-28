@@ -93,7 +93,9 @@ void stream(tl_session *s, const std::map<std::string, int64_t> &params,
     if (delay) {
       usleep(useconds_t(std::atoi(delay)));
       if (s->cancel && !std::getenv("LLM_HOST_DEAF")) {
-        *result = {uint32_t(q4 ? 1 : forced + i), 1, 1, 0, 0};
+        *result = {};
+        result->steps = uint32_t(q4 ? 1 : forced + i);
+        result->stopped = result->cancelled = 1;
         return;
       }
     }

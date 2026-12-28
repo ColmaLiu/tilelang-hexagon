@@ -21,7 +21,7 @@
 #include "tl_session_wire.h"
 
 // In the generated agent.
-int tl_agent_serve(int fd, int processes, const char *domains);
+int tl_agent_serve(int fd, int processes, const char *domains, int pm_qos);
 
 enum {
   MAX_PROCESSES = 2 * TL_WIRE_PROCESSES_PER_DOMAIN,
@@ -79,7 +79,13 @@ struct sequence {
   int32_t *kernels;
 };
 
-enum reply { REPLY_STATUS, REPLY_DYNAMIC, REPLY_SEQUENCE, REPLY_RUN };
+enum reply {
+  REPLY_STATUS,
+  REPLY_DYNAMIC,
+  REPLY_SEQUENCE,
+  REPLY_RUN,
+  REPLY_BATCH
+};
 struct program {
   const char *name;
   enum reply reply;
@@ -109,13 +115,14 @@ struct agent {
   pthread_mutex_t mutex;
   pthread_cond_t finished;
   int done, abandoned, status;
-  int fd, processes;
+  int fd, processes, pm_qos;
   char domains[128];
 };
 
 struct tl_session {
   char error[1024];
   int broken, opened;
+  int64_t batch[3 + TL_WIRE_MAX_BATCH_ITEMS];
   atomic_int busy;
   struct memory *memory;
   tl_json_document *manifest;
@@ -687,6 +694,11 @@ static int read_target(tl_session *s, struct agent *agent) {
   // As the live launch names them: one domain, or one per process.
   if (!multiple)
     agent->domains[strcspn(agent->domains, ",")] = 0;
+  // Older packages have no vote.
+  if (tl_json_get(target, "rpc_pm_qos") &&
+      get_boolean(s, (struct place){"target", 0}, target, "rpc_pm_qos",
+                  &agent->pm_qos))
+    return TL_SESSION_FAILED;
   return get_boolean(s, (struct place){"target", 0}, target, "recycle_iova",
                      &s->recycle_iova);
 }
@@ -1034,6 +1046,55 @@ static int check_pool(tl_session *s, struct place at, const tl_json *record,
   return 0;
 }
 
+// Bound the frame here. The agent validates every item before launching any.
+static int valid_batch(const uint8_t *wire, size_t size,
+                       const tl_json *record) {
+  if (size <= 13 || size - 13 > TL_WIRE_MAX_BATCH_BYTES ||
+      wire[0] != TL_WIRE_OP_BATCH || word_at(wire, 5) != size - 13)
+    return 0;
+  uint32_t count = word_at(wire, 1), limit = word_at(wire, 9);
+  return count && count <= TL_WIRE_MAX_BATCH_ITEMS && limit &&
+         limit <= INT32_MAX - 6000 &&
+         count == tl_json_integer(tl_json_get(record, "items"), -1) &&
+         limit == tl_json_integer(tl_json_get(record, "call_limit_ms"), -1);
+}
+
+static int receive_batch(tl_session *s, const uint8_t *wire, const char *name,
+                         tl_program_result *result) {
+  uint32_t count = word_at(wire, 1);
+  int64_t limit = (int64_t)word_at(wire, 9) * 1000000;
+  if (receive(s, s->batch, (count + 3) * sizeof(int64_t)))
+    return TL_SESSION_BROKEN;
+  int64_t status = s->batch[0], failed = s->batch[1], left = s->batch[2];
+  int64_t *times = s->batch + 3;
+  if (status < 0 || status > 255 || failed < 0 || failed > count ||
+      !!status != !!failed)
+    return fail(s, TL_SESSION_BROKEN, "invalid batch status for %s", name);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (times[i] < 0 || times[i] > left ||
+        (failed && i >= failed && times[i]) ||
+        ((!failed || i + 1 < failed) && times[i] >= limit))
+      return fail(s, TL_SESSION_BROKEN, "invalid batch timings for %s", name);
+    left -= times[i];
+  }
+  if (result) {
+    result->items = count;
+    result->failed_item = (uint32_t)failed;
+    result->batch_ns = s->batch[2];
+    result->item_ns = times;
+  }
+  if (!status)
+    return TL_SESSION_OK;
+  char text[32];
+  int broken = status == TL_WIRE_TURN_TIMEOUT || status == TL_WIRE_STREAM_ERROR;
+  return fail(s, broken ? TL_SESSION_BROKEN : TL_SESSION_FAILED,
+              "%s batch item %d failed: %s", name, (int)failed - 1,
+              status == TL_WIRE_TURN_TIMEOUT ? "timed out"
+              : status == TL_WIRE_STREAM_ERROR
+                  ? "RPC or cache sync failed"
+                  : status_text((int)status, text, sizeof(text)));
+}
+
 static int read_setup(tl_session *s, struct step **steps, size_t *count) {
   const tl_json *array;
   if (get_records(s, "setup", sizeof(**steps), &array, (void **)steps))
@@ -1061,6 +1122,9 @@ static int read_setup(tl_session *s, struct step **steps, size_t *count) {
     } else if (!strcmp(op, "run")) {
       if (!valid_run(s, step->request, step->size))
         return bad(s, at, "has an incomplete kernel call");
+    } else if (!strcmp(op, "batch")) {
+      if (!valid_batch(step->request, step->size, v))
+        return bad(s, at, "differs from its batch request");
     } else if (!strcmp(op, "sequence")) {
       const char *problem =
           read_sequence(s, step->request, step->size, v, &step->sequence);
@@ -1135,6 +1199,8 @@ static int replay_step(tl_session *s, const char *what,
                   (long long)step->expect, id);
     return 0;
   }
+  if (op == TL_WIRE_OP_BATCH)
+    return receive_batch(s, step->request, what, NULL);
   if (op == TL_WIRE_OP_SEQUENCE)
     return receive_sequence(s, &step->sequence, "the", what, NULL);
   if (op == TL_WIRE_OP_FREE)
@@ -1298,7 +1364,8 @@ static int read_programs(tl_session *s) {
   if (get_records(s, "programs", sizeof(*s->programs), &array,
                   (void **)&s->programs))
     return TL_SESSION_FAILED;
-  static const char *const replies[] = {"status", "dynamic", "sequence", "run"};
+  static const char *const replies[] = {"status", "dynamic", "sequence", "run",
+                                        "batch"};
   struct place at = {"programs", 0};
   for (const tl_json *v = tl_json_first(array); v; v = tl_json_next(v)) {
     struct program *program = &s->programs[at.index];
@@ -1312,7 +1379,7 @@ static int read_programs(tl_session *s) {
     for (size_t i = 0; i < at.index; ++i)
       if (!strcmp(s->programs[i].name, program->name))
         return bad(s, at, "has the name of another program");
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i <= REPLY_BATCH; ++i)
       if (!strcmp(reply, replies[i]))
         found = i;
     if (found < 0)
@@ -1335,6 +1402,10 @@ static int read_programs(tl_session *s) {
     if (program->reply == REPLY_RUN) {
       if (!valid_run(s, request, program->size))
         return bad(s, at, "has an incomplete kernel call");
+    } else if (program->reply == REPLY_BATCH) {
+      if (program->param_count || program->patch_count ||
+          !valid_batch(request, program->size, v))
+        return bad(s, at, "differs from its fixed batch request");
     } else if (program->reply == REPLY_SEQUENCE) {
       const char *problem =
           read_sequence(s, request, program->size, v, &program->sequence);
@@ -1405,7 +1476,8 @@ static struct agent *new_agent(void) {
 
 static void *run_agent(void *arg) {
   struct agent *agent = (struct agent *)arg;
-  int status = tl_agent_serve(agent->fd, agent->processes, agent->domains);
+  int status = tl_agent_serve(agent->fd, agent->processes, agent->domains,
+                              agent->pm_qos);
   pthread_mutex_lock(&agent->mutex);
   agent->status = status;
   agent->done = 1;
@@ -1776,6 +1848,8 @@ static int run_program(tl_session *s, const char *name, const tl_param *params,
   }
   if (send_all(s, program->request, program->size))
     return TL_SESSION_BROKEN;
+  if (program->reply == REPLY_BATCH)
+    return receive_batch(s, program->request, name, result);
   if (program->reply == REPLY_SEQUENCE)
     return receive_sequence(s, &program->sequence, "program", name, result);
   status = receive_status(s, program->retire, "program", name);
@@ -1817,54 +1891,94 @@ int64_t tl_view_size(const tl_session *s, const char *name) {
   return view ? (int64_t)view->size : -1;
 }
 
-// Send a read's or write's header. TL_SESSION_OK with nothing to send leaves
-// `op` zero.
-static int start_access(tl_session *s, uint8_t *op, const char *name,
-                        size_t offset, const void *data, size_t bytes) {
-  const struct view *view = find_view(s, name);
-  if (!view)
-    return fail(s, TL_SESSION_INVALID, "the package has no view '%s'",
-                name ? name : "(null)");
-  if (offset > view->size || bytes > view->size - offset || (bytes && !data))
-    return fail(s, TL_SESSION_INVALID,
-                "%zu bytes at %zu are not in view '%s' of %llu bytes", bytes,
-                offset, name, (unsigned long long)view->size);
-  if (!bytes) {
-    *op = 0;
-    return TL_SESSION_OK;
-  }
+static int send_access(tl_session *s, uint8_t op, const struct view *view,
+                       size_t offset, size_t bytes) {
   uint8_t request[21];
   int32_t id = view->buffer;
   uint64_t range[2] = {view->offset + offset, bytes};
-  request[0] = *op;
+  request[0] = op;
   memcpy(request + 1, &id, sizeof(id));
   memcpy(request + 5, range, sizeof(range));
   return send_all(s, request, sizeof(request));
 }
 
-int tl_view_write(tl_session *s, const char *view, size_t offset,
-                  const void *data, size_t bytes) {
-  uint8_t op = TL_WIRE_OP_WRITE;
+// The agent still owns cache synchronization. For resident views only the
+// address crosses the socket. The session stays busy through the local copy.
+static int borrow(tl_session *s, const struct view *view, size_t offset,
+                  size_t bytes, int writing, void **address) {
+  uint8_t op = writing ? TL_WIRE_OP_FILL : TL_WIRE_OP_INSPECT;
+  int status = send_access(s, op, view, offset, bytes);
+  if (!status)
+    status = receive_status(
+        s, NULL, writing ? "a write to view" : "a read of view", view->name);
+  return status ? status : receive(s, address, sizeof(*address));
+}
+
+int tl_view_fill(tl_session *s, const char *name, size_t bytes,
+                 tl_fill_fn write, void *user) {
   int status = begin(s);
   if (status)
     return status;
-  status = start_access(s, &op, view, offset, data, bytes);
-  if (!status && op && !(status = send_all(s, data, bytes)))
-    status = receive_status(s, NULL, "a write to view", view);
+  const struct view *view = find_view(s, name);
+  if (!view || !write || !bytes || bytes != view->size ||
+      s->buffers[view->buffer].streamed)
+    return end(
+        s, fail(s, TL_SESSION_INVALID,
+                "fill needs a writer and a whole resident view of %zu bytes",
+                bytes));
+  void *dest;
+  status = borrow(s, view, 0, bytes, 1, &dest);
+  if (!status)
+    write(dest, bytes, user);
   return end(s, status);
+}
+
+static int transfer(tl_session *s, const char *name, size_t offset,
+                    size_t bytes, const void *src, void *dst) {
+  const struct view *view = find_view(s, name);
+  if (!view)
+    return fail(s, TL_SESSION_INVALID, "the package has no view '%s'",
+                name ? name : "(null)");
+  if (offset > view->size || bytes > view->size - offset ||
+      (bytes && !src && !dst))
+    return fail(s, TL_SESSION_INVALID,
+                "%zu bytes at %zu are not in view '%s' of %llu bytes", bytes,
+                offset, name, (unsigned long long)view->size);
+  if (!bytes)
+    return TL_SESSION_OK;
+  if (!s->buffers[view->buffer].streamed) {
+    void *address;
+    int status = borrow(s, view, offset, bytes, src != NULL, &address);
+    if (status)
+      return status;
+    if (src)
+      memcpy(address, src, bytes);
+    else
+      memcpy(dst, address, bytes);
+    return TL_SESSION_OK;
+  }
+  int status = send_access(s, src ? TL_WIRE_OP_WRITE : TL_WIRE_OP_READ, view,
+                           offset, bytes);
+  if (!status && src)
+    status = send_all(s, src, bytes);
+  if (!status)
+    status = receive_status(s, NULL, src ? "a write to view" : "a read of view",
+                            name);
+  if (!status && dst)
+    status = receive(s, dst, bytes);
+  return status;
+}
+
+int tl_view_write(tl_session *s, const char *view, size_t offset,
+                  const void *data, size_t bytes) {
+  int status = begin(s);
+  return status ? status : end(s, transfer(s, view, offset, bytes, data, NULL));
 }
 
 int tl_view_read(tl_session *s, const char *view, size_t offset, void *data,
                  size_t bytes) {
-  uint8_t op = TL_WIRE_OP_READ;
   int status = begin(s);
-  if (status)
-    return status;
-  status = start_access(s, &op, view, offset, data, bytes);
-  if (!status && op &&
-      !(status = receive_status(s, NULL, "a read of view", view)))
-    status = receive(s, data, bytes);
-  return end(s, status);
+  return status ? status : end(s, transfer(s, view, offset, bytes, NULL, data));
 }
 
 const tl_json *tl_session_user(const tl_session *s) {

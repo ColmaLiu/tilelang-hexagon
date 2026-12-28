@@ -400,6 +400,25 @@ def _open_offline(domains=(3,), recycle=False, monkeypatch=None, **options):
     )
 
 
+def test_fixed_batch_control_and_buffers(fake_build, monkeypatch):
+    with _open_offline((3, 4), monkeypatch=monkeypatch) as s:
+        a, b, published = (s.buffer(128) for _ in range(3))
+        k = s.kernels[0]
+        gang = [(k, 0, (a, 3)), (k, 1, (b, 4))]
+        items = [[gang], s.Publish(published)]
+        result = s.pipeline_batch(items, call_limit_ms=17)
+        assert result.item_ns == (0, 0) and len(s._allocations) == 3
+        assert [step["op"] for step in s.setup[-3:]] == ["alloc", "batch", "free"]
+        control = s.buffer(s.control_bytes(1))
+        p = s.program("fixed", lambda: s.pipeline_batch(items, call_limit_ms=17, control=control))
+        assert struct.unpack_from("<BIII", p.request) == (session._OP_BATCH, 2, len(p.request) - 13, 17)
+        for buf in (a, b, published, control):
+            with pytest.raises(ValueError, match="must stay allocated"):
+                buf.free()
+        with pytest.raises(TypeError, match="fixed"):
+            s.program("vary", lambda: s.pipeline_batch([[(k, 0, (a, Param("x")))]], call_limit_ms=17))
+
+
 # Programs over every kind of request: (domains, recycling, values, make(session, value)),
 # where value(name) is a Param offline and a number live.
 def _template_static(s, new, v):
@@ -663,6 +682,7 @@ def test_setup_records_calls_in_order_and_stores_equal_writes_once(fake_build, t
         "streamed_budget": 512 << 20,
         "iova_budget": 3 << 30,
         "recycle_iova": False,
+        "rpc_pm_qos": False,
     }
     assert (tmp_path / "out" / p.manifest["skel"]).read_bytes() == b"skel" and p.manifest["skel"] == f"lib{p.manifest['iface']}_skel.so"
 

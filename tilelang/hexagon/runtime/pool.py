@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .session import DeviceBuffer, Session
 
 # Agent operations. Session has the lower numbers.
-OP_POOL, OP_FREE, OP_CLEAR, OP_STATS, OP_ERROR = range(20, 25)
+OP_POOL, OP_FREE, OP_CLEAR, OP_STATS, OP_ERROR = range(23, 28)
 # The kernel status of a call in which a pool failed. 253 to 255 are taken.
 STATUS = 252
 
@@ -181,6 +181,12 @@ def _integer(value, name: str, low: int, high: int) -> int:
     return value
 
 
+def _setup_request(process, control, records, slots, start, stride, pieces) -> tuple[bytes, bytes]:
+    """The two parts of a pool request separated by the file path length on the wire."""
+    head = struct.pack("<BiiIIIQQ", OP_POOL, process, control, records, slots, len(pieces), start, stride)
+    return head, b"".join(struct.pack("<iQQ", *piece) for piece in pieces)
+
+
 class Pool:
     """Records of a file that kernels of one process load while they run.
     Made by :meth:`Session.pool`.
@@ -256,11 +262,8 @@ class Pool:
 
     def _setup(self) -> tuple[bytes, bytes]:
         """The request without the file path or its length, as stored in a package."""
-        head = struct.pack(
-            "<BiiIIIQQ", OP_POOL, self.process, self.control.id, self.records, self.slots, len(self.pieces), self.start, self.stride
-        )
-        parts = b"".join(struct.pack("<iQQ", buf.id, *piece) for buf, piece in zip(self.buffers, self.pieces, strict=True))
-        return head, parts
+        pieces = [(buf.id, *piece) for buf, piece in zip(self.buffers, self.pieces, strict=True)]
+        return _setup_request(self.process, self.control.id, self.records, self.slots, self.start, self.stride, pieces)
 
     def _open(self) -> tuple[int, bool]:
         from .session import _KernelError

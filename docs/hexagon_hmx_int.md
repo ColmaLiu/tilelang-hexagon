@@ -90,6 +90,14 @@ columns per weight load. An explicit ordinary panel layout keeps the
 or a region starting halfway through a pair, uses ordinary panels. A buffer
 annotated as paired must be used on whole pairs.
 
+A byte `T.copy` can also pack overlapping matrix rows. For instance, a
+32-column view with strides `(8, 1)` advances eight bytes per row. The
+four rows that share a register span only 56 input bytes. For a complete
+32-column group and a row stride below 32, one load of that span supplies
+all four rows. In the other direction, unpacking to aligned rows with a
+pitch divisible by 128 writes complete groups of 128 columns with four
+vector stores. Partial groups still preserve surrounding columns.
+
 For DDR weights, annotate B with `make_hvx_panel_layout(B, paired=True)`
 and pass `pack_panel(weights, 8, paired=True)` at the call site, viewed as
 `torch.int8` (`.view(torch.int8)`) for a signed `int8` B. Use the
@@ -164,6 +172,72 @@ four. Workers reload their banks after acquiring the shared HMX unit and
 join the planes after releasing it. An exclusive caller can join one
 two-byte result while HMX multiplies its next row tile.
 
+## Saturating per-column scales into uint8
+
+An integer scale can be supplied as a normalized multiplier and shift.
+For example, for scales from `2**-18` up to (but excluding) two, choose
+`gain / 1024 * 2**(-shift)` with `gain` in 1024 through 2047 and `shift`
+in 0 through 18. Bias is in accumulator units. This map keeps four
+fractional bits **before** multiplying. Moving that truncation after
+the multiply changes the result.
+
+```python
+acc = T.alloc_shared((M, N), "int32")
+q = T.alloc_shared((M, N), "uint8")
+T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
+for i, j in T.Parallel(M, N):
+    x = T.clamp(acc[i, j] + bias[j], 0, 1 << 26)
+    s = T.clamp(shift[j], 0, 18)
+    g = T.clamp(gain[j], 1024, 2047)
+    fixed = (x << 4) >> s
+    q[i, j] = T.Cast("uint8", T.min(255, (T.min(4096, fixed) * g) >> 14))
+T.copy(q, dst)
+```
+
+The two input caps prevent signed overflow. Even at the smallest scale
+a sum of `2**26` saturates, and even at the smallest gain a fixed-point
+value of 4096 saturates. The int32 addition itself wraps. When a column's
+bias plus the worst possible dot product could overflow, that column band
+takes the four exact byte planes and applies the map in vector registers.
+
+Use aligned int32 column vectors in VTCM, a private accumulator with no
+other reader and a full, contiguous output map. When the sole use of
+`q` is a whole copy to a separate VTCM matrix with
+`make_hmx_activation_layout(dst)`, HMX can store straight into its
+2048-byte aligned tiles. Otherwise it converts through tile scratch.
+The lowering also accepts column expressions with provably equivalent
+ranges, for example a multiplier of `1024 + (fraction[j] & 1023)`.
+It leaves partial maps, wrapping byte casts and row-dependent parameters
+on the ordinary GEMM path.
+
+### A second byte input
+
+A residual sum can keep five fractional bits until the final addition.
+Use two whole, row-ordered Crouton tiles or matrices for `skip` and
+`dst`. They can be the same buffer. Use private row-major temporaries
+`other` and `q` for the two layout copies. The product has a wrapping
+low byte and a saturating high byte. Subtracting 32768 recenters that
+pair of bytes into the signed halfword range.
+
+```python
+T.copy(skip, other)
+T.gemm(a, b, acc, transpose_B=True, clear_accum=True)
+for i, j in T.Parallel(M, N):
+    v = (acc[i, j] + bias[j]) >> T.clamp(shift[j], 0, 12)
+    x = (v & 255) + (T.clamp(v >> 8, 0, 255) << 8) - 32768
+    g = T.clamp(gain[j], 0, 32767)
+    f = T.clamp(factor[j], 0, 32767)
+    first = (x * g + 16384) >> 15
+    second = (T.Cast("int32", other[i, j]) * f + 128) >> 8
+    q[i, j] = T.Cast("uint8", T.clamp((first + second + 16) >> 5, 0, 255))
+T.copy(q, dst)
+```
+
+The factors are int32 column vectors. A single `factor[0]` can also
+scale the entire second input. The lowering keeps the two rounding
+steps independent. It leaves the copies in place if either row-major
+temporary is observable elsewhere or if the bounds cannot be proved.
+
 ## Using it for a quantized prefill
 
 LFM2's prefill GEMMs keep fp16 activations today and dequantize the 4-bit
@@ -172,3 +246,29 @@ quantizes each activation row to uint8 and requantizes each 4-bit weight group
 into int8 per output channel (the group scales do not fit one accumulation).
 Both are lossy; the model-level study and the measured prefill are in the LFM2
 example's documentation.
+
+## Maxima of neighboring rows in byte Crouton layout
+
+Use ordinary loops between two layout copies for the maximum of two or
+three consecutive rows at stride one or two. This example takes three
+rows at stride two. The left edge repeats row zero. With unsigned bytes
+this gives the same maximum as padding with zero.
+
+```python
+# x and y have the HMX activation layout. a and b are private row-major tiles.
+T.copy(x[: 2 * rows, :], a)
+for i in T.serial(rows):
+    for j in T.Parallel(cols):
+        b[i, j] = T.max(a[T.max(2 * i - 1, 0), j], T.max(a[2 * i, j], a[2 * i + 1, j]))
+T.copy(b, y[start : start + rows, :])
+```
+
+For a forward window, use rows `i * stride`, `i * stride + 1` and optionally
+`i * stride + 2`. The window can also start one row earlier as above.
+Include any extra rows in the input copy or clamp taps to its last row.
+The input copy must cover at least `rows * stride` rows.
+
+When `rows` and `start` are multiples of four and `cols` spans whole
+32-column tiles, HVX can compute the selected maxima directly in
+the packed layout. The source and destination must be disjoint. A
+different window or an extra use of a staging buffer keeps the copies.

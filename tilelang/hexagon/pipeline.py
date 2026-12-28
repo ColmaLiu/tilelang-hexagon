@@ -18,8 +18,12 @@ from tvm import IRModule, s_tir, tirx
 from tvm.target import Target
 
 import tilelang
+from tilelang.hexagon.transform.crouton_window import fuse_crouton_window
+from tilelang.hexagon.transform.crouton_bias import fuse_crouton_bias
+from tilelang.hexagon.transform.crouton_sum import fuse_crouton_sums
 from tilelang.hexagon.transform.hmx_requant import fuse_hmx_requant
 from tilelang.hexagon.transform.panel_reduce import forward_panel_reductions, fuse_panel_sums, fuse_panel_sums_into_maps
+from tilelang.hexagon.transform.crouton_pack import forward_padded_packs
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
     allow_vectorize,
@@ -137,8 +141,12 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.FlattenBuffer()(mod)
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
     mod = tirx.transform.Simplify()(mod)
+    mod = fuse_crouton_window(mod)
+    mod = fuse_crouton_bias(mod)
     mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
+    mod = tilelang.hexagon.transform.InterleavedGroups()(mod)
     mod = tilelang.hexagon.transform.LowerWindowLoads()(mod)
+    mod = tilelang.hexagon.transform.WideningProducts()(mod)
     mod = tilelang.hexagon.transform.BroadcastFromRegisters()(mod)
     mod = tilelang.transform.StorageRewrite()(mod)
     mod = tilelang.transform.LoopUnswitching()(mod)
@@ -146,10 +154,12 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = s_tir.transform.RenormalizeSplitPattern()(mod)
     mod = tirx.transform.Simplify()(mod)
     mod = tirx.transform.RemoveNoOp()(mod)
+    mod = forward_padded_packs(mod)
     mod = s_tir.transform.HoistIfThenElse()(mod)
     # After HoistIfThenElse, which would lift these conditions out of the grid loop.
     mod = tilelang.hexagon.transform.UnswitchInvariantSelects()(mod)
     mod = tilelang.hexagon.transform.SelectGuardedLoads()(mod)
+    mod = tilelang.hexagon.transform.SpecializeScalarBounds()(mod)
     mod = tilelang.hexagon.transform.MaterializeGrid()(mod)
     mod = tilelang.hexagon.transform.PlanDMAQueue()(mod)
 
@@ -179,7 +189,9 @@ def HexagonPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.hexagon.transform.MarkExclusiveBuffers()(mod)
     mod = tilelang.hexagon.transform.NarrowLaneCompares()(mod)
     mod = tilelang.hexagon.transform.MergeBroadcastStrips()(mod)
+    mod = fuse_crouton_sums(mod)
     mod = tilelang.hexagon.transform.HoistBroadcastScalars()(mod)
+    mod = tilelang.hexagon.transform.BatchScalarActivations()(mod)
     mod = tilelang.hexagon.transform.InterleaveMaps()(mod)
     mod = tilelang.hexagon.transform.BatchMapLoads(batch_panels=batch_panels)(mod)
     # After the map's own scheduling passes, which expect one store a body.

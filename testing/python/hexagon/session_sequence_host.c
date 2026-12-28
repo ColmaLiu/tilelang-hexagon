@@ -82,7 +82,7 @@ static int test_pthread_join(pthread_t thread, void **result) {
   int status = pthread_join(thread, result);
   if (status == 0)
     ++threads_joined;
-  return status;
+  return getenv("TL_TEST_FAIL_JOIN") ? EINVAL : status;
 }
 
 static struct allocation *by_fd(int fd) {
@@ -188,6 +188,16 @@ int seq_test_open(const char *uri, remote_handle64 *h) {
   *h = (remote_handle64)opened++;
   return 0;
 }
+#ifdef TL_AGENT_EMBEDDED
+int remote_handle64_control(remote_handle64 h, uint32_t what, void *arg,
+                            uint32_t size) {
+  struct remote_rpc_control_latency *vote = arg;
+  assert(what == DSPRPC_CONTROL_LATENCY && size == sizeof(*vote));
+  assert(vote->latency == (vote->enable ? 100 : 0));
+  TRACE("vote %d %d\n", (int)h, (int)vote->enable);
+  return vote->enable && getenv("TL_TEST_FAIL_VOTE") && h == 1;
+}
+#endif
 int seq_test_close(remote_handle64 h) {
   TRACE("close %d\n", (int)h);
   assert(!lease && acquires == releases);
@@ -281,6 +291,38 @@ static void emit_record(uint32_t *page, int p, int stage, int step, int i) {
   record[2] = -17 - p;
   record[3] = i;
   __atomic_store_n(write, n + 1, __ATOMIC_RELEASE);
+}
+
+static void load_line(struct allocation *m, int p, size_t line);
+static uint32_t arrivals;
+
+// In the batch tests kernel 0 adds to a cached word. A zero add primes a
+// stale reader. Kernel 1 injects an RPC result and kernel 2 waits for its peer.
+static int batch_stage(int p, struct allocation *m, const int32_t *s,
+                       int turn) {
+  int32_t value = s[7];
+  TRACE("batch %d %d %d %d\n", p, turn, s[1], value);
+  if (s[1] == 1)
+    return value;
+  if (s[1] == 2) {
+    assert(turn == -1);
+    __atomic_add_fetch(&arrivals, 1, __ATOMIC_RELEASE);
+    wait_counter(&arrivals, 2);
+    return 0;
+  }
+  if (value < 0) {
+    struct timespec pause = {0, 50000000};
+    nanosleep(&pause, NULL);
+    TRACE("drained %d\n", p);
+    value = -value;
+  }
+  size_t line = s[5] / 128;
+  load_line(m, p, line);
+  if (value) {
+    *(int32_t *)(m->dsp[p] + s[5]) += value;
+    m->dirty[p][line] = 1;
+  }
+  return 0;
 }
 
 // Validate grouped RPC framing here. The skel test exercises the actual
@@ -391,7 +433,11 @@ int seq_test_stages(remote_handle64 h, const int32_t *schedule, int words,
       }
     }
     assert(s[6] == 3 || s[6] == 4);
-    if (s[1] == 1)
+    if (getenv("TL_TEST_BATCH")) {
+      int rc = batch_stage((int)h, m, s, turn);
+      if (rc)
+        return rc;
+    } else if (s[1] == 1)
       return AEE_EBADPARM;
     i += 3 + 3 * s[2];
   }

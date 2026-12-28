@@ -179,9 +179,20 @@ TVM_DLL const Op &hexagon_panel_sum();
 // four-byte row sums of one 128-byte panel register (int8 or uint8), of the
 // magnitudes when absolute; a signed byte x counts as x + 128.
 TVM_DLL const Op &hexagon_panel_sum_accumulate();
+// In-place map and fp32 sum of interleaved row pairs. Accumulate one
+// fp16x64 register into two fp32 registers, merge both rows, then finish
+// the transpose tree of a 32-row tile.
+TVM_DLL const Op &hexagon_crouton_sum_accumulate();
+TVM_DLL const Op &hexagon_crouton_sum_pair();
+TVM_DLL const Op &hexagon_crouton_sum_finish();
 // tl_hvx_load_interleave<2, lanes, aligned>(ptr, stride): lane l is
 // ptr[(l % 2) * stride + l / 2], two runs interleaved; aligned: both runs.
 TVM_DLL const Op &hexagon_load_interleave();
+
+// tl_crouton_window_max(dst, src, first_row, rows, col_tiles, stride,
+// left, right, extra): maximum of consecutive byte rows in Crouton order.
+// extra counts valid input rows beyond rows * stride.
+TVM_DLL const Op &hexagon_crouton_window_max();
 
 // tl_crouton_copy<pack, column_tiles>(crouton, row_tiles, col_tiles, r0, c0,
 // rows, cols, matrix, rs, cs) (crouton.h): copies the region [r0, r0 + rows) x
@@ -189,6 +200,12 @@ TVM_DLL const Op &hexagon_load_interleave();
 // element (r0 + i, c0 + j) is matrix[i * rs + j * cs]. `pack` and
 // `column_tiles` ("true" or "false") print as template arguments.
 TVM_DLL const Op &hexagon_crouton_copy();
+
+// tl_crouton_bias_tiles<src_column_tiles, dst_column_tiles, transpose>(
+// dst, dst_row_tiles, dst_col_tiles, dr0, dc0, src, src_row_tiles,
+// src_col_tiles, sr0, sc0, rows, cols, bias): add an fp32 bias per
+// source column between fp16 tile loads and stores.
+TVM_DLL const Op &hexagon_crouton_bias_tiles();
 
 // tl_crouton_move_tiles<column_tiles>(dst, dst_row_tiles, dst_col_tiles, dr0,
 // dc0, src, src_row_tiles, src_col_tiles, sr0, sc0, rows, cols) (crouton.h):
