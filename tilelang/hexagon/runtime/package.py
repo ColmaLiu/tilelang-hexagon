@@ -796,6 +796,42 @@ class Package:
         return self.requests[at : at + size]
 
 
+def _check_batch(record: dict, wire: bytes) -> None:
+    if len(wire) > 13 and not record.get("params") and not record.get("patches"):
+        op, items, size, limit = struct.unpack_from("<BIII", wire)
+        if (
+            op == session._OP_BATCH
+            and 0 < items <= session._MAX_BATCH_ITEMS
+            and size == len(wire) - 13 <= session._MAX_BATCH_BYTES
+            and 0 < limit <= (1 << 31) - 6001
+            and type(record.get("items")) is int
+            and record["items"] == items
+            and type(record.get("call_limit_ms")) is int
+            and record["call_limit_ms"] == limit
+        ):
+            return
+    raise ValueError("the batch differs from its request")
+
+
+def _check_pool(record: dict, wire: bytes, number: int, files: set[str]) -> None:
+    try:
+        pieces = [(p["id"], p["offset"], p["size"]) for p in record["pieces"]]
+        fields = (record["process"], record["control"], record["records"], record["slots"], record["start"], record["stride"])
+        if (
+            type(record["id"]) is int
+            and record["id"] == number
+            and record["file"] in files
+            and all(type(v) is int for v in fields)
+            and all(type(v) is int for piece in pieces for v in piece)
+            and 1 <= len(pieces) <= pool.MAX_PIECES
+            and b"".join(pool._setup_request(*fields, pieces)) == wire
+        ):
+            return
+    except (KeyError, TypeError, struct.error):
+        pass
+    raise ValueError("the pool differs from its request or uses an undeclared file")
+
+
 def load_package(path) -> Package:
     """Read a package directory and check that its parts fit together."""
     path = os.fspath(path)
@@ -812,10 +848,25 @@ def load_package(path) -> Package:
             raise ValueError(f"{path}: {name} is missing")
     with open(os.path.join(path, REQUESTS), "rb") as f:
         package = Package(path, manifest, f.read(), {})
+    if not isinstance(manifest["target"].get("rpc_pm_qos", False), bool):
+        raise ValueError("rpc_pm_qos must be a bool")
+    files = {spec["name"] for spec in manifest["files"]}
+    pools = 0
     for record in manifest["setup"]:
-        package.request(record)
+        wire = package.request(record)
+        if record["op"] == "pool":
+            _check_pool(record, wire, pools, files)
+            pools += 1
+        elif record["op"] == "batch":
+            _check_batch(record, wire)
+        elif wire[0] in (pool.OP_POOL, session._OP_BATCH):
+            raise ValueError("the setup operation differs from its request")
     for record in manifest["programs"]:
         program = Program(record, package.request(record))
+        if record["reply"] == "batch":
+            _check_batch(record, program.request)
+        elif program.request[0] == session._OP_BATCH:
+            raise ValueError("the reply differs from its batch request")
         if any(not 0 <= patch["offset"] <= len(program.request) - 4 for patch in record["patches"]):
             raise ValueError(f"{path}: a patch of program {record['name']!r} lies outside its request")
         package.programs[record["name"]] = program

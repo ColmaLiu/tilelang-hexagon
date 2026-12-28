@@ -194,11 +194,23 @@ int remote_session_control(int op, void *arg, unsigned) {
   return 0;
 }
 static int opened;
+static bool voted[PROCESSES];
+int remote_handle64_control(remote_handle64 h, uint32_t what, void *arg,
+                            uint32_t size) {
+  const auto *vote = static_cast<remote_rpc_control_latency *>(arg);
+  assert(what == DSPRPC_CONTROL_LATENCY && size == sizeof(*vote));
+  assert(h < (unsigned)opened);
+  assert(vote->enable == (voted[h] ? RPC_DISABLE_QOS : RPC_PM_QOS));
+  assert(vote->latency == (voted[h] ? 0 : 100));
+  voted[h] = !voted[h];
+  return 0;
+}
 int pool_test_open(const char *, remote_handle64 *h) {
   *h = (remote_handle64)opened++;
   return 0;
 }
-int pool_test_close(remote_handle64) {
+int pool_test_close(remote_handle64 h) {
+  assert(!voted[h]);
   --opened;
   return 0;
 }
@@ -444,6 +456,8 @@ int pool_test_pipeline(remote_handle64 h, int32_t kernel, const int32_t *args,
 }
 int pool_test_stages(remote_handle64 h, const int32_t *schedule, int words,
                      int32_t steps, int32_t, int32_t, uint32_t, int32_t flags) {
+  if (getenv("TL_TEST_POOL_PM_QOS"))
+    assert(voted[h]);
   uint32_t *events = nullptr;
   if (flags & TEST_DYNAMIC) {
     events = (uint32_t *)by_fd(schedule[0])->host;
