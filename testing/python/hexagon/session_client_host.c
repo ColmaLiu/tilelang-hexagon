@@ -301,6 +301,15 @@ static void uses(void) {
   assert(!tl_view_read(s, "a", 0, observed, sizeof(observed)));
   for (size_t i = 0; i < sizeof(observed); ++i)
     assert(observed[i] == 7);
+  // Copy unaligned slices in both directions. The streamed path must still
+  // go through the agent, even in a package that also has resident views.
+  for (const char *names[] = {"a", "c", NULL}, **v = names; *v; ++v) {
+    assert(!tl_view_write(s, *v, 9, saved, 57));
+    memset(observed, 0xff, sizeof(observed));
+    assert(!tl_view_read(s, *v, 9, observed + 3, 57));
+    assert(!memcmp(observed + 3, saved, 57));
+    assert(observed[2] == 0xff && observed[60] == 0xff);
+  }
   assert(!tl_view_write(s, "a", 0, saved, sizeof(saved)));
 
   tl_param x = tl_param_integer("x", 5), steps = tl_param_integer("steps", 3);

@@ -1793,23 +1793,16 @@ static int send_access(tl_session *s, uint8_t op, const struct view *view,
   return send_all(s, request, sizeof(request));
 }
 
-// Send a read's or write's header. TL_SESSION_OK with nothing to send leaves
-// `op` zero.
-static int start_access(tl_session *s, uint8_t *op, const char *name,
-                        size_t offset, const void *data, size_t bytes) {
-  const struct view *view = find_view(s, name);
-  if (!view)
-    return fail(s, TL_SESSION_INVALID, "the package has no view '%s'",
-                name ? name : "(null)");
-  if (offset > view->size || bytes > view->size - offset || (bytes && !data))
-    return fail(s, TL_SESSION_INVALID,
-                "%zu bytes at %zu are not in view '%s' of %llu bytes", bytes,
-                offset, name, (unsigned long long)view->size);
-  if (!bytes) {
-    *op = 0;
-    return TL_SESSION_OK;
-  }
-  return send_access(s, *op, view, offset, bytes);
+// The agent still owns cache synchronization. For resident views only the
+// address crosses the socket. The session stays busy through the local copy.
+static int borrow(tl_session *s, const struct view *view, size_t offset,
+                  size_t bytes, int writing, void **address) {
+  uint8_t op = writing ? TL_WIRE_OP_FILL : TL_WIRE_OP_INSPECT;
+  int status = send_access(s, op, view, offset, bytes);
+  if (!status)
+    status = receive_status(
+        s, NULL, writing ? "a write to view" : "a read of view", view->name);
+  return status ? status : receive(s, address, sizeof(*address));
 }
 
 int tl_view_fill(tl_session *s, const char *name, size_t bytes,
@@ -1825,39 +1818,58 @@ int tl_view_fill(tl_session *s, const char *name, size_t bytes,
                 "fill needs a writer and a whole resident view of %zu bytes",
                 bytes));
   void *dest;
-  status = send_access(s, TL_WIRE_OP_FILL, view, 0, bytes);
-  if (!status)
-    status = receive_status(s, NULL, "a fill of view", name);
-  if (!status)
-    status = receive(s, &dest, sizeof(dest));
+  status = borrow(s, view, 0, bytes, 1, &dest);
   if (!status)
     write(dest, bytes, user);
   return end(s, status);
 }
 
+static int transfer(tl_session *s, const char *name, size_t offset,
+                    size_t bytes, const void *src, void *dst) {
+  const struct view *view = find_view(s, name);
+  if (!view)
+    return fail(s, TL_SESSION_INVALID, "the package has no view '%s'",
+                name ? name : "(null)");
+  if (offset > view->size || bytes > view->size - offset ||
+      (bytes && !src && !dst))
+    return fail(s, TL_SESSION_INVALID,
+                "%zu bytes at %zu are not in view '%s' of %llu bytes", bytes,
+                offset, name, (unsigned long long)view->size);
+  if (!bytes)
+    return TL_SESSION_OK;
+  if (!s->buffers[view->buffer].streamed) {
+    void *address;
+    int status = borrow(s, view, offset, bytes, src != NULL, &address);
+    if (status)
+      return status;
+    if (src)
+      memcpy(address, src, bytes);
+    else
+      memcpy(dst, address, bytes);
+    return TL_SESSION_OK;
+  }
+  int status = send_access(s, src ? TL_WIRE_OP_WRITE : TL_WIRE_OP_READ, view,
+                           offset, bytes);
+  if (!status && src)
+    status = send_all(s, src, bytes);
+  if (!status)
+    status = receive_status(s, NULL, src ? "a write to view" : "a read of view",
+                            name);
+  if (!status && dst)
+    status = receive(s, dst, bytes);
+  return status;
+}
+
 int tl_view_write(tl_session *s, const char *view, size_t offset,
                   const void *data, size_t bytes) {
-  uint8_t op = TL_WIRE_OP_WRITE;
   int status = begin(s);
-  if (status)
-    return status;
-  status = start_access(s, &op, view, offset, data, bytes);
-  if (!status && op && !(status = send_all(s, data, bytes)))
-    status = receive_status(s, NULL, "a write to view", view);
-  return end(s, status);
+  return status ? status : end(s, transfer(s, view, offset, bytes, data, NULL));
 }
 
 int tl_view_read(tl_session *s, const char *view, size_t offset, void *data,
                  size_t bytes) {
-  uint8_t op = TL_WIRE_OP_READ;
   int status = begin(s);
-  if (status)
-    return status;
-  status = start_access(s, &op, view, offset, data, bytes);
-  if (!status && op &&
-      !(status = receive_status(s, NULL, "a read of view", view)))
-    status = receive(s, data, bytes);
-  return end(s, status);
+  return status ? status : end(s, transfer(s, view, offset, bytes, NULL, data));
 }
 
 const tl_json *tl_session_user(const tl_session *s) {

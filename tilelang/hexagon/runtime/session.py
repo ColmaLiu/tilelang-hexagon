@@ -99,7 +99,7 @@ _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
 _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
 _OP_CANCEL = 19  # one-way, also accepted after a dynamic call
 _OP_BATCH = 20  # static grouped pipelines and cache publication
-_OP_FILL = 21  # in-process client only
+_OP_FILL, _OP_INSPECT = 21, 22  # in-process client only
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
 _BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH = range(4)
 _BATCH_STAGE_HEADER = struct.Struct("<6I")
@@ -1503,7 +1503,7 @@ static int serve(int cli, unsigned char op, int* running) {{
   }}
   int access = op == {_OP_WRITE} || op == {_OP_READ} || op == {_OP_LOAD};
 #ifdef TL_AGENT_EMBEDDED
-  access |= op == {_OP_FILL};
+  access |= op == {_OP_FILL} || op == {_OP_INSPECT};
 #endif
   if (access) {{
     int32_t id; uint64_t offset, size;
@@ -1511,12 +1511,12 @@ static int serve(int cli, unsigned char op, int* running) {{
     int ok = id >= 0 && id < MAX_BUFFERS && g_buffers[id].ptr && offset <= g_buffers[id].size && size <= g_buffers[id].size - offset;
 #ifdef TL_AGENT_EMBEDDED
     // Only the local client can borrow a resident address. It keeps the
-    // session busy until the writer returns, including against close.
-    if (op == {_OP_FILL}) {{
-      if (!ok || g_buffers[id].streamed || sync_buffer(id, offset, size, 0))
-        return reply(cli, 255, NULL, 0);
-      void* dest = (char*)g_buffers[id].ptr + offset;
-      return reply(cli, 0, &dest, sizeof(dest));
+    // session busy until it finishes reading or writing, including against close.
+    if (op == {_OP_FILL} || op == {_OP_INSPECT}) {{
+      if (!ok || g_buffers[id].streamed || sync_buffer(id, offset, size, op == {_OP_INSPECT}))
+        return reply(cli, 1, NULL, 0);
+      void* address = (char*)g_buffers[id].ptr + offset;
+      return reply(cli, 0, &address, sizeof(address));
     }}
 #endif
     if (op == {_OP_LOAD}) {{
