@@ -299,20 +299,27 @@ def stream_pipeline(run: Callable[[Callable[[int], bool]], tuple[list[int], int]
         worker.join()
 
 
+def run_steps(session: Session, stages: list[Stage], first: int, args: list, s0: int, steps: int, *, ring: bool = False):
+    """One pipeline call: `steps` steps of a decode (`first` 0) or prefill from
+    step s0 on, in strict turns or, with `ring`, a prefill with two batches in flight."""
+    calls = members(session, stages, first, args, s0)
+    control = stages[0].control
+    if ring:
+        producer, consumer = calls
+        session.pipeline([session.Stage(producer, ring_depth=PREFILL_SLOTS), consumer], steps, control=stages[0].prefill_control)
+    elif control is None:
+        session.pipeline(calls, steps)
+    else:
+        session.pipeline(gangs(calls), steps, control=control)
+
+
 def run_pipeline(session: Session, stages: list[Stage], first: int, args: list, steps: int, call_steps: int = CALL_STEPS) -> float:
     """Run consecutive steps of a decode or prefill, summing device call times."""
     seconds = 0.0
     for s0 in range(0, steps, call_steps):
-        calls = members(session, stages, first, args, s0)
         count = min(call_steps, steps - s0)
-        control = stages[0].control
-        if first and count > 1 and stages[0].prefill_control is not None:
-            producer, consumer = calls
-            session.pipeline([session.Stage(producer, ring_depth=PREFILL_SLOTS), consumer], count, control=stages[0].prefill_control)
-        elif control is None:
-            session.pipeline(calls, count)
-        else:
-            session.pipeline(gangs(calls), count, control=control)
+        ring = bool(first) and count > 1 and stages[0].prefill_control is not None
+        run_steps(session, stages, first, args, s0, count, ring=ring)
         seconds += session.last_run_seconds()
     return seconds
 

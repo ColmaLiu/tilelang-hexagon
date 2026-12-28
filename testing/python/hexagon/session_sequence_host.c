@@ -82,7 +82,7 @@ static int test_pthread_join(pthread_t thread, void **result) {
   int status = pthread_join(thread, result);
   if (status == 0)
     ++threads_joined;
-  return status;
+  return getenv("TL_TEST_FAIL_JOIN") ? EINVAL : status;
 }
 
 static struct allocation *by_fd(int fd) {
@@ -179,8 +179,8 @@ int fastrpc_munmap(int d, int fd, void *p, uint64_t n) {
   by_fd(fd)->mapped[i] = 0;
   return 0;
 }
+static int opened, closed; // of this session, an embedded agent can have more
 int seq_test_open(const char *uri, remote_handle64 *h) {
-  static int opened;
   if (getenv("TL_TEST_FAIL_OPEN") &&
       opened == atoi(getenv("TL_TEST_FAIL_OPEN")))
     return AEE_EBADPARM;
@@ -188,6 +188,16 @@ int seq_test_open(const char *uri, remote_handle64 *h) {
   *h = (remote_handle64)opened++;
   return 0;
 }
+#ifdef TL_AGENT_EMBEDDED
+int remote_handle64_control(remote_handle64 h, uint32_t what, void *arg,
+                            uint32_t size) {
+  struct remote_rpc_control_latency *vote = arg;
+  assert(what == DSPRPC_CONTROL_LATENCY && size == sizeof(*vote));
+  assert(vote->latency == (vote->enable ? 100 : 0));
+  TRACE("vote %d %d\n", (int)h, (int)vote->enable);
+  return vote->enable && getenv("TL_TEST_FAIL_VOTE") && h == 1;
+}
+#endif
 int seq_test_close(remote_handle64 h) {
   TRACE("close %d\n", (int)h);
   assert(!lease && acquires == releases);
@@ -204,6 +214,8 @@ int seq_test_close(remote_handle64 h) {
     if (getenv("TL_TEST_IOVA_NO_MAP") || getenv("TL_TEST_IOVA_RETIRE"))
       assert(b->held && memory[i].mapped[h] && !memory[i].recycle[h]);
   }
+  if (++closed == opened)
+    opened = closed = 0;
   return getenv("TL_TEST_CLOSE_ERROR") ? 0x1005 : 0;
 }
 int seq_test_release(remote_handle64 h, int32_t fd) {

@@ -99,6 +99,7 @@ _OP_IOVA_STREAM = 16  # record metadata now, register on first DSP use
 _OP_FREE_STREAM, _OP_CLOSE_STREAM = 17, 18  # acknowledged releases, resident frames stay unchanged
 _OP_CANCEL = 19  # one-way, also accepted after a dynamic call
 _OP_BATCH = 20  # static grouped pipelines and cache publication
+_OP_FILL, _OP_INSPECT = 21, 22  # in-process client only
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
 _BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH = range(4)
 _BATCH_STAGE_HEADER = struct.Struct("<6I")
@@ -115,6 +116,8 @@ _WORD, _WHEN, _UNLESS = 7, 8, 9  # resident int32, optional final guard triple
 _MAX_SCHEDULE_WORDS = 1 << 18
 _TURN_TIMEOUT = 253  # timed out waiting for a turn, dependency or ring space
 _STREAM_ERROR = 254  # mapping state unsafe, retire the session
+# tl_agent_serve's own statuses, past main's.
+AGENT_IN_USE, AGENT_UNUSABLE = 3, 4
 _DEFAULT_STREAMED_BUDGET = 512 << 20
 
 # A pipeline's turn word (the skel's tl_turn_wait): a stage that fails leaves
@@ -570,7 +573,10 @@ AEEResult {iface}_pipeline(remote_handle64 h, int32 kernel, const int32* args, i
 
 def gen_agent(iface: str, kernels=()) -> str:
     """The agent owns the DSP processes, rpcmem buffers and a TCP socket
-    (reached through the transport's loopback tunnel) for host operations."""
+    (reached through the transport's loopback tunnel) for host operations.
+
+    Compiled with ``TL_AGENT_EMBEDDED`` it has no ``main``. It then serves a
+    client in its own process through ``tl_agent_serve`` (session_client.c)."""
     return f"""// Auto-generated agent of a tilelang Hexagon session.
 #include <AEEStdErr.h>
 #include <remote.h>
@@ -754,6 +760,22 @@ struct launch_gate {{
   int remaining, count, iova_error, expired, cli, disconnected;
   struct timespec start;
 }};
+
+// The driver kept a call or a thread. Never free a schedule or a buffer
+// underneath it. The agent program exits. In a client's process this thread
+// stays instead, with the gate, and the client sees EOF.
+#ifdef TL_AGENT_EMBEDDED
+static void abandon_calls(int cli) {{
+  shutdown(cli, SHUT_RDWR);
+  for (;;) pause();
+}}
+#else
+static void abandon_calls(int cli) {{
+  (void)cli;
+  _exit(124);
+}}
+#endif
+
 struct stage {{
   int32_t kernel, process, n, steps, index, stages;
   int32_t* args;
@@ -855,13 +877,16 @@ static void drain_caller(int process) {{
   pthread_mutex_unlock(&caller_lock);
 }}
 
-static void stop_callers(void) {{
+static int stop_callers(void) {{
   pthread_mutex_lock(&caller_lock);
   caller_stop = 1;
   pthread_cond_broadcast(&caller_changed);
   pthread_mutex_unlock(&caller_lock);
   for (int p = 0; p < g_processes; ++p)
-    if (callers[p].started && pthread_join(callers[p].thread, NULL)) _exit(124);
+    if (callers[p].started && pthread_join(callers[p].thread, NULL)) return 1;
+  memset(callers, 0, sizeof(callers));
+  caller_stop = 0;
+  return 0;
 }}
 
 // Wait for RPC completion before joining caller threads. Never cancel a
@@ -884,9 +909,8 @@ static void guard_callers(struct stage* st) {{
   // Independent lists share no turn page. They must finish on their own.
   if (st->turn >= 0 || st->schedule_page || st->iova_budget) abort_pipeline(st, gate->count);
   if (wait_callers(gate, gate->start, st->deadline_ms - 1000)) {{
-    // Never free a schedule or a buffer underneath a stuck driver.
     fprintf(stderr, "FastRPC did not return after abort, DSP state unknown\\n");
-    _exit(124);
+    abandon_calls(gate->cli);
   }}
 }}
 
@@ -977,11 +1001,10 @@ static int execute_pipeline(int cli, struct stage* st, int count, int ok, int li
     gate.cli = cli;
     int direct = service_needed && count == 1;
     int resident = (g_multiple_domains || limit_ms) && !direct;
-    st[0].gate = &gate;
+    for (int i = 0; i < count; ++i) st[i].gate = &gate;  // before any thread reads one
     int servicing = service_needed && ok && pthread_create(&service, NULL, dynamic ? run_dynamic : run_iova, st) == 0;
     if (service_needed && !servicing) ok = 0;
     for (; ok && started < count; ++started) {{
-      st[started].gate = &gate;
       if (resident) {{
         if (!submit_caller(&st[started])) break;
       }} else if (pthread_create(&threads[started], 0, direct ? watch_single : run_stage, &st[started]) != 0) break;
@@ -995,9 +1018,9 @@ static int execute_pipeline(int cli, struct stage* st, int count, int ok, int li
     if (direct && gate.run) run_stage(st);
     for (int i = 0; i < started; ++i) {{
       if (resident) drain_caller(st[i].process);
-      else if (pthread_join(threads[i], 0)) _exit(124);
+      else if (pthread_join(threads[i], 0)) abandon_calls(cli);
     }}
-    if (servicing && pthread_join(service, 0)) _exit(124);
+    if (servicing && pthread_join(service, 0)) abandon_calls(cli);
   }}
   if (guarded) pthread_cond_destroy(&gate.done);
   pthread_mutex_destroy(&gate.mutex);
@@ -1478,10 +1501,24 @@ static int serve(int cli, unsigned char op, int* running) {{
     if (op == {_OP_FREE_STREAM} && reply(cli, failed, 0, 0)) return 1;
     return failed;
   }}
-  if (op == {_OP_WRITE} || op == {_OP_READ} || op == {_OP_LOAD}) {{
+  int access = op == {_OP_WRITE} || op == {_OP_READ} || op == {_OP_LOAD};
+#ifdef TL_AGENT_EMBEDDED
+  access |= op == {_OP_FILL} || op == {_OP_INSPECT};
+#endif
+  if (access) {{
     int32_t id; uint64_t offset, size;
     if (read_full(cli, &id, 4) || read_full(cli, &offset, 8) || read_full(cli, &size, 8)) return 1;
     int ok = id >= 0 && id < MAX_BUFFERS && g_buffers[id].ptr && offset <= g_buffers[id].size && size <= g_buffers[id].size - offset;
+#ifdef TL_AGENT_EMBEDDED
+    // Only the local client can borrow a resident address. It keeps the
+    // session busy until it finishes reading or writing, including against close.
+    if (op == {_OP_FILL} || op == {_OP_INSPECT}) {{
+      if (!ok || g_buffers[id].streamed || sync_buffer(id, offset, size, op == {_OP_INSPECT}))
+        return reply(cli, 1, NULL, 0);
+      void* address = (char*)g_buffers[id].ptr + offset;
+      return reply(cli, 0, &address, sizeof(address));
+    }}
+#endif
     if (op == {_OP_LOAD}) {{
       // The file's bytes from `start` on into the `size` bytes at `offset`,
       // as many as it has: the start, the path's length and the path follow.
@@ -1531,52 +1568,31 @@ static int set_pm_qos(int p, int enable) {{
   return status;
 }}
 
-static int serve_session(int port, int connect_timeout_ms) {{
-  int srv = socket(AF_INET, SOCK_STREAM, 0);
-  int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-  struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons((unsigned short)port);
-  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {{ perror("bind"); close(srv); return 2; }}
-  socklen_t len = sizeof(addr);
-  getsockname(srv, (struct sockaddr*)&addr, &len);
-  listen(srv, 1);
-  printf("AGENT_READY port=%d\\n", ntohs(addr.sin_port)); fflush(stdout);
-  // One control connection owns this Session. Its EOF also handles legacy
-  // adbd, which may keep the shell's stdin open after the host disappears.
-  // During a dynamic call the service thread also watches for EOF.
-  struct pollfd incoming = {{srv, POLLIN, 0}};
-  int cli = poll(&incoming, 1, connect_timeout_ms) > 0 && (incoming.revents & POLLIN) ? accept(srv, 0, 0) : -1;
-  close(srv);
-  if (cli >= 0) {{
-    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
-    int running = 1;
-    for (;;) {{
-      unsigned char op;
-      if (read_full(cli, &op, 1) || serve(cli, op, &running)) break;
-    }}
-    close(cli);
+// Serve one client until it disconnects or shuts the session down.
+static void serve_connection(int cli) {{
+  int running = 1;
+  for (;;) {{
+    unsigned char op;
+    if (read_full(cli, &op, 1) || serve(cli, op, &running)) break;
   }}
-  return 0;
+  if (stop_callers()) abandon_calls(cli);
+  close(cli);
 }}
 
-int main(int argc, char** argv) {{
-  configure_service();
-  // A lost release acknowledgement must still reach the PD close loop.
-  signal(SIGPIPE, SIG_IGN);
-  // The port to listen on, 0 for one the kernel picks, which it reports.
-  int port = argc > 1 ? atoi(argv[1]) : 0;
-  int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
-  if (connect_timeout_ms <= 0 || configure_processes(argc > 2 ? atoi(argv[2]) : 1, argc > 3 ? argv[3] : 0))
-    return 1;
-  int opened = 0, voted = 0, result = 1;
-  int pm_qos = argc > 5 && !strcmp(argv[5], "pm");
-  while (opened < g_processes && !open_process(opened)) ++opened;
-  if (pm_qos && opened == g_processes)
-    while (voted < opened && !set_pm_qos(voted, 1)) ++voted;
-  if (opened == g_processes && (!pm_qos || voted == opened) &&
-      (g_processes == 1 || g_multiple_domains || open_turn() == 0))
-    result = serve_session(port, connect_timeout_ms);
-  stop_callers();
+// Open every process, and the turn word they share. 0 when all are open.
+static int open_session(int* opened, int* voted, int pm_qos) {{
+  *opened = *voted = 0;
+  while (*opened < g_processes && !open_process(*opened)) ++*opened;
+  if (*opened != g_processes) return 1;
+  if (pm_qos) {{
+    while (*voted < *opened && !set_pm_qos(*voted, 1)) ++*voted;
+    if (*voted != *opened) return 1;
+  }}
+  return g_processes == 1 || g_multiple_domains || open_turn() == 0 ? 0 : 1;
+}}
+
+// Release everything, also after an open that failed. Returns the exit status.
+static int close_session(int opened, int voted, int result) {{
   for (int i = 0; i < MAX_BUFFERS; ++i)
     if (free_buffer(i)) result = 1;
   if (g_inputs) rpcmem_free(g_inputs);
@@ -1601,6 +1617,106 @@ int main(int argc, char** argv) {{
   }}
   return close_status ? 1 : result;
 }}
+
+#ifdef TL_AGENT_EMBEDDED
+// The state above holds one session. A clean close allows another, storage
+// that could not be released does not: only process exit reclaims it.
+static int g_embedded;  // 0 free, 1 open, 2 unusable
+
+// Opens the processes and serves requests on the connected fd until it closes
+// or a shutdown. Closes fd in every case. Returns main's status, or
+// {AGENT_IN_USE} while another session is open, {AGENT_UNUSABLE} after one that did not close cleanly.
+int tl_agent_serve(int fd, int processes, const char* domains, int pm_qos) {{
+  int unused = 0;
+  if (!__atomic_compare_exchange_n(&g_embedded, &unused, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {{
+    close(fd);
+    return unused == 1 ? {AGENT_IN_USE} : {AGENT_UNUSABLE};
+  }}
+  // The caller keeps its signal dispositions. Block signals on this thread and
+  // the ones it starts: the caller's handlers must not interrupt a transfer,
+  // and writing to a client that left must not raise SIGPIPE.
+  sigset_t blocked, previous, pending;
+  sigfillset(&blocked);
+  const int faults[] = {{SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT, SIGSYS}};
+  for (unsigned i = 0; i < sizeof(faults) / sizeof(*faults); ++i) sigdelset(&blocked, faults[i]);
+  pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+  sigpending(&pending);
+  int had_sigpipe = sigismember(&pending, SIGPIPE);
+  memset(g_handles, 0, sizeof(g_handles));
+  memset(g_domains, 0, sizeof(g_domains));
+  memset(g_placement, 0, sizeof(g_placement));
+  memset(g_buffers, 0, sizeof(g_buffers));
+  g_processes = g_multiple_domains = 0;
+  g_turn = g_inputs = g_outputs = 0;
+  g_turn_fd = -1;
+  g_turn_mapped = 0;
+  g_inputs_size = g_outputs_size = 0;
+  g_last_run_ns = 0;
+  configure_service();
+  int opened = 0, result = 1;
+  if (configure_processes(processes, domains)) {{
+    close(fd);
+    __atomic_store_n(&g_embedded, 0, __ATOMIC_RELEASE);
+  }} else {{
+    int voted;
+    int failed = open_session(&opened, &voted, pm_qos);
+    if (failed) close(fd);  // before a slow teardown, the client is waiting
+    else serve_connection(fd);
+    // A failed open is not a failed release.
+    int status = close_session(opened, voted, 0);
+    result = failed || status;
+    __atomic_store_n(&g_embedded, status ? 2 : 0, __ATOMIC_RELEASE);
+  }}
+  sigpending(&pending);
+  if (!had_sigpipe && sigismember(&pending, SIGPIPE)) {{
+    // Discard ours before the caller's mask returns.
+    sigset_t sigpipe;
+    sigemptyset(&sigpipe);
+    sigaddset(&sigpipe, SIGPIPE);
+    sigtimedwait(&sigpipe, NULL, &(const struct timespec){{0, 0}});
+  }}
+  pthread_sigmask(SIG_SETMASK, &previous, NULL);
+  return result;
+}}
+#else
+static int serve_session(int port, int connect_timeout_ms) {{
+  int srv = socket(AF_INET, SOCK_STREAM, 0);
+  int opt = 1; setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); addr.sin_port = htons((unsigned short)port);
+  if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {{ perror("bind"); close(srv); return 2; }}
+  socklen_t len = sizeof(addr);
+  getsockname(srv, (struct sockaddr*)&addr, &len);
+  listen(srv, 1);
+  printf("AGENT_READY port=%d\\n", ntohs(addr.sin_port)); fflush(stdout);
+  // One control connection owns this Session. Its EOF also handles legacy
+  // adbd, which may keep the shell's stdin open after the host disappears.
+  // During a dynamic call the service thread also watches for EOF.
+  struct pollfd incoming = {{srv, POLLIN, 0}};
+  int cli = poll(&incoming, 1, connect_timeout_ms) > 0 && (incoming.revents & POLLIN) ? accept(srv, 0, 0) : -1;
+  close(srv);
+  if (cli >= 0) {{
+    setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+    serve_connection(cli);
+  }}
+  return 0;
+}}
+
+int main(int argc, char** argv) {{
+  configure_service();
+  // A lost release acknowledgement must still reach the PD close loop.
+  signal(SIGPIPE, SIG_IGN);
+  // The port to listen on, 0 for one the kernel picks, which it reports.
+  int port = argc > 1 ? atoi(argv[1]) : 0;
+  int connect_timeout_ms = argc > 4 ? atoi(argv[4]) : 30000;
+  if (connect_timeout_ms <= 0 || configure_processes(argc > 2 ? atoi(argv[2]) : 1, argc > 3 ? argv[3] : 0))
+    return 1;
+  int opened, voted, result = 1;
+  int pm_qos = argc > 5 && !strcmp(argv[5], "pm");
+  if (!open_session(&opened, &voted, pm_qos)) result = serve_session(port, connect_timeout_ms);
+  return close_session(opened, voted, result);
+}}
+#endif
 """
 
 
@@ -1651,14 +1767,26 @@ def write_project(workdir: str, kernels: Sequence[tuple[str, str, list]], *, iso
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Param:
+    """A named scalar of a request template (:mod:`.package`), filled in when the
+    request is sent. Only an offline Session's programs accept it."""
+
+    name: str
+
+
 class _Step:
     """Session.STEP: a pipeline stage's step index, an argument; plus `first`
     (``Session.STEP + first``)."""
 
-    def __init__(self, first: int = 0):
+    def __init__(self, first: int | Param = 0):
         self.first = first
 
-    def __add__(self, first: int) -> _Step:
+    def __add__(self, first: int | Param) -> _Step:
+        if isinstance(first, Param) or isinstance(self.first, Param):
+            if self.first != 0:
+                raise ValueError("Session.STEP + Param(name) takes no other offset")
+            return _Step(first)
         return _Step(self.first + int(first))
 
     def __repr__(self) -> str:
@@ -1914,6 +2042,27 @@ class _PipelineStage:
     word_ids: tuple[int, ...] = ()
 
 
+class _PipelineRequest(NamedTuple):
+    """One encoded pipeline call, and what reading its reply takes."""
+
+    wire: bytes
+    steps: int
+    groups: dict[int, list[_PipelineStage]]
+    grouped: bool
+    dynamic: bool
+    bounded: bool  # the agent bounds the call, so a timeout is not the socket's
+    temporary: DeviceBuffer | None  # the control buffer allocated for this call
+
+
+class _RunRequest(NamedTuple):
+    """One encoded kernel call, and where its inline outputs come back."""
+
+    wire: bytes
+    out_bytes: int
+    outputs: list[tuple[int, int]]  # (parameter, offset in the reply)
+    writebacks: dict[int, int]
+
+
 def _adjacent_allocations(stages, i, steps):
     following = stages[(i + 1) % len(stages)].streamed if steps > 1 or i + 1 < len(stages) else {}
     return (stages[i].streamed | following).values()
@@ -1949,6 +2098,11 @@ def _stage_schedule(process: int, local: list[_PipelineStage], steps: int, budge
     return struct.pack(f"<ii{len(schedule)}i", process, len(schedule), *schedule)
 
 
+# Set while package.offline() is active: Session's constructors then open its
+# session class, and device_worker_capacity answers from its settings.
+_offline = None
+
+
 class Session:
     """Kernels sharing one agent and its resident buffers.
 
@@ -1978,6 +2132,9 @@ class Session:
     _multiple_domains = False
     _schedule_id: int | None = None
     _rpc_pm_qos = False
+
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(_offline.session_class(cls) if _offline is not None else cls)
 
     # This limit applies independently to each FastRPC domain.
     MAX_PROCESSES = _PROCESSES_PER_DOMAIN
@@ -2121,8 +2278,6 @@ class Session:
         rpc_pm_qos: bool = False,
     ) -> None:
         from .build import build_cmake_fastrpc
-        from .config import device_serial, hlos, remote_dir
-        from .device import AdbConnection
         from .env import HexagonSDK
 
         self._closed = True
@@ -2157,9 +2312,17 @@ class Session:
             isolate_imports=isolate_imports,
         )
         sdk = (sdk or (HexagonSDK(dsp_arch=dsp_arch) if dsp_arch else HexagonSDK())).validate()
-        self._recycle_iova = iova.needs_recycling(dsp_arch or sdk.dsp_arch)
+        self._sdk, self._iface, self._dsp_arch = sdk, iface, dsp_arch or sdk.dsp_arch
+        self._recycle_iova = iova.needs_recycling(self._dsp_arch)
         self._artifacts = build_cmake_fastrpc(project, iface, sdk=sdk, dsp_arch=dsp_arch, verbose=verbose)
         self.kernels = [SessionKernel(self, i, name, params, out) for i, (name, _, params, out) in enumerate(lowered)]
+        self._connect(serial, ready_timeout)
+
+    def _connect(self, serial: str | None, ready_timeout: float) -> None:
+        """Deploy the built session and start its agent."""
+        from .config import device_serial, hlos, remote_dir
+        from .device import AdbConnection
+
         if hlos() == "linux":
             from .linux_runtime import LinuxConnection
 
@@ -2452,6 +2615,8 @@ class Session:
         words = []
         word_ids = []
         for i, (plan, value) in enumerate(zip(kernel.plans, args)):
+            if isinstance(value, Param) or (isinstance(value, _Step) and isinstance(value.first, Param)):
+                raise TypeError("a pipeline batch or live pipeline needs fixed values for Param arguments")
             if isinstance(value, Session.Word):
                 if not plan.is_integer_scalar:
                     raise ValueError(f"argument {i} of {kernel.name}: Session.Word requires a 32-bit integer scalar")
@@ -2547,11 +2712,13 @@ class Session:
 
         buffer: DeviceBuffer
 
-    def _batch_item(self, item):
+    def _batch_item(self, item, used=None):
         if isinstance(item, Session.Publish):
             buf = item.buffer
             if not isinstance(buf, DeviceBuffer) or buf.session is not self or buf.streamed or not buf.nbytes:
                 raise ValueError("Publish needs a nonempty resident view of this session")
+            if used is not None:
+                used.add(buf.id)
             return struct.pack("<4I", _BATCH_PUBLISH, buf.id, buf.offset, buf.nbytes), 0, set()
 
         independent = isinstance(item, Session.Independent)
@@ -2566,6 +2733,9 @@ class Session:
         records, groups, depths = self._pipeline_plan(stages)
         if any(depths) or any(r.streamed or r.word_ids for r in records):
             raise ValueError("a pipeline batch requires static resident stages without guards or rings")
+        if used is not None:
+            for r in records:
+                used.update(r.words[i + 1] for i in range(0, len(r.words), 3) if r.words[i] == _RESIDENT)
         edges = len(records) != len(stages)
         kind = _BATCH_GANG if edges else _BATCH_STAGES
         if independent:
@@ -2585,22 +2755,7 @@ class Session:
             wire += _stage_schedule(process, local, 1, self.streamed_budget)
         return wire, size, set(groups) if edges else set()
 
-    def pipeline_batch(self, items: Sequence, *, call_limit_ms: int, control: DeviceBuffer | None = None) -> PipelineBatchResult:
-        """Submit static pipelines together, joining each item before starting the next.
-
-        Each item is one iteration of ordinary :meth:`pipeline` stages (including
-        gangs), an :class:`Independent` pair, or a :class:`Publish` operation.
-        Only resident buffers and direct scalars are supported. Independent
-        lists have no intermediate turns or cache handoffs. Keep writers on
-        disjoint cache lines and publish cached results before changing readers.
-
-        Supply a reusable control buffer for gangs, or one is allocated for
-        this batch. The time limit applies to each whole item in milliseconds.
-        It cannot preempt a running DSP kernel. Split long lists beforehand.
-        An overrun or unsafe RPC failure retires the Session. No item is retried.
-        Elapsed device times include publication and dispatch, excluding request
-        transfer, initial validation and the reply.
-        """
+    def _batch_request(self, items, call_limit_ms, control, used=None):
         if not 1 <= len(items) <= _MAX_BATCH_ITEMS:
             raise ValueError(f"a pipeline batch needs 1 to {_MAX_BATCH_ITEMS} items")
         if type(call_limit_ms) is not int or not 1 <= call_limit_ms <= (1 << 31) - 6001:
@@ -2610,7 +2765,7 @@ class Session:
         processes = set()
         required = 0
         for item in items:
-            data, size, mapped = self._batch_item(item)
+            data, size, mapped = self._batch_item(item, used)
             if size:
                 required = max(required, size)
                 processes.update(mapped)
@@ -2633,12 +2788,33 @@ class Session:
                 raise ValueError(f"control must be a shared resident buffer of at least {required} bytes at offset zero")
         elif required:
             temporary = control = self.buffer(required, processes=sorted(processes))
+        for offset in patches:
+            struct.pack_into("<I", wire, offset, control.id)
+        if used is not None and control is not None:
+            used.add(control.id)
+        return struct.pack("<BIII", _OP_BATCH, len(items), len(wire), call_limit_ms) + wire, temporary
+
+    def pipeline_batch(self, items: Sequence, *, call_limit_ms: int, control: DeviceBuffer | None = None) -> PipelineBatchResult:
+        """Submit static pipelines together, joining each item before starting the next.
+
+        Each item is one iteration of ordinary :meth:`pipeline` stages (including
+        gangs), an :class:`Independent` pair, or a :class:`Publish` operation.
+        Only resident buffers and direct scalars are supported. Independent
+        lists have no intermediate turns or cache handoffs. Keep writers on
+        disjoint cache lines and publish cached results before changing readers.
+
+        Supply a reusable control buffer for gangs, or one is allocated for
+        this batch. The time limit applies to each whole item in milliseconds.
+        It cannot preempt a running DSP kernel. Split long lists beforehand.
+        An overrun or unsafe RPC failure retires the Session. No item is retried.
+        Elapsed device times include publication and dispatch, excluding request
+        transfer, initial validation and the reply.
+        """
+        wire, temporary = self._batch_request(items, call_limit_ms, control)
         try:
-            for offset in patches:
-                struct.pack_into("<I", wire, offset, control.id)
             count = len(items)
             with self._exchange():
-                self._sock.sendall(struct.pack("<BIII", _OP_BATCH, count, len(wire), call_limit_ms) + wire)
+                self._sock.sendall(wire)
                 status, failed, wall, *times = struct.unpack(f"<{count + 3}q", self._recv(8 * (count + 3)))
                 if (
                     not 0 <= status <= 255
@@ -2724,6 +2900,33 @@ class Session:
         multi-domain turns retain their 30-second limit. Expiration or a
         mapping failure aborts the pipeline and retires the Session.
         """
+        request = self._pipeline_request(stages, steps, prefetch, control, dynamic, on_event, debug_words)
+        steps, dynamic, temporary = request.steps, request.dynamic, request.temporary
+        try:
+            # One write: adb relays each as a packet (see the agent's reply()).
+            with self._exchange():
+                self._sock.sendall(request.wire)
+                if not dynamic:
+                    self._status("a pipeline", grouped=request.grouped)
+                    return PipelineResult(steps, False)
+                result, callback_error = self._pipeline_frames(request.groups, steps, on_event)
+        except (OSError, RuntimeError) as exc:
+            if self._closed and not isinstance(exc, _KernelError):
+                if isinstance(exc, TimeoutError) and not request.bounded:
+                    raise TimeoutError(f"Hexagon pipeline timed out, DSP state unknown: {exc}") from exc
+                raise RuntimeError(f"Hexagon pipeline stopped, DSP state unknown: {exc}") from exc
+            raise
+        finally:
+            if temporary is not None and not self._closed:
+                temporary.free()
+        # The exchange completed. A user exception must not poison the Session.
+        if callback_error is not None:
+            raise callback_error
+        return result
+
+    def _pipeline_request(self, stages, steps, prefetch, control, dynamic, on_event, debug_words) -> _PipelineRequest:
+        """Check and encode a :meth:`pipeline` call. Allocates the schedule page
+        and a control buffer when the call needs them."""
         stages = list(stages)
         if not stages:
             raise ValueError("a pipeline needs at least one stage")
@@ -2796,27 +2999,7 @@ class Session:
             extra += struct.pack(f"<i{len(depths)}i", control.id, *depths)
         if extra:
             wire.insert(1, extra)
-        try:
-            # One write: adb relays each as a packet (see the agent's reply()).
-            with self._exchange():
-                self._sock.sendall(b"".join(wire))
-                if not dynamic:
-                    self._status("a pipeline", grouped=grouped)
-                    return PipelineResult(steps, False)
-                result, callback_error = self._pipeline_frames(groups, steps, on_event)
-        except (OSError, RuntimeError) as exc:
-            if self._closed and not isinstance(exc, _KernelError):
-                if isinstance(exc, TimeoutError) and not (edges or recycle):
-                    raise TimeoutError(f"Hexagon pipeline timed out, DSP state unknown: {exc}") from exc
-                raise RuntimeError(f"Hexagon pipeline stopped, DSP state unknown: {exc}") from exc
-            raise
-        finally:
-            if temporary is not None and not self._closed:
-                temporary.free()
-        # The exchange completed. A user exception must not poison the Session.
-        if callback_error is not None:
-            raise callback_error
-        return result
+        return _PipelineRequest(b"".join(wire), steps, groups, grouped, dynamic, edges or recycle, temporary)
 
     def _pipeline_frames(self, groups, steps, on_event):
         sent_cancel = False
@@ -2905,8 +3088,7 @@ class Session:
         else:
             request = bytes([_OP_ALLOC]) + struct.pack("<QI", nbytes, mask)
         with self._exchange():
-            self._sock.sendall(request)
-            (bid,) = struct.unpack("<i", self._recv(4))
+            bid = self._allocate(request)
             if bid == _ROLLBACK_ERROR:
                 raise RuntimeError("Hexagon session: allocation rollback unconfirmed, buffer quarantined, closing the session")
             if bid < 0:
@@ -2923,13 +3105,22 @@ class Session:
             self._allocations[bid] = allocation
             return DeviceBuffer(self, bid, nbytes, processes=allocation.processes, _allocation=allocation)
 
+    def _allocate(self, request: bytes) -> int:
+        """The id the agent gives a new buffer, or a negative status."""
+        self._sock.sendall(request)
+        return struct.unpack("<i", self._recv(4))[0]
+
     def _check_release(self) -> None:
         if self._recv(1)[0]:
             raise RuntimeError("Hexagon session: streamed release unconfirmed, buffer quarantined, closing the session")
 
+    @staticmethod
+    def _free_request(bid: int, streamed: bool) -> bytes:
+        return struct.pack("<Bi", _OP_FREE_STREAM if streamed else _OP_FREE, bid)
+
     def _free(self, bid: int, allocation: _BufferAllocation) -> None:
         with self._exchange():
-            self._sock.sendall(struct.pack("<Bi", _OP_FREE_STREAM if allocation.streamed else _OP_FREE, bid))
+            self._sock.sendall(self._free_request(bid, allocation.streamed))
             if allocation.streamed:
                 self._check_release()
             allocation.alive = False
@@ -2954,9 +3145,14 @@ class Session:
             self._status("a buffer read")
             return self._recv(n)
 
+    @staticmethod
+    def _load_request(bid: int, offset: int, nbytes: int, start: int) -> bytes:
+        """A load request up to its path: the path's length (uint32) and bytes follow."""
+        return struct.pack("<BiQQQ", _OP_LOAD, bid, offset, nbytes, start)
+
     def _load(self, bid: int, offset: int, nbytes: int, path: str, start: int) -> int:
         raw = path.encode()
-        wire = bytes([_OP_LOAD]) + struct.pack("<iQQQI", bid, offset, nbytes, start, len(raw)) + raw
+        wire = self._load_request(bid, offset, nbytes, start) + struct.pack("<I", len(raw)) + raw
         with self._exchange():
             self._sock.sendall(wire)
             (got,) = struct.unpack("<q", self._recv(8))
@@ -2996,7 +3192,8 @@ class Session:
             self._sock.sendall(wire)
             return sequence.receive(self, operations)
 
-    def _run(self, kernel: SessionKernel, given: list, process: int):
+    def _run_request(self, kernel: SessionKernel, given: list, process: int) -> _RunRequest:
+        """Check and encode one kernel call."""
         args, inputs, outputs = [], bytearray(), []
         # Inline read/write parameters occupy a common prefix in both wire
         # blocks. Their initial values and updates travel in the same RUN.
@@ -3034,8 +3231,12 @@ class Session:
         rank = {i: k for k, i in enumerate(kernel.out_idx)}
         outputs.sort(key=lambda output: rank.get(output[0], len(rank) + output[0]))
         head = struct.pack("<iiii", kernel.index, len(args) // 3, out_bytes, process)
-        # One write: adb relays each as a packet (see the agent's reply()).
         wire = b"".join([bytes([_OP_RUN]), head, struct.pack(f"<{len(args)}i", *args), struct.pack("<I", len(inputs)), inputs])
+        return _RunRequest(wire, out_bytes, outputs, writebacks)
+
+    def _run(self, kernel: SessionKernel, given: list, process: int):
+        wire, out_bytes, outputs, writebacks = self._run_request(kernel, given, process)
+        # One write: adb relays each as a packet (see the agent's reply()).
         with self._exchange():
             self._sock.sendall(wire)
             self._status(f"kernel {kernel.name}")
@@ -3071,6 +3272,8 @@ def device_worker_capacity(target="hexagon", *, serial: str | None = None, domai
     from .config import check_domain, device_serial, domain_id, hlos
 
     target = determine_target(target, return_object=True)
+    if _offline is not None:
+        return _offline.capacity(hexagon_arch(target))
     key = (hlos(), hexagon_arch(target), serial or device_serial(), domain_id() if domain is None else check_domain(domain))
     if key not in _WORKER_CAPACITIES:
         with Session([], target=target, serial=serial, domain=domain) as probe:

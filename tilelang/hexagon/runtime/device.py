@@ -123,6 +123,16 @@ _DEFAULT_ADSP_DIRS = (
     "/vendor/dsp",
     "/dsp",
 )
+# By HLOS: the system directories, and the variables that name the search path.
+# A package's client (client.py) sets the same ones in its own process.
+DSP_LIBRARY_DIRS = {
+    "android": _DEFAULT_ADSP_DIRS,
+    "linux": ("/vendor/dsp/cdsp", "/vendor/dsp/cdsp1", "/usr/share/fastrpc", "/usr/lib/rfsa/adsp", *_DEFAULT_ADSP_DIRS),
+}
+DSP_LIBRARY_VARIABLES = {
+    "android": ("ADSP_LIBRARY_PATH",),
+    "linux": ("ADSP_LIBRARY_PATH", "CDSP_LIBRARY_PATH", "CDSP1_LIBRARY_PATH"),
+}
 
 
 @dataclass
@@ -258,7 +268,7 @@ class AdbConnection(HexagonConnection):
 
     def _host_command(self, exe_remote_path, args, adsp_library_path=None):
         exe_dir = os.path.dirname(exe_remote_path)
-        adsp_dirs = [self.workdir, exe_dir, *_DEFAULT_ADSP_DIRS]
+        adsp_dirs = [self.workdir, exe_dir, *DSP_LIBRARY_DIRS["android"]]
         configured = self._transport_env.get("TILELANG_HEXAGON_DSP_LIBRARY_PATH")
         if configured is not None:
             adsp_dirs = [self.workdir, exe_dir, *filter(None, configured.split(";"))]

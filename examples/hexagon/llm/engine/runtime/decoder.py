@@ -142,6 +142,7 @@ class Decoder:
         elif self.fp16:
             self.session, self.stages, self.row_major_embedding, bufs = stages.open_fp16(*args, placement.rows, placement.processes)
             self.embedding = bufs["embed" if self.row_major_embedding else "head"]
+            self.prefill_first = len(self.stages)
         else:
             self.session, placement, bufs = lfm_q4.open_q4(*args, placement, stream=stream_q4)
             if stream_q4:
@@ -153,7 +154,7 @@ class Decoder:
                 self.profile_shape = bufs["profile_shape"]
 
         self.tokens, self.logits, self.scores, self.sampling = (bufs[k] for k in ("tokens", "logits", "scores", "sampling"))
-        if self.staged:
+        if "stops" in bufs:
             self.stops = bufs["stops"]
         self.tensor_parallel, self.profile_decode = placement.tensor_parallel, placement.profile_decode
         self.w8a8, self.prefill_workers, self.profile_prefill = placement.w8a8, placement.workers, placement.profile_prefill
@@ -176,8 +177,34 @@ class Decoder:
     def _pipeline(self, first: int, args: list, steps: int) -> None:
         self.seconds = stages.run_pipeline(self.session, self.stages, first, args, steps, self.CALL_STEPS)
 
+    # The arguments and calls that export.py exports, with parameters
+    # in place of the numbers.
+    def _staged_decode_args(self, pos0, n_forced) -> list:
+        return [[*st.decode, pos0, n_forced] for st in self.stages]
+
+    def _staged_prefill_args(self, pos0, n) -> list:
+        return [[*st.prefill, pos0, n] for st in self.stages]
+
+    def _q4_prefill_call(self, pos0, n) -> None:
+        self.session.kernels[1](*self._prefill_args, pos0, n)
+
+    def _control_stage(self) -> tuple:
+        """The process and the stage index of a token stream's control stage."""
+        # Both ranks of a gang are one stage.
+        return self.stops.processes[0], len(self.stages) // (1 if self.stages[0].control is None else 2)
+
+    def _staged_stream_call(self, pos0, n_forced, n_new, steps, on_event=None):
+        """The staged decode with the control stage, which emits each prediction."""
+        calls = stages.members(self.session, self.stages, 0, self._staged_decode_args(pos0, n_forced), 0)
+        control = self.stages[0].control
+        if control is not None:  # the gangs, then one member on the last one's rank zero
+            calls = stages.gangs(calls)
+        process, _ = self._control_stage()
+        calls.append((self.session.kernels[-1], process, [self.tokens, self.stops, self.session.STEP, n_forced, n_new]))
+        return self.session.pipeline(calls, steps, control=control, dynamic=True, on_event=on_event)
+
     def _staged_decode_steps(self, pos0: int, n: int, n_forced: int) -> None:
-        self._pipeline(0, [[*st.decode, pos0, n_forced] for st in self.stages], n)
+        self._pipeline(0, self._staged_decode_args(pos0, n_forced), n)
 
     def last_run_seconds(self) -> float:
         """How long the last run or prefill took on the DSP: its FastRPC
@@ -349,7 +376,7 @@ class Decoder:
                     # The kernel's batch for n rows.
                     R = 512 if n < 1024 else 1024
                 batches = -(-n // R)
-                self._pipeline(self.prefill_first, [[*st.prefill, pos0, n] for st in self.stages], batches)
+                self._pipeline(self.prefill_first, self._staged_prefill_args(pos0, n), batches)
                 if self.qwen3:
                     self.batch_x = self._batch_slots[(batches - 1) % len(self._batch_slots)]
             else:
@@ -369,7 +396,7 @@ class Decoder:
             batched = n if fits else (chunks - 1) * R
             if batched:
                 self.tokens.write(ids[:batched])
-                self._pipeline(len(self.stages), [[*st.prefill, pos0, batched] for st in self.stages], -(-batched // R))
+                self._pipeline(self.prefill_first, self._staged_prefill_args(pos0, batched), -(-batched // R))
             if batched < n:
                 seconds = self.seconds if batched else 0.0
                 # Match the prefill embedding's token clamp. Forced decode also
@@ -379,7 +406,7 @@ class Decoder:
                 self.seconds += seconds
         else:
             self.tokens.write(ids)
-            self.session.kernels[1](*self._prefill_args, pos0, n)
+            self._q4_prefill_call(pos0, n)
             self.seconds = self.session.last_run_seconds()
 
     def decode_profile(self, n):
@@ -474,15 +501,7 @@ class Decoder:
 
         n_new = steps - n_forced + 1
         self.stops.write(torch.tensor(list(stops) + [-1] * (MAX_STOPS - len(stops)), dtype=torch.int32))
-        args = [[*st.decode, pos0, n_forced] for st in self.stages]
-        calls = stages.members(self.session, self.stages, 0, args, 0)
-        control = self.stages[0].control
-        if control is not None:  # the gangs, then one member on the last one's rank zero
-            calls = stages.gangs(calls)
-        process = self.stops.processes[0]
-        stage = len(calls)
-        calls.append((self.session.kernels[-1], process, [self.tokens, self.stops, self.session.STEP, n_forced, n_new]))
-
+        process, stage = self._control_stage()
         ids = []
 
         def emit(event):
@@ -492,7 +511,7 @@ class Decoder:
             ids.append(event.value)
             return on_token(event.value)
 
-        result = self.session.pipeline(calls, steps, control=control, dynamic=True, on_event=emit)
+        result = self._staged_stream_call(pos0, n_forced, n_new, steps, emit)
         if result != PipelineResult(n_forced - 1 + len(ids), stopped=True):
             raise RuntimeError(f"inconsistent decode result {result} for {len(ids)} predictions")
         return ids, result.steps

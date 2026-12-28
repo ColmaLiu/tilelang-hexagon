@@ -19,10 +19,12 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -41,6 +43,7 @@ class FastRPCArtifacts:
     dsp_skel: str  # lib<name>_skel.so for the cDSP
     host_exe: str = ""  # a Linux BSP's one-shot host driver
     agent_exe: str = ""  # a session's HLOS agent
+    client_exe: str = ""  # a package's program, with its own agent
 
 
 def _run(argv: list[str], cwd: str, env: dict[str, str], verbose: bool) -> None:
@@ -83,8 +86,11 @@ _RUNTIME_ONLY = {
 }
 
 
-def _cache_entry(project_dir: str, name: str, sdk: HexagonSDK, dsp_arch: str, hlos: str) -> str | None:
-    """The build cache directory of this project, or None when caching is off."""
+def _cache_entry(
+    project_dir: str, name: str, sdk: HexagonSDK, dsp_arch: str, hlos: str, sources: Sequence[str] | None = None
+) -> str | None:
+    """The build cache directory of this project, or None when caching is off.
+    Its key covers ``sources``, by default the device templates."""
     from tilelang.env import TILELANG_TEMPLATE_PATH, env
 
     if not env.is_cache_enabled() or not TILELANG_TEMPLATE_PATH:
@@ -101,9 +107,12 @@ def _cache_entry(project_dir: str, name: str, sdk: HexagonSDK, dsp_arch: str, hl
         path = os.path.join(project_dir, fn)
         if os.path.isfile(path):
             add(fn, path)
+    for path in sources or ():
+        add(path, path)
     templates = os.path.join(TILELANG_TEMPLATE_PATH, "tl_templates", "hexagon")
-    for root, dirs, files in os.walk(templates):
-        dirs.sort()
+    for root, dirs, files in os.walk(templates) if sources is None else ():
+        # The package client (client.py) is no part of a skel or its agent.
+        dirs[:] = sorted(d for d in dirs if d != "host" or root != templates)
         for fn in sorted(files):
             path = os.path.join(root, fn)
             add(os.path.relpath(path, templates), path)
@@ -157,20 +166,47 @@ def _store_cached(entry: str, artifacts: FastRPCArtifacts) -> FastRPCArtifacts:
     return _load_cached(entry) or artifacts
 
 
-def _external_headers(project_dir: str, name: str, sdk: HexagonSDK, artifacts: FastRPCArtifacts) -> list[str] | None:
-    """Recover the DSP compiler's include dependencies from the SDK's Ninja build."""
-    from tilelang.env import TILELANG_TEMPLATE_PATH
+def _build_tree(project: Path, product: str) -> Path | None:
+    return next((p for p in Path(product).resolve().parents if p.parent == project), None)
 
-    project = Path(project_dir).resolve()
-    tree = next((p for p in Path(artifacts.dsp_skel).resolve().parents if p.parent == project), None)
+
+def _ninja_inputs(tree: Path | None, sdk: HexagonSDK) -> set[Path] | None:
+    """Every file the compilers read, from the SDK's Ninja build in ``tree``."""
     if tree is None or not (tree / ".ninja_deps").is_file():
         return None
     result = subprocess.run([sdk.ninja, "-C", str(tree), "-t", "deps"], capture_output=True, text=True)
     if result.returncode:
         return None
     # Ninja prints paths one per indented line, including paths containing spaces.
-    inputs = {Path(os.path.abspath(tree / line[4:])) for line in result.stdout.splitlines() if line.startswith("    ")}
-    if project / f"{name}_dsp.cc" not in inputs:
+    return {Path(os.path.abspath(tree / line[4:])) for line in result.stdout.splitlines() if line.startswith("    ")}
+
+
+def _client_headers(project_dir: str, sdk: HexagonSDK, product: str) -> list[str] | None:
+    """The files a package's program was compiled from, outside its project and
+    the toolchain, or None when they are not known."""
+    project = Path(project_dir).resolve()
+    tree = _build_tree(project, product)
+    inputs = _ninja_inputs(tree, sdk)
+    if inputs is None and tree is not None and (rules := list(tree.glob("*.d"))):
+        # linux_build.build_linux_client. A make rule per object, spaces escaped.
+        words = (re.split(r"(?<!\\)\s+", rule.read_text().replace("\\\n", " ").split(": ", 1)[1].strip()) for rule in rules)
+        inputs = {Path(os.path.abspath(project / word.replace("\\ ", " "))) for rule in words for word in rule}
+    if inputs is None:
+        return None
+    known_roots = [Path(root).resolve() for root in (tree, sdk.sdk_root, sdk.ndk_root, "/usr") if root]
+    return sorted(
+        str(path) for path in inputs if path.parent != project and not any(path.resolve().is_relative_to(root) for root in known_roots)
+    )
+
+
+def _external_headers(project_dir: str, name: str, sdk: HexagonSDK, artifacts: FastRPCArtifacts) -> list[str] | None:
+    """Recover the DSP compiler's include dependencies from the SDK's Ninja build."""
+    from tilelang.env import TILELANG_TEMPLATE_PATH
+
+    project = Path(project_dir).resolve()
+    tree = _build_tree(project, artifacts.dsp_skel)
+    inputs = _ninja_inputs(tree, sdk)
+    if inputs is None or project / f"{name}_dsp.cc" not in inputs:
         return None
     # The base key covers top-level project files, templates and the SDK.
     # QAIC generates the headers in the build tree from the project's IDL.
@@ -235,9 +271,42 @@ def build_cmake_fastrpc(
     sdk = (sdk or HexagonSDK()).validate()
     dsp_arch = dsp_arch or sdk.dsp_arch
     hlos = config.hlos()
-    entry = _cache_entry(project_dir, name, sdk, dsp_arch, hlos)
+    return _cached_build(
+        _cache_entry(project_dir, name, sdk, dsp_arch, hlos),
+        project_dir,
+        lambda: _build(project_dir, name, sdk, dsp_arch, hlos, verbose),
+        lambda artifacts: _external_headers(project_dir, name, sdk, artifacts),
+        verbose,
+    )
+
+
+def build_cached_executable(
+    project_dir: str, name: str, sources: Sequence[str], build: Callable[[], str], sdk: HexagonSDK, hlos: str, verbose: bool = False
+) -> str:
+    """The program ``name`` that ``build()`` makes from the project and
+    ``sources``, or the cached one of the same inputs. ``build()`` leaves the
+    headers its compilers read to :func:`_client_headers`."""
+    artifacts = _cached_build(
+        _cache_entry(project_dir, name, sdk, "", hlos, sources),
+        project_dir,
+        lambda: FastRPCArtifacts(dsp_skel="", client_exe=build()),
+        lambda artifacts: _client_headers(project_dir, sdk, artifacts.client_exe),
+        verbose,
+    )
+    return artifacts.client_exe
+
+
+def _cached_build(
+    entry: str | None,
+    project_dir: str,
+    build: Callable[[], FastRPCArtifacts],
+    dependencies: Callable[[FastRPCArtifacts], list[str] | None],
+    verbose: bool,
+) -> FastRPCArtifacts:
+    """``build()``, or the products stored for the same entry and the same
+    contents of the headers that ``dependencies()`` found."""
     if not entry:
-        return _build(project_dir, name, sdk, dsp_arch, hlos, verbose)
+        return build()
     manifest = Path(entry, "headers.json")
     cached = None
     try:
@@ -251,9 +320,9 @@ def build_cmake_fastrpc(
             print(f"[hexagon-build] cached: {variant}")
         return cached
     started = time.time_ns()
-    artifacts = _build(project_dir, name, sdk, dsp_arch, hlos, verbose)
+    artifacts = build()
     try:
-        headers = _external_headers(project_dir, name, sdk, artifacts)
+        headers = dependencies(artifacts)
         if headers is not None and (variant := _header_variant(entry, project_dir, headers, started)):
             cached = _store_cached(variant, artifacts)
             # Publish the include list only after its immutable artifacts are available.
