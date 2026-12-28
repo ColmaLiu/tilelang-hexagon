@@ -200,6 +200,11 @@ package has common building blocks and separate LFM and Qwen3 kernels.
 | `T.copy(crouton_shared, matrix)` | one `tl_crouton_copy`: unpack a Crouton region into a strided matrix | `copy.cc`, `crouton.h` |
 | `T.gemm(A,B,C)` on HMX | one `tl_hexagon_hmx_gemm` call over the Crouton operands | `gemm_hmx.py`, `hmx_gemm.h` |
 
+Unsigned right shifts zero-fill each lane. For a constant shift by one on
+whole vectors of bytes, halfwords or words, `vec_type` uses the HVX logical
+shift directly. Hexagon Clang 19 can otherwise combine a wrapping addition
+and shift into a signed average, changing values with the high bit set.
+
 Reading generated C for a tiled matmul now shows the grid loops, one
 `tl_crouton_copy` per matrix at the DDR/Crouton boundary, Crouton VTCM offsets,
 and one `tl_hexagon_hmx_gemm` call per `T.gemm`.
@@ -240,9 +245,9 @@ barrier and does not release resources or drain DMA. See the
   operand. A `T.copy` between any region of a Crouton buffer and a strided fp16 or
   fp32 matrix lowers to one `tl_crouton_copy`, which converts on the way. Row pairs
   of a row-contiguous matrix move as whole registers (masked at the region's
-  edges); packing a column-contiguous fp16 matrix (a transposed operand in
-  row-major storage) goes through a 32x32 word transpose in registers; other
-  strides go element by element. DMA remains a
+  edges). Packing a column-contiguous fp16 or fp32 matrix uses a 32x32 word
+  transpose for 64 rows at a time or just the live row pairs of one tile.
+  Unpaired rows and other strides go element by element. DMA remains a
   separate row-major staging operation: the DMA descriptor can move
   contiguous/row-strided rectangles but cannot express the Crouton permutation.
 
@@ -265,6 +270,72 @@ barrier and does not release resources or drain DMA. See the
   compiler workaround enabled; v75 has simulator coverage, not device
   qualification.
 
+- **Scalar loops.** When a serial loop ends by storing an independent
+  FP32 sigmoid or exponential to a private contiguous array,
+  `BatchScalarActivations` can save the inputs there and evaluate 32
+  lanes at once. It leaves a scalar tail and preserves loop-carried
+  dependencies. A scalar sine or cosine of invariant loads can move
+  before a nonempty loop if the loop writes no overlapping buffer.
+  `SpecializeScalarBounds` checks up to two invariant bounds once
+  before a small pair of nested loops. If either fails, the original
+  loop still guards every read and write.
+- **Interleaved fields.** For FP16 and FP32, a fixed zero-based serial or
+  unrolled loop can read fields with a stride of 2, 3 or 4 and write
+  contiguous arrays, or write all fields of an interleaved destination
+  in order. For example, `y[2*i] = x[2*i+1]` and `y[2*i+1] = x[2*i]`
+  exchange each pair. On 128-byte HVX, `InterleavedGroups` lowers these
+  loops to register loads, lane permutations and stores. Only the live
+  prefix of the last register is written. A loop needs at least eight
+  iterations. Sources and destinations must be independent. Aliasing,
+  indirect addressing, conditional stores and incomplete destination
+  groups keep their previous lowering.
+  A loop that packs two, three or four contiguous int32 or uint32
+  sources directly into an interleaved destination can use the same
+  register permutations. The shuffle preserves every bit. Arithmetic
+  on the words and strided word sources keep their original loops.
+
+- **Widening products.** In a 128-lane map, cast byte loads and a
+  broadcast byte coefficient to the result type before multiplying.
+  For example, write `T.Cast("int32", x[i]) * T.Cast("int32", w[0])`
+  for a term in a sum. After vectorization, `WideningProducts` keeps
+  up to eight such terms and an optional initial value in even and odd
+  lanes until the final shuffle. Signed and unsigned bytes can mix.
+  Halfword sums wrap at 16 bits. Word sums accumulate directly in 32
+  bits. Wider coefficients need a provable byte range. Without a seed,
+  a uint16 sum starting with an unsigned byte product can use a plain
+  widening multiply. For uint16 lanes, `(x >> 1) + (x & 1)` rounds a
+  half up without wrapping at 65535. It uses a rounded average with zero.
+  If two FP16 windows each repeat a value for the same 8, 16, 32 or 64
+  consecutive lanes of a 64- or 128-lane map, the product can be
+  computed on the short windows and then expanded with one lookup.
+  Each window whose starting offset is a multiple of its length needs
+  just one register load and a rotation. Other windows keep a check
+  for crossing a register boundary. Two aligned windows starting in
+  the same lane with a common scalar multiplier can share the scale
+  across a register before rotating and repeating the products.
+  For 64 or 128 lanes of `T.Cast("float32", a[i]) * T.Cast("float32", b[i])`
+  with half inputs, v73/v75 can accumulate directly into a float sum.
+  A finite half product is exactly representable in float. On v79 the
+  product must first become IEEE float, before reordering the lanes or
+  spilling them. A shuffle of QFloat values can lose the extended
+  state, even for zero products.
+  A private FP32 sum updated in complete 64-lane groups can stay in the
+  widening multiply's even and odd registers across iterations. Constant
+  fills and copies between private arrays preserve the order. The first
+  load of a nonuniform seed splits its lanes and readers outside the
+  group interleave them again. Scalar writes, masked updates, unaligned
+  groups and pointers passed to other operations keep the usual order.
+- **Mixed precision in a 32-lane map.** An FP16 temporary between FP32
+  operations fills only half an HVX register. On v79, Hexagon Clang 19 can
+  fold a widening cast into a following multiply and select the unused
+  half of the shuffled product. A map such as
+  `T.exp(T.Cast("float32", T.Cast("float16", x)) * T.float32(0.125))`
+  can then produce a constant across distinct lanes. The `vec_type`
+  conversion in `common.h` places the 32 live halfwords in even lanes
+  and widens them before the multiply. Full-register casts keep their
+  existing lowering. When a map applies vector math to the FP16
+  temporary directly, the math wrapper pads it to a full register and
+  returns only its 32 live lanes on both targets.
 - **Crouton conversions and arithmetic.** On v73/v75, unscaled half-to-float
   copies, reduction inputs, and unscaled float epilogues use exact widening.
   Scoped native IEEE conversion helpers also pack float-to-half activations
@@ -390,7 +461,12 @@ barrier and does not release resources or drain DMA. See the
 - **The worker pool follows the reported HW/HVX capacity.** Its workers run
   pack/unpack/softmax/copies in parallel within the cached limit described above;
   the one HMX MAC is serialized by a
-  `memw_locked` spinlock around the accumulator sequence. Each HMX-using pool thread
+  `memw_locked` spinlock around the accumulator sequence. Workers normally take
+  turns per output tile to overlap vector epilogues. A direct FP16 `T.gemm`
+  overwriting Crouton tiles can hold the lock once per call, since there is
+  no vector epilogue. This applies to static whole tiles with at least 512
+  output columns, 32 to 64 output tiles and at most 2²⁴ multiply-adds.
+  Run-time row counts retain the per-tile lock. Each HMX-using pool thread
   enables HMX via `HAP_compute_res_hmx_lock2(SHARED)` around its tile programs.
   This is **keyed on thread id** so the execution thread, already enabled by the
   active resource scope, does not double-enable. The pool is
@@ -505,6 +581,13 @@ retrieve from the cache.
   to that unit. Public symbols follow C++ linkage, and the kernels share
   the Session's DSP resources. `Session.of_lowered` accepts the same option
   with sources from `lower_kernels`.
+- **FastRPC latency.** Pass `rpc_pm_qos=True` to `Session` or
+  `Session.of_lowered` to request a 100 µs CPU wake-up latency target
+  on each handle. The agent releases these requests at shutdown. This
+  can reduce delays returning from a DSP call by limiting CPU sleep
+  states. It can increase power consumption. It does not poll the CPU
+  or guarantee a return time. The default leaves the driver policy
+  untouched. An unavailable or rejected request fails Session startup.
 
 #### Domains and process indices
 
@@ -883,6 +966,66 @@ Allow headroom for resident mappings, other Sessions and
 fragmentation in the same context bank. These checks cannot guarantee
 a driver mapping will succeed. On this BSP releasing 512 MiB took about
 41 ms, so the cost of recycling can dominate a streamed pipeline.
+
+#### Batches of static pipelines
+
+Use `s.pipeline_batch(items, call_limit_ms=40)` to submit several short
+resident pipelines in one request. The agent validates all items first,
+executes them in order and joins every participant before starting the
+next item. For example, on a Session with `domains=[3, 4]` and kernels
+taking resident buffers, two branches can have different lengths.
+
+```python
+first, second, other, combine = s.kernels[:4]
+left = [(first, 0, [x, tmp]), (second, 0, [tmp, a])]
+right = [(other, 1, [y, b])]
+result = s.pipeline_batch(
+    [
+        s.Independent(left, right),
+        s.Publish(b),
+        [(combine, 0, [a, b, out])],
+    ],
+    call_limit_ms=40,
+)
+print(result.item_ns, result.board_wall_ns)
+```
+
+Each ordinary item is a list of stages for one pipeline step. It keeps
+strict turns and supports gang stages. For gangs the batch uses a single
+control buffer sized for the largest gang schedule. Supply a dedicated
+`control=` buffer to reuse it across batches. The agent resets it before
+each such item. A single-process Session can submit ordinary items too.
+
+`Independent` takes two nonempty lists of triples. Each list runs on one
+process, and the processes must be on different cDSPs. Each gets one
+FastRPC on its persistent caller. There are **no turns between the lists**.
+Never put a cross-list dependency or a gang barrier in these kernels.
+Concurrent writes must own disjoint cache lines. A join alone does not
+publish cached data. `Publish` writes back the resident view across all
+mappings, then invalidates those lines on all processes before proceeding.
+This includes any cache lines partly covered by the view. Follow the usual
+DMA-only rules for uncached handoffs.
+
+A batch has at most 256 items and 4 MiB of encoded payload. Each local
+schedule retains the pipeline's 1 MiB limit. Use resident buffers and
+direct scalars. `s.STEP` has the value zero before its optional offset.
+Use `pipeline` for streamed mappings, rings, guards and dynamic events.
+
+`PipelineBatchResult.item_ns` contains one ARM monotonic interval per
+item, including setup and join. `board_wall_ns` spans the start of the
+first item to the end of the last, including cache work and dispatch gaps.
+Both exclude transport, request validation and the reply.
+
+Choose a positive integer `call_limit_ms` for each complete item. The
+agent watches each pipeline launch and checks elapsed time after each
+item, including cache operations. This does not preempt a running kernel
+or driver. Split work to fit the device budget in advance. On failure the
+agent skips all later items. It drains the peer even if the other list
+failed. A kernel error with a complete reply leaves the Session usable,
+but both sides may already have written data. There is no rollback or
+automatic replay. On a deadline, RPC failure, cache failure or lost reply,
+the Session is retired. The same cleanup rule as for ordinary pipelines
+applies to a stuck caller.
 
 #### Resident sequences
 

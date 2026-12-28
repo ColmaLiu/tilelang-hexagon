@@ -70,7 +70,6 @@ tl_hvx_add_sf_ieee(HVX_Vector a, HVX_Vector b) {
 }
 #endif
 
-#if __HVX_ARCH__ < 79
 typedef uint32_t tl_hvx_u32 __attribute__((ext_vector_type(32)));
 TL_DEVICE tl_hvx_u32 tl_hvx_as_u32(HVX_Vector v) {
   tl_hvx_u32 r;
@@ -82,6 +81,7 @@ TL_DEVICE HVX_Vector tl_hvx_as_vector(tl_hvx_u32 v) {
   __builtin_memcpy(&r, &v, 128);
   return r;
 }
+#if __HVX_ARCH__ < 79
 TL_DEVICE tl_hvx_u32 tl_hvx_widen_half_bits(tl_hvx_u32 h) {
   tl_hvx_u32 sign = (h & 0x8000u) << 16;
   tl_hvx_u32 mag = h & 0x7fffu;
@@ -94,6 +94,7 @@ TL_DEVICE tl_hvx_u32 tl_hvx_widen_half_bits(tl_hvx_u32 h) {
   out = mag >= 0x7c00u ? ((m << 13) | 0x7f800000u) : out;
   return out | sign;
 }
+#endif
 TL_DEVICE tl_hvx_u32 tl_hvx_narrow_float_bits(tl_hvx_u32 bits) {
   tl_hvx_u32 sign = (bits >> 16) & 0x8000u;
   tl_hvx_u32 mag = bits & 0x7fffffffu;
@@ -111,6 +112,7 @@ TL_DEVICE tl_hvx_u32 tl_hvx_narrow_float_bits(tl_hvx_u32 bits) {
   return out | sign;
 }
 
+#if __HVX_ARCH__ < 79
 // Generic vector casts keep their lanes in logical order. The HVX conversion
 // entry points below instead return even/odd lanes for Crouton and math users.
 template <typename To, typename From>
@@ -173,20 +175,25 @@ TL_DEVICE void tl_hvx_convert_vector(void *dst, const void *src) {
 }
 #endif
 
+#if __HVX_ARCH__ == 79
+// QFloat extended state cannot be spilled or shuffled. Keep the pair
+// inside one asm block until both halves hold ordinary IEEE values.
+TL_DEVICE HVX_VectorPair tl_hvx_multiply_hf_to_sf(HVX_Vector x, HVX_Vector y) {
+  HVX_Vector even, odd;
+  asm("v31:30.qf32 = vmpy(%2.hf, %3.hf)\n\t"
+      "{ %0.sf = v30.qf32; %1.sf = v31.qf32 }"
+      : "=v"(even), "=v"(odd)
+      : "v"(x), "v"(y)
+      : "v30", "v31");
+  return Q6_W_vcombine_VV(odd, even);
+}
+#endif
+
 TL_DEVICE HVX_VectorPair tl_hvx_convert_hf_to_sf(HVX_Vector h) {
 #if __HVX_ARCH__ == 73 || __HVX_ARCH__ == 75
   return tl_hvx_widen_half_ieee(h);
 #elif __HVX_ARCH__ == 79
-  // Keep Qfloat extended state inside the conversion: plain spills lose it.
-  // This is the SDK's hf-to-sf sequence, with only IEEE outputs visible to RA.
-  HVX_Vector even, odd;
-  const HVX_Vector one = Q6_Vh_vsplat_R(0x3c00);
-  asm("v31:30.qf32 = vmpy(%2.hf, %3.hf)\n\t"
-      "{ %0.sf = v30.qf32; %1.sf = v31.qf32 }"
-      : "=v"(even), "=v"(odd)
-      : "v"(h), "v"(one)
-      : "v30", "v31");
-  return Q6_W_vcombine_VV(odd, even);
+  return tl_hvx_multiply_hf_to_sf(h, Q6_Vh_vsplat_R(0x3c00));
 #elif __HVX_ARCH__ > 79
   return Q6_Wsf_vcvt_Vhf(h);
 #else
