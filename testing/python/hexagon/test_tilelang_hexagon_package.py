@@ -663,6 +663,7 @@ def test_setup_records_calls_in_order_and_stores_equal_writes_once(fake_build, t
         "streamed_budget": 512 << 20,
         "iova_budget": 3 << 30,
         "recycle_iova": False,
+        "rpc_pm_qos": False,
     }
     assert (tmp_path / "out" / p.manifest["skel"]).read_bytes() == b"skel" and p.manifest["skel"] == f"lib{p.manifest['iface']}_skel.so"
 

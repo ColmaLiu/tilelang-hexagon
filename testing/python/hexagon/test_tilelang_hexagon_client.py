@@ -99,6 +99,7 @@ def host(request, native_agent, tmp_path_factory):
             dsp_arch="v79",
             processes=len(domains),
             domains=list(domains),
+            rpc_pm_qos=len(domains) == 2,
             files={"weights": FileSpec(str(bundle), 200)},
             worker_capacity=1,
         )
@@ -234,6 +235,23 @@ def test_failed_join_keeps_the_process_alive(host):
         _run(program, "failed_join", host.package, TL_TEST_FAIL_JOIN="1")
 
 
+def test_embedded_pm_qos(host, tmp_path):
+    path, manifest, write = _copy(host, tmp_path)
+    enabled = len(host.domains) == 2
+    assert manifest["target"]["rpc_pm_qos"] is enabled
+
+    def votes(status=0, **env):
+        log = _run(_tool(host), path, "--run", "stats", status=status, TL_TEST_TRACE="1", **env).stderr
+        return [line for line in log.splitlines() if line.startswith("vote ")]
+
+    assert votes() == (["vote 0 1", "vote 1 1", "vote 0 0", "vote 1 0"] if enabled else [])
+    if enabled:
+        assert votes(1, TL_TEST_FAIL_VOTE="1") == ["vote 0 1", "vote 1 1", "vote 0 0"]
+    del manifest["target"]["rpc_pm_qos"]
+    write()
+    assert votes() == []
+
+
 def test_the_tool_reports_errors(host, tmp_path):
     tool = _tool(host)
     assert "usage" in _run(tool, status=2).stderr
@@ -289,6 +307,7 @@ MANIFEST_ERRORS = [
     (["target", "workers"], [1, 1, 1], "target.workers"),
     (["target", "workers", 0], 64, "needs 64 DSP workers on process 0, this device has 1"),
     (["target", "recycle_iova"], 1, "recycle_iova"),
+    (["target", "rpc_pm_qos"], 1, "rpc_pm_qos"),
     (["skel"], "../skel", "does not name"),
     (["skel"], "missing.so", "missing.so"),
     (["data"], [], "does not name"),

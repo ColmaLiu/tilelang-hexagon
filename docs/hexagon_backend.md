@@ -1109,6 +1109,9 @@ wire = load_package("model.package").programs["decode"].encode(first=0, steps=16
   encoder's bytes for extreme and random values and fails on a difference.
 - **Worker capacity.** Queries answer `worker_capacity=`, by default 6 on v79
   and 4 on v73. The package records it as each process's requirement.
+- **Power.** A session exported with `rpc_pm_qos=True` requests the same
+  latency vote on every process at open and releases it at close. A refused
+  vote fails the open.
 - **Existing code.** Inside `with package.offline(worker_capacity=..., files=...)`,
   `Session(...)` and `Session.of_lowered(...)` open an `OfflineSession`, and
   `device_worker_capacity` answers without a device.

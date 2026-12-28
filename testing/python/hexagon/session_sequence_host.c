@@ -188,6 +188,16 @@ int seq_test_open(const char *uri, remote_handle64 *h) {
   *h = (remote_handle64)opened++;
   return 0;
 }
+#ifdef TL_AGENT_EMBEDDED
+int remote_handle64_control(remote_handle64 h, uint32_t what, void *arg,
+                            uint32_t size) {
+  struct remote_rpc_control_latency *vote = arg;
+  assert(what == DSPRPC_CONTROL_LATENCY && size == sizeof(*vote));
+  assert(vote->latency == (vote->enable ? 100 : 0));
+  TRACE("vote %d %d\n", (int)h, (int)vote->enable);
+  return vote->enable && getenv("TL_TEST_FAIL_VOTE") && h == 1;
+}
+#endif
 int seq_test_close(remote_handle64 h) {
   TRACE("close %d\n", (int)h);
   assert(!lease && acquires == releases);

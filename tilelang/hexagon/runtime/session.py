@@ -1611,7 +1611,7 @@ static int g_embedded;  // 0 free, 1 open, 2 unusable
 // Opens the processes and serves requests on the connected fd until it closes
 // or a shutdown. Closes fd in every case. Returns main's status, or
 // {AGENT_IN_USE} while another session is open, {AGENT_UNUSABLE} after one that did not close cleanly.
-int tl_agent_serve(int fd, int processes, const char* domains) {{
+int tl_agent_serve(int fd, int processes, const char* domains, int pm_qos) {{
   int unused = 0;
   if (!__atomic_compare_exchange_n(&g_embedded, &unused, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {{
     close(fd);
@@ -1644,7 +1644,7 @@ int tl_agent_serve(int fd, int processes, const char* domains) {{
     __atomic_store_n(&g_embedded, 0, __ATOMIC_RELEASE);
   }} else {{
     int voted;
-    int failed = open_session(&opened, &voted, 0);
+    int failed = open_session(&opened, &voted, pm_qos);
     if (failed) close(fd);  // before a slow teardown, the client is waiting
     else serve_connection(fd);
     // A failed open is not a failed release.

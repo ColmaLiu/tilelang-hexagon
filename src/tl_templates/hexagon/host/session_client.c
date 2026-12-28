@@ -21,7 +21,7 @@
 #include "tl_session_wire.h"
 
 // In the generated agent.
-int tl_agent_serve(int fd, int processes, const char *domains);
+int tl_agent_serve(int fd, int processes, const char *domains, int pm_qos);
 
 enum {
   MAX_PROCESSES = 2 * TL_WIRE_PROCESSES_PER_DOMAIN,
@@ -104,7 +104,7 @@ struct agent {
   pthread_mutex_t mutex;
   pthread_cond_t finished;
   int done, abandoned, status;
-  int fd, processes;
+  int fd, processes, pm_qos;
   char domains[128];
 };
 
@@ -682,6 +682,11 @@ static int read_target(tl_session *s, struct agent *agent) {
   // As the live launch names them: one domain, or one per process.
   if (!multiple)
     agent->domains[strcspn(agent->domains, ",")] = 0;
+  // Older packages have no vote.
+  if (tl_json_get(target, "rpc_pm_qos") &&
+      get_boolean(s, (struct place){"target", 0}, target, "rpc_pm_qos",
+                  &agent->pm_qos))
+    return TL_SESSION_FAILED;
   return get_boolean(s, (struct place){"target", 0}, target, "recycle_iova",
                      &s->recycle_iova);
 }
@@ -1296,7 +1301,8 @@ static struct agent *new_agent(void) {
 
 static void *run_agent(void *arg) {
   struct agent *agent = (struct agent *)arg;
-  int status = tl_agent_serve(agent->fd, agent->processes, agent->domains);
+  int status = tl_agent_serve(agent->fd, agent->processes, agent->domains,
+                              agent->pm_qos);
   pthread_mutex_lock(&agent->mutex);
   agent->status = status;
   agent->done = 1;

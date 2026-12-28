@@ -600,6 +600,7 @@ class OfflineSession(Session):
                 "streamed_budget": self.streamed_budget,
                 "iova_budget": self.iova_budget,
                 "recycle_iova": self._recycle_iova,
+                "rpc_pm_qos": self._rpc_pm_qos,
             },
             "data": [{"name": SETUP, "size": self._setup_bytes}, {"name": REQUESTS, "size": len(requests)}],
             "files": [{"name": name, "path": spec.device_path, "size": spec.nbytes} for name, spec in self._files.items()],
