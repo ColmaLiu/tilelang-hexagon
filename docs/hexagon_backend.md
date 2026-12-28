@@ -1169,6 +1169,9 @@ same kernels.
   the error names the step and both values. The agent runs on a thread of the
   process. `tl_session_open` sets the DSP library path variables with
   `setenv`, so call it before other threads read the environment.
+- **Input packing.** `tl_view_fill` lets a callback write directly into a
+  complete resident view on the calling thread. The pointer is valid only
+  until the callback returns. Finish any helper threads' writes by then.
 - **Errors.** `TL_SESSION_FAILED` and `TL_SESSION_INVALID` leave the session
   usable. `TL_SESSION_BROKEN` means that the DSP state is unknown, as when a
   live Session closes itself. Later calls then return it at once, and only

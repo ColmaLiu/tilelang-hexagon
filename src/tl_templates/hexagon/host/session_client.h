@@ -132,6 +132,14 @@ int tl_session_last_run_ns(tl_session *session, int64_t *ns);
 
 // ---- views and the manifest ------------------------------------------------
 
+// Fill an entire nonempty resident view directly, after the same cache
+// synchronization as a write. The size must match the exported view.
+// The writer runs on the calling thread and must finish all writes and
+// relinquish the address before returning. It must not read the old bytes.
+typedef void (*tl_fill_fn)(void *destination, size_t bytes, void *user);
+int tl_view_fill(tl_session *session, const char *view, size_t bytes,
+                 tl_fill_fn write, void *user);
+
 int tl_view_write(tl_session *session, const char *view, size_t offset,
                   const void *data, size_t bytes);
 int tl_view_read(tl_session *session, const char *view, size_t offset,

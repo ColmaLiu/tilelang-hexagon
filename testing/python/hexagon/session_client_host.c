@@ -282,8 +282,27 @@ static void expect(tl_session *s, int got, int status, const char *text) {
   exit(1);
 }
 
+static void fill(void *dest, size_t size, void *user) {
+  tl_session *s = user;
+  assert(size == 256);
+  assert(tl_session_close(s, error, sizeof(error)) == TL_SESSION_BUSY);
+  memset(dest, 7, size);
+}
+
 static void uses(void) {
   tl_session *s = open_package();
+  assert(tl_view_fill(s, "a", 256, NULL, s) == TL_SESSION_INVALID);
+  assert(tl_view_fill(s, "a", 255, fill, s) == TL_SESSION_INVALID);
+  assert(tl_view_fill(s, "c", 256, fill, s) == TL_SESSION_INVALID);
+  assert(tl_view_fill(s, "unknown", 256, fill, s) == TL_SESSION_INVALID);
+  uint8_t saved[256], observed[256];
+  assert(!tl_view_read(s, "a", 0, saved, sizeof(saved)));
+  assert(!tl_view_fill(s, "a", sizeof(observed), fill, s));
+  assert(!tl_view_read(s, "a", 0, observed, sizeof(observed)));
+  for (size_t i = 0; i < sizeof(observed); ++i)
+    assert(observed[i] == 7);
+  assert(!tl_view_write(s, "a", 0, saved, sizeof(saved)));
+
   tl_param x = tl_param_integer("x", 5), steps = tl_param_integer("steps", 3);
   int32_t word = 0;
   int64_t ns;

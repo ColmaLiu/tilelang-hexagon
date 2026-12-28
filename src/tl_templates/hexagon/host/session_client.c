@@ -1782,6 +1782,17 @@ int64_t tl_view_size(const tl_session *s, const char *name) {
   return view ? (int64_t)view->size : -1;
 }
 
+static int send_access(tl_session *s, uint8_t op, const struct view *view,
+                       size_t offset, size_t bytes) {
+  uint8_t request[21];
+  int32_t id = view->buffer;
+  uint64_t range[2] = {view->offset + offset, bytes};
+  request[0] = op;
+  memcpy(request + 1, &id, sizeof(id));
+  memcpy(request + 5, range, sizeof(range));
+  return send_all(s, request, sizeof(request));
+}
+
 // Send a read's or write's header. TL_SESSION_OK with nothing to send leaves
 // `op` zero.
 static int start_access(tl_session *s, uint8_t *op, const char *name,
@@ -1798,13 +1809,30 @@ static int start_access(tl_session *s, uint8_t *op, const char *name,
     *op = 0;
     return TL_SESSION_OK;
   }
-  uint8_t request[21];
-  int32_t id = view->buffer;
-  uint64_t range[2] = {view->offset + offset, bytes};
-  request[0] = *op;
-  memcpy(request + 1, &id, sizeof(id));
-  memcpy(request + 5, range, sizeof(range));
-  return send_all(s, request, sizeof(request));
+  return send_access(s, *op, view, offset, bytes);
+}
+
+int tl_view_fill(tl_session *s, const char *name, size_t bytes,
+                 tl_fill_fn write, void *user) {
+  int status = begin(s);
+  if (status)
+    return status;
+  const struct view *view = find_view(s, name);
+  if (!view || !write || !bytes || bytes != view->size ||
+      s->buffers[view->buffer].streamed)
+    return end(
+        s, fail(s, TL_SESSION_INVALID,
+                "fill needs a writer and a whole resident view of %zu bytes",
+                bytes));
+  void *dest;
+  status = send_access(s, TL_WIRE_OP_FILL, view, 0, bytes);
+  if (!status)
+    status = receive_status(s, NULL, "a fill of view", name);
+  if (!status)
+    status = receive(s, &dest, sizeof(dest));
+  if (!status)
+    write(dest, bytes, user);
+  return end(s, status);
 }
 
 int tl_view_write(tl_session *s, const char *view, size_t offset,
