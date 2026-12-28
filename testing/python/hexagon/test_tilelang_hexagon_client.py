@@ -109,6 +109,13 @@ def host(request, native_agent, tmp_path_factory):
         if len(domains) == 2:
             k = s.kernels[0]
             s.program("resident", lambda: s.pipeline([(k, 0, [buffers[0], 3]), (k, 1, [buffers[1], 4])], 1))
+        a, b, _ = buffers
+        s.pipeline_batch([s.Publish(a)], call_limit_ms=500)
+        left = [(s.kernels[0], 0, (a, 5))]
+        right = [(s.kernels[0], 1, (b, 7))]
+        first = s.Independent(left, right) if len(domains) == 2 else left
+        s.program("batch", lambda: s.pipeline_batch([first, s.Publish(a), [(s.kernels[0], len(domains) - 1, (a, 9))]], call_limit_ms=500))
+        s.program("late", lambda: s.pipeline_batch([[(s.kernels[0], 0, (a, -3))]], call_limit_ms=10))
         for name, buffer in zip("abc", buffers):
             s.view(name, buffer)
         s.write_package(root / "package", user={"model": "test"})
@@ -227,6 +234,29 @@ def test_calls_cancels_and_opens(host, case, sanitizer):
     prefix = ["setarch", "-R"] if sanitizer == "thread" else []
     result = _run(*prefix, program, case, host.package, TEST_FAIL_AT=str(len(host.domains) - 1))
     assert result.stdout.endswith("ok\n")
+
+
+def test_pipeline_batch(host, tmp_path):
+    tool = _tool(host)
+    out = tmp_path / "a"
+    log = _run(tool, host.package, "--run", "batch", "--read", f"a={out}", TL_TEST_BATCH="1")
+    assert "items=3 batch_ns=" in log.stdout
+    assert struct.unpack_from("<i", out.read_bytes())[0] == 15
+    late = _run(tool, host.package, "--run", "late", TL_TEST_BATCH="1", status=1)
+    assert "batch item 0 failed: timed out" in late.stderr
+
+    path, manifest, write = _copy(host, tmp_path)
+    manifest["programs"][-1]["call_limit_ms"] = 1
+    write()
+    assert "fixed batch request" in _run(tool, path, status=1).stderr
+
+
+def test_batch_rejects_bad_replies(host, tmp_path):
+    path, steps, calls = _scripted(host, tmp_path)
+    for bad in [(0, 1, 9, 8), (0, 0, 1, 8), (0, 0, 1, -1), (0, 0, 600000000, 500000000)]:
+        steps[-1] = struct.pack("<4q", *bad)
+        (path / "replies").write_bytes(b"".join(steps + calls))
+        assert "invalid batch" in _run(_fuzzer(host), path, "once", status=1).stderr
 
 
 def test_failed_join_keeps_the_process_alive(host):
@@ -423,6 +453,8 @@ def _replies(manifest, wire):
             steps.append(struct.pack("<i", record["id"]))
         elif record["op"] == "load":
             steps.append(struct.pack("<q", record["expect"]))
+        elif record["op"] == "batch":
+            steps.append(struct.pack("<4q", 0, 0, 9, 8))
         elif record["op"] == "sequence":
             steps.append(sequence(record))
         else:

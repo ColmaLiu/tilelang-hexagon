@@ -101,6 +101,9 @@ def gen_wire_header(iface: str, hlos: str, arch: str) -> str:
         "AGENT_IN_USE": session.AGENT_IN_USE,
         "AGENT_UNUSABLE": session.AGENT_UNUSABLE,
         "OP_SEQUENCE": sequence.OP_SEQUENCE,
+        "OP_BATCH": session._OP_BATCH,
+        "MAX_BATCH_ITEMS": session._MAX_BATCH_ITEMS,
+        "MAX_BATCH_BYTES": session._MAX_BATCH_BYTES,
     }
     for op in (
         *("RUN", "SHUTDOWN", "ALLOC", "FREE", "WRITE", "READ", "LOAD", "TIMING", "PIPELINE", "WORKER_CAPACITY", "STREAM", "STAGES"),

@@ -477,9 +477,28 @@ class OfflineSession(Session):
         self._captured.append(_Call(encode, describe, buffers, steps, len(stages)))
         return PipelineResult(0, False)
 
+    def pipeline_batch(self, items, *, call_limit_ms, control=None) -> session.PipelineBatchResult:
+        """Record a fixed batch, including its per-item limit. Timings are zero."""
+        if self._closed:
+            raise ValueError("the Hexagon session is closed")
+        used = set()
+        wire, temporary = self._batch_request(items, call_limit_ms, control, used)
+        fields = {"items": len(items), "call_limit_ms": call_limit_ms}
+        if self._captured is None:
+            self._record("batch", wire, **fields)
+            if temporary is not None:
+                temporary.free()
+        else:
+
+            def describe():
+                return {"reply": "batch", "retire": [session._STREAM_ERROR, session._TURN_TIMEOUT], **fields}
+
+            self._captured.append(_Call(lambda fill, steps: wire, describe, lambda: used))
+        return session.PipelineBatchResult((0,) * len(items), 0)
+
     # ---- export -----------------------------------------------------------
     def program(self, name: str, call: Callable[[], object], *, max_steps: int | None = None) -> Program:
-        """Export the one kernel call, pipeline or sequence that ``call()``
+        """Export the one kernel call, pipeline, fixed batch or sequence that ``call()``
         makes on this session as the program ``name``.
 
         A :class:`Param` can replace a scalar argument, the ``k`` of

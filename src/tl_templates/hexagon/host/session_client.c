@@ -74,7 +74,13 @@ struct sequence {
   int32_t *kernels;
 };
 
-enum reply { REPLY_STATUS, REPLY_DYNAMIC, REPLY_SEQUENCE, REPLY_RUN };
+enum reply {
+  REPLY_STATUS,
+  REPLY_DYNAMIC,
+  REPLY_SEQUENCE,
+  REPLY_RUN,
+  REPLY_BATCH
+};
 struct program {
   const char *name;
   enum reply reply;
@@ -111,6 +117,7 @@ struct agent {
 struct tl_session {
   char error[1024];
   int broken, opened;
+  int64_t batch[3 + TL_WIRE_MAX_BATCH_ITEMS];
   atomic_int busy;
   struct memory *memory;
   tl_json_document *manifest;
@@ -956,6 +963,55 @@ static int check_load(tl_session *s, struct place at, const tl_json *record,
   return 0;
 }
 
+// Bound the frame here. The agent validates every item before launching any.
+static int valid_batch(const uint8_t *wire, size_t size,
+                       const tl_json *record) {
+  if (size <= 13 || size - 13 > TL_WIRE_MAX_BATCH_BYTES ||
+      wire[0] != TL_WIRE_OP_BATCH || word_at(wire, 5) != size - 13)
+    return 0;
+  uint32_t count = word_at(wire, 1), limit = word_at(wire, 9);
+  return count && count <= TL_WIRE_MAX_BATCH_ITEMS && limit &&
+         limit <= INT32_MAX - 6000 &&
+         count == tl_json_integer(tl_json_get(record, "items"), -1) &&
+         limit == tl_json_integer(tl_json_get(record, "call_limit_ms"), -1);
+}
+
+static int receive_batch(tl_session *s, const uint8_t *wire, const char *name,
+                         tl_program_result *result) {
+  uint32_t count = word_at(wire, 1);
+  int64_t limit = (int64_t)word_at(wire, 9) * 1000000;
+  if (receive(s, s->batch, (count + 3) * sizeof(int64_t)))
+    return TL_SESSION_BROKEN;
+  int64_t status = s->batch[0], failed = s->batch[1], left = s->batch[2];
+  int64_t *times = s->batch + 3;
+  if (status < 0 || status > 255 || failed < 0 || failed > count ||
+      !!status != !!failed)
+    return fail(s, TL_SESSION_BROKEN, "invalid batch status for %s", name);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (times[i] < 0 || times[i] > left ||
+        (failed && i >= failed && times[i]) ||
+        ((!failed || i + 1 < failed) && times[i] >= limit))
+      return fail(s, TL_SESSION_BROKEN, "invalid batch timings for %s", name);
+    left -= times[i];
+  }
+  if (result) {
+    result->items = count;
+    result->failed_item = (uint32_t)failed;
+    result->batch_ns = s->batch[2];
+    result->item_ns = times;
+  }
+  if (!status)
+    return TL_SESSION_OK;
+  char text[32];
+  int broken = status == TL_WIRE_TURN_TIMEOUT || status == TL_WIRE_STREAM_ERROR;
+  return fail(s, broken ? TL_SESSION_BROKEN : TL_SESSION_FAILED,
+              "%s batch item %d failed: %s", name, (int)failed - 1,
+              status == TL_WIRE_TURN_TIMEOUT ? "timed out"
+              : status == TL_WIRE_STREAM_ERROR
+                  ? "RPC or cache sync failed"
+                  : status_text((int)status, text, sizeof(text)));
+}
+
 static int read_setup(tl_session *s, struct step **steps, size_t *count) {
   const tl_json *array;
   if (get_records(s, "setup", sizeof(**steps), &array, (void **)steps))
@@ -979,6 +1035,9 @@ static int read_setup(tl_session *s, struct step **steps, size_t *count) {
     } else if (!strcmp(op, "run")) {
       if (!valid_run(s, step->request, step->size))
         return bad(s, at, "has an incomplete kernel call");
+    } else if (!strcmp(op, "batch")) {
+      if (!valid_batch(step->request, step->size, v))
+        return bad(s, at, "differs from its batch request");
     } else if (!strcmp(op, "sequence")) {
       const char *problem =
           read_sequence(s, step->request, step->size, v, &step->sequence);
@@ -1031,6 +1090,8 @@ static int replay_step(tl_session *s, const char *what,
                   (long long)step->expect, id);
     return 0;
   }
+  if (op == TL_WIRE_OP_BATCH)
+    return receive_batch(s, step->request, what, NULL);
   if (op == TL_WIRE_OP_SEQUENCE)
     return receive_sequence(s, &step->sequence, "the", what, NULL);
   if (op == TL_WIRE_OP_FREE)
@@ -1194,7 +1255,8 @@ static int read_programs(tl_session *s) {
   if (get_records(s, "programs", sizeof(*s->programs), &array,
                   (void **)&s->programs))
     return TL_SESSION_FAILED;
-  static const char *const replies[] = {"status", "dynamic", "sequence", "run"};
+  static const char *const replies[] = {"status", "dynamic", "sequence", "run",
+                                        "batch"};
   struct place at = {"programs", 0};
   for (const tl_json *v = tl_json_first(array); v; v = tl_json_next(v)) {
     struct program *program = &s->programs[at.index];
@@ -1208,7 +1270,7 @@ static int read_programs(tl_session *s) {
     for (size_t i = 0; i < at.index; ++i)
       if (!strcmp(s->programs[i].name, program->name))
         return bad(s, at, "has the name of another program");
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i <= REPLY_BATCH; ++i)
       if (!strcmp(reply, replies[i]))
         found = i;
     if (found < 0)
@@ -1231,6 +1293,10 @@ static int read_programs(tl_session *s) {
     if (program->reply == REPLY_RUN) {
       if (!valid_run(s, request, program->size))
         return bad(s, at, "has an incomplete kernel call");
+    } else if (program->reply == REPLY_BATCH) {
+      if (program->param_count || program->patch_count ||
+          !valid_batch(request, program->size, v))
+        return bad(s, at, "differs from its fixed batch request");
     } else if (program->reply == REPLY_SEQUENCE) {
       const char *problem =
           read_sequence(s, request, program->size, v, &program->sequence);
@@ -1673,6 +1739,8 @@ static int run_program(tl_session *s, const char *name, const tl_param *params,
   }
   if (send_all(s, program->request, program->size))
     return TL_SESSION_BROKEN;
+  if (program->reply == REPLY_BATCH)
+    return receive_batch(s, program->request, name, result);
   if (program->reply == REPLY_SEQUENCE)
     return receive_sequence(s, &program->sequence, "program", name, result);
   status = receive_status(s, program->retire, "program", name);

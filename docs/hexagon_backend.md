@@ -1092,14 +1092,14 @@ wire = load_package("model.package").programs["decode"].encode(first=0, steps=16
 ```
 
 - **Setup.** Allocations, frees, host writes, file loads, kernel calls and
-  sequences are recorded in order, and each must succeed when replayed.
+  sequences and fixed pipeline batches are recorded in order, and each must succeed when replayed.
   Buffer ids and generations follow the agent's rule, the smallest free id.
   Host writes are stored in `setup.bin`, equal ones once, and become loads
   from it. A load assumes the size declared in `files`, and the package names
   the file so that a client can choose another path. Inline tensors,
   `DeviceBuffer.read` and pipelines outside a program raise.
 - **Programs.** `program(name, call)` keeps the one kernel call, pipeline or
-  sequence that `call()` makes as request bytes and a list of patches. A
+  sequence or batch that `call()` makes as request bytes and a list of patches. A
   `Param` stands for a scalar argument, the `k` of `Session.STEP + k` or a
   pipeline's `steps`, and has one type. With variable steps the streamed and
   IOVA budgets are checked as for many steps, or for `max_steps`, which then
@@ -1107,6 +1107,11 @@ wire = load_package("model.package").programs["decode"].encode(first=0, steps=16
   gives none, stay allocated and join the setup. The whole setup runs before
   any program. Export compares the patched template with the ordinary
   encoder's bytes for extreme and random values and fails on a difference.
+- **Batches.** `pipeline_batch` accepts the same static stages, gangs,
+  independent lists and publications as a live session, with fixed arguments
+  (no `Param`). The agent checks every item before the first launch. Each
+  item keeps the exported time limit. A timeout or unsafe RPC failure
+  retires the session. The C result gives total and per-item nanoseconds.
 - **Worker capacity.** Queries answer `worker_capacity=`, by default 6 on v79
   and 4 on v73. The package records it as each process's requirement.
 - **Power.** A session exported with `rpc_pm_qos=True` requests the same

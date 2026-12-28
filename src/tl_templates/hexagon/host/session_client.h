@@ -103,6 +103,12 @@ typedef struct tl_program_result {
   int cancelled;        // the DSP side saw a cancel before the end
   uint32_t operations;  // a sequence: operations completed
   int64_t operation_ns; // a sequence: their time, measured by the agent
+  // A batch: one duration per item and the total time on the device.
+  // On failure failed_item is one-based and later times are zero.
+  // The array stays valid until the next run or close on this session.
+  uint32_t items, failed_item;
+  int64_t batch_ns;
+  const int64_t *item_ns;
 } tl_program_result;
 
 // Runs a program with all its parameters, in any order. Integer parameters

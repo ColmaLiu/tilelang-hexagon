@@ -2600,6 +2600,8 @@ class Session:
         words = []
         word_ids = []
         for i, (plan, value) in enumerate(zip(kernel.plans, args)):
+            if isinstance(value, Param) or (isinstance(value, _Step) and isinstance(value.first, Param)):
+                raise TypeError("a pipeline batch or live pipeline needs fixed values for Param arguments")
             if isinstance(value, Session.Word):
                 if not plan.is_integer_scalar:
                     raise ValueError(f"argument {i} of {kernel.name}: Session.Word requires a 32-bit integer scalar")
@@ -2695,11 +2697,13 @@ class Session:
 
         buffer: DeviceBuffer
 
-    def _batch_item(self, item):
+    def _batch_item(self, item, used=None):
         if isinstance(item, Session.Publish):
             buf = item.buffer
             if not isinstance(buf, DeviceBuffer) or buf.session is not self or buf.streamed or not buf.nbytes:
                 raise ValueError("Publish needs a nonempty resident view of this session")
+            if used is not None:
+                used.add(buf.id)
             return struct.pack("<4I", _BATCH_PUBLISH, buf.id, buf.offset, buf.nbytes), 0, set()
 
         independent = isinstance(item, Session.Independent)
@@ -2714,6 +2718,9 @@ class Session:
         records, groups, depths = self._pipeline_plan(stages)
         if any(depths) or any(r.streamed or r.word_ids for r in records):
             raise ValueError("a pipeline batch requires static resident stages without guards or rings")
+        if used is not None:
+            for r in records:
+                used.update(r.words[i + 1] for i in range(0, len(r.words), 3) if r.words[i] == _RESIDENT)
         edges = len(records) != len(stages)
         kind = _BATCH_GANG if edges else _BATCH_STAGES
         if independent:
@@ -2733,22 +2740,7 @@ class Session:
             wire += _stage_schedule(process, local, 1, self.streamed_budget)
         return wire, size, set(groups) if edges else set()
 
-    def pipeline_batch(self, items: Sequence, *, call_limit_ms: int, control: DeviceBuffer | None = None) -> PipelineBatchResult:
-        """Submit static pipelines together, joining each item before starting the next.
-
-        Each item is one iteration of ordinary :meth:`pipeline` stages (including
-        gangs), an :class:`Independent` pair, or a :class:`Publish` operation.
-        Only resident buffers and direct scalars are supported. Independent
-        lists have no intermediate turns or cache handoffs. Keep writers on
-        disjoint cache lines and publish cached results before changing readers.
-
-        Supply a reusable control buffer for gangs, or one is allocated for
-        this batch. The time limit applies to each whole item in milliseconds.
-        It cannot preempt a running DSP kernel. Split long lists beforehand.
-        An overrun or unsafe RPC failure retires the Session. No item is retried.
-        Elapsed device times include publication and dispatch, excluding request
-        transfer, initial validation and the reply.
-        """
+    def _batch_request(self, items, call_limit_ms, control, used=None):
         if not 1 <= len(items) <= _MAX_BATCH_ITEMS:
             raise ValueError(f"a pipeline batch needs 1 to {_MAX_BATCH_ITEMS} items")
         if type(call_limit_ms) is not int or not 1 <= call_limit_ms <= (1 << 31) - 6001:
@@ -2758,7 +2750,7 @@ class Session:
         processes = set()
         required = 0
         for item in items:
-            data, size, mapped = self._batch_item(item)
+            data, size, mapped = self._batch_item(item, used)
             if size:
                 required = max(required, size)
                 processes.update(mapped)
@@ -2781,12 +2773,33 @@ class Session:
                 raise ValueError(f"control must be a shared resident buffer of at least {required} bytes at offset zero")
         elif required:
             temporary = control = self.buffer(required, processes=sorted(processes))
+        for offset in patches:
+            struct.pack_into("<I", wire, offset, control.id)
+        if used is not None and control is not None:
+            used.add(control.id)
+        return struct.pack("<BIII", _OP_BATCH, len(items), len(wire), call_limit_ms) + wire, temporary
+
+    def pipeline_batch(self, items: Sequence, *, call_limit_ms: int, control: DeviceBuffer | None = None) -> PipelineBatchResult:
+        """Submit static pipelines together, joining each item before starting the next.
+
+        Each item is one iteration of ordinary :meth:`pipeline` stages (including
+        gangs), an :class:`Independent` pair, or a :class:`Publish` operation.
+        Only resident buffers and direct scalars are supported. Independent
+        lists have no intermediate turns or cache handoffs. Keep writers on
+        disjoint cache lines and publish cached results before changing readers.
+
+        Supply a reusable control buffer for gangs, or one is allocated for
+        this batch. The time limit applies to each whole item in milliseconds.
+        It cannot preempt a running DSP kernel. Split long lists beforehand.
+        An overrun or unsafe RPC failure retires the Session. No item is retried.
+        Elapsed device times include publication and dispatch, excluding request
+        transfer, initial validation and the reply.
+        """
+        wire, temporary = self._batch_request(items, call_limit_ms, control)
         try:
-            for offset in patches:
-                struct.pack_into("<I", wire, offset, control.id)
             count = len(items)
             with self._exchange():
-                self._sock.sendall(struct.pack("<BIII", _OP_BATCH, count, len(wire), call_limit_ms) + wire)
+                self._sock.sendall(wire)
                 status, failed, wall, *times = struct.unpack(f"<{count + 3}q", self._recv(8 * (count + 3)))
                 if (
                     not 0 <= status <= 255
