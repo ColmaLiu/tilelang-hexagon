@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from .session import DeviceBuffer, Session
 
 # Agent operations. Session has the lower numbers.
-OP_POOL, OP_FREE, OP_CLEAR, OP_STATS, OP_ERROR = range(20, 25)
+OP_POOL, OP_FREE, OP_CLEAR, OP_STATS, OP_ERROR = range(23, 28)
 # The kernel status of a call in which a pool failed. 253 to 255 are taken.
 STATUS = 252
 

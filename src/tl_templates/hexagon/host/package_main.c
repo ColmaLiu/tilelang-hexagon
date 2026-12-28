@@ -178,6 +178,9 @@ static int run(const char *program, char **arguments, int count,
       continue; // one line for all
     printf("run %s: steps=%u stopped=%d cancelled=%d operations=%u", program,
            result.steps, result.stopped, result.cancelled, result.operations);
+    if (result.items)
+      printf(" items=%u batch_ns=%lld", result.items,
+             (long long)result.batch_ns);
     if (settings->time)
       printf(" us=%.1f", (end - start) / 1e3);
     putchar('\n');

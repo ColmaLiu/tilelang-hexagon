@@ -17,7 +17,8 @@
 static uint8_t *replies;
 static size_t reply_bytes;
 
-int tl_agent_serve(int fd, int processes, const char *domains) {
+int tl_agent_serve(int fd, int processes, const char *domains, int pm_qos) {
+  (void)pm_qos;
   uint8_t request[4096];
   ssize_t n;
   (void)processes;

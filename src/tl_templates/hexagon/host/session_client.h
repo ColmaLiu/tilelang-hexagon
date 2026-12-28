@@ -103,6 +103,12 @@ typedef struct tl_program_result {
   int cancelled;        // the DSP side saw a cancel before the end
   uint32_t operations;  // a sequence: operations completed
   int64_t operation_ns; // a sequence: their time, measured by the agent
+  // A batch: one duration per item and the total time on the device.
+  // On failure failed_item is one-based and later times are zero.
+  // The array stays valid until the next run or close on this session.
+  uint32_t items, failed_item;
+  int64_t batch_ns;
+  const int64_t *item_ns;
 } tl_program_result;
 
 // Runs a program with all its parameters, in any order. Integer parameters
@@ -125,6 +131,14 @@ void tl_session_cancel(tl_session *session);
 int tl_session_last_run_ns(tl_session *session, int64_t *ns);
 
 // ---- views and the manifest ------------------------------------------------
+
+// Fill an entire nonempty resident view directly, after the same cache
+// synchronization as a write. The size must match the exported view.
+// The writer runs on the calling thread and must finish all writes and
+// relinquish the address before returning. It must not read the old bytes.
+typedef void (*tl_fill_fn)(void *destination, size_t bytes, void *user);
+int tl_view_fill(tl_session *session, const char *view, size_t bytes,
+                 tl_fill_fn write, void *user);
 
 int tl_view_write(tl_session *session, const char *view, size_t offset,
                   const void *data, size_t bytes);

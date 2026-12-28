@@ -99,12 +99,23 @@ def host(request, native_agent, tmp_path_factory):
             dsp_arch="v79",
             processes=len(domains),
             domains=list(domains),
+            rpc_pm_qos=len(domains) == 2,
             files={"weights": FileSpec(str(bundle), 200)},
             worker_capacity=1,
         )
         buffers = _setup(s, bundle)
         for name, call in _programs(s, *buffers, Param).items():
             s.program(name, call, **({"max_steps": 8} if name in PIPELINES else {}))
+        if len(domains) == 2:
+            k = s.kernels[0]
+            s.program("resident", lambda: s.pipeline([(k, 0, [buffers[0], 3]), (k, 1, [buffers[1], 4])], 1))
+        a, b, _ = buffers
+        s.pipeline_batch([s.Publish(a)], call_limit_ms=500)
+        left = [(s.kernels[0], 0, (a, 5))]
+        right = [(s.kernels[0], 1, (b, 7))]
+        first = s.Independent(left, right) if len(domains) == 2 else left
+        s.program("batch", lambda: s.pipeline_batch([first, s.Publish(a), [(s.kernels[0], len(domains) - 1, (a, 9))]], call_limit_ms=500))
+        s.program("late", lambda: s.pipeline_batch([[(s.kernels[0], 0, (a, -3))]], call_limit_ms=10))
         for name, buffer in zip("abc", buffers):
             s.view(name, buffer)
         s.write_package(root / "package", user={"model": "test"})
@@ -225,6 +236,52 @@ def test_calls_cancels_and_opens(host, case, sanitizer):
     assert result.stdout.endswith("ok\n")
 
 
+def test_pipeline_batch(host, tmp_path):
+    tool = _tool(host)
+    out = tmp_path / "a"
+    log = _run(tool, host.package, "--run", "batch", "--read", f"a={out}", TL_TEST_BATCH="1")
+    assert "items=3 batch_ns=" in log.stdout
+    assert struct.unpack_from("<i", out.read_bytes())[0] == 15
+    late = _run(tool, host.package, "--run", "late", TL_TEST_BATCH="1", status=1)
+    assert "batch item 0 failed: timed out" in late.stderr
+
+    path, manifest, write = _copy(host, tmp_path)
+    manifest["programs"][-1]["call_limit_ms"] = 1
+    write()
+    assert "fixed batch request" in _run(tool, path, status=1).stderr
+
+
+def test_batch_rejects_bad_replies(host, tmp_path):
+    path, steps, calls = _scripted(host, tmp_path)
+    for bad in [(0, 1, 9, 8), (0, 0, 1, 8), (0, 0, 1, -1), (0, 0, 600000000, 500000000)]:
+        steps[-1] = struct.pack("<4q", *bad)
+        (path / "replies").write_bytes(b"".join(steps + calls))
+        assert "invalid batch" in _run(_fuzzer(host), path, "once", status=1).stderr
+
+
+def test_failed_join_keeps_the_process_alive(host):
+    if len(host.domains) == 2:
+        program = host.compiled("client_test", [HERE / "session_client_host.c"])
+        _run(program, "failed_join", host.package, TL_TEST_FAIL_JOIN="1")
+
+
+def test_embedded_pm_qos(host, tmp_path):
+    path, manifest, write = _copy(host, tmp_path)
+    enabled = len(host.domains) == 2
+    assert manifest["target"]["rpc_pm_qos"] is enabled
+
+    def votes(status=0, **env):
+        log = _run(_tool(host), path, "--run", "stats", status=status, TL_TEST_TRACE="1", **env).stderr
+        return [line for line in log.splitlines() if line.startswith("vote ")]
+
+    assert votes() == (["vote 0 1", "vote 1 1", "vote 0 0", "vote 1 0"] if enabled else [])
+    if enabled:
+        assert votes(1, TL_TEST_FAIL_VOTE="1") == ["vote 0 1", "vote 1 1", "vote 0 0"]
+    del manifest["target"]["rpc_pm_qos"]
+    write()
+    assert votes() == []
+
+
 def test_the_tool_reports_errors(host, tmp_path):
     tool = _tool(host)
     assert "usage" in _run(tool, status=2).stderr
@@ -280,6 +337,7 @@ MANIFEST_ERRORS = [
     (["target", "workers"], [1, 1, 1], "target.workers"),
     (["target", "workers", 0], 64, "needs 64 DSP workers on process 0, this device has 1"),
     (["target", "recycle_iova"], 1, "recycle_iova"),
+    (["target", "rpc_pm_qos"], 1, "rpc_pm_qos"),
     (["skel"], "../skel", "does not name"),
     (["skel"], "missing.so", "missing.so"),
     (["data"], [], "does not name"),
@@ -395,6 +453,8 @@ def _replies(manifest, wire):
             steps.append(struct.pack("<i", record["id"]))
         elif record["op"] == "load":
             steps.append(struct.pack("<q", record["expect"]))
+        elif record["op"] == "batch":
+            steps.append(struct.pack("<4q", 0, 0, 9, 8))
         elif record["op"] == "sequence":
             steps.append(sequence(record))
         else:

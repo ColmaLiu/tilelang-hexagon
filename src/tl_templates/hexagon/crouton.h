@@ -239,6 +239,20 @@ TL_DEVICE void tl_crouton_transpose_stage(HVX_Vector (&v)[32]) {
   }
 }
 
+TL_DEVICE void tl_crouton_transpose(HVX_Vector (&v)[32]) {
+  tl_crouton_transpose_stage<1>(v);
+  tl_crouton_transpose_stage<2>(v);
+  tl_crouton_transpose_stage<4>(v);
+  tl_crouton_transpose_stage<8>(v);
+  tl_crouton_transpose_stage<16>(v);
+}
+
+// The butterfly leaves row pair p in register bitreverse5(p).
+TL_DEVICE int tl_crouton_pair_register(int p) {
+  return ((p & 1) << 4) | ((p & 2) << 2) | (p & 4) | ((p & 8) >> 2) |
+         ((p & 16) >> 4);
+}
+
 // 64 rows of a matrix column that is contiguous, as the 64 fp16 halves of a
 // register in row order. fp32 rows deal into the even rows and the odd rows,
 // which the conversion to fp16 interleaves back.
@@ -265,16 +279,10 @@ TL_DEVICE void tl_crouton_pack_transposed_block(half *tile, int second,
 #pragma clang loop unroll(full)
   for (int c = 0; c < 32; ++c)
     v[c] = tl_crouton_load_column<Aligned>(m + c * cs);
-  tl_crouton_transpose_stage<1>(v);
-  tl_crouton_transpose_stage<2>(v);
-  tl_crouton_transpose_stage<4>(v);
-  tl_crouton_transpose_stage<8>(v);
-  tl_crouton_transpose_stage<16>(v);
+  tl_crouton_transpose(v);
 #pragma clang loop unroll(full)
   for (int p = 0; p < 32; ++p) {
-    // The butterfly leaves row pair p in register bitreverse5(p).
-    int at = ((p & 1) << 4) | ((p & 2) << 2) | (p & 4) | ((p & 8) >> 2) |
-             ((p & 16) >> 4);
+    int at = tl_crouton_pair_register(p);
     *reinterpret_cast<HVX_Vector *>(tile + (p >> 4) * second + (p & 15) * 64) =
         v[at];
   }
@@ -301,6 +309,69 @@ tl_crouton_pack_transposed(half *crouton, int row_tiles, int col_tiles, int r0,
     }
 }
 
+// Transpose complete row pairs inside one tile. A column of at most
+// 32 rows fits in the low half of a register after narrowing. The unused
+// columns and upper words never reach the destination.
+template <typename M>
+TL_DEVICE void tl_crouton_pack_transposed_tile(half *dst, int rows, int cols,
+                                               const M *m, int cs) {
+  HVX_Vector v[32] = {};
+  for (int j = 0; j < cols; ++j) {
+    HVX_Vector x = tl_hvx_load_bytes(m + j * cs, rows * sizeof(M));
+    if constexpr (std::is_same_v<M, half>) {
+      v[j] = x;
+    } else {
+      // Match the scalar casts this path replaces, including signed zero
+      // and NaN payloads, also on targets whose native vcvt changes them.
+      HVX_Vector h =
+          tl_hvx_as_vector(tl_hvx_narrow_float_bits(tl_hvx_as_u32(x)));
+      v[j] = Q6_Vh_vpacke_VwVw(h, h);
+    }
+  }
+  tl_crouton_transpose(v);
+#pragma clang loop unroll(full)
+  for (int p = 0; p < 16; ++p) {
+    if (2 * p < rows) {
+      HVX_Vector pair = v[tl_crouton_pair_register(p)];
+      if (cols == 32)
+        *reinterpret_cast<HVX_Vector *>(dst + p * 64) = pair;
+      else
+        tl_hvx_store_bytes(dst + p * 64, pair, 4 * cols);
+    }
+  }
+}
+
+template <bool ColumnTiles, typename M>
+TL_DEVICE void tl_crouton_pack_transposed_edges(half *crouton, int row_tiles,
+                                                int col_tiles, int r0, int c0,
+                                                int rows, int cols, M *m,
+                                                int cs) {
+  if (!rows || !cols)
+    return;
+  int first = r0 & 1;
+  int last = first + ((rows - first) & ~1);
+  tl_crouton_copy_elements<true, ColumnTiles>(crouton, row_tiles, col_tiles, r0,
+                                              c0, 0, first, cols, m, 1, cs);
+  tl_crouton_copy_elements<true, ColumnTiles>(crouton, row_tiles, col_tiles, r0,
+                                              c0, last, rows, cols, m, 1, cs);
+  for (int i = first; i < last;) {
+    int r = r0 + i;
+    int nr = 32 - (r & 31);
+    if (nr > last - i)
+      nr = last - i;
+    for (int j = 0; j < cols;) {
+      int c = c0 + j;
+      int nc = 32 - (c & 31);
+      if (nc > cols - j)
+        nc = cols - j;
+      int at = tl_crouton_offset<ColumnTiles>(r, c, row_tiles, col_tiles);
+      tl_crouton_pack_transposed_tile(crouton + at, nr, nc, m + i + j * cs, cs);
+      j += nc;
+    }
+    i += nr;
+  }
+}
+
 // Copies the region [r0, r0 + rows) x [c0, c0 + cols) between a Crouton
 // matrix and the strided matrix m (see the top of this file).
 template <bool Pack, bool ColumnTiles, typename M>
@@ -313,10 +384,11 @@ TL_DEVICE void tl_crouton_copy(half *crouton, int row_tiles, int col_tiles,
     return;
   }
   if constexpr (Pack) {
-    if (rs == 1 && (r0 & 31) == 0 && (c0 & 31) == 0) {
-      // Whole blocks of 64 rows x 32 columns transpose; the rest is
-      // copied element by element.
-      int block_rows = rows & ~63, block_cols = cols & ~31;
+    if (rs == 1) {
+      // Keep the two-tile path for aligned regions. Split the rest at
+      // tile boundaries so each masked store stays in a single row pair.
+      bool aligned = (r0 & 31) == 0 && (c0 & 31) == 0;
+      int block_rows = aligned ? rows & ~63 : 0, block_cols = cols & ~31;
       if ((reinterpret_cast<uintptr_t>(m) & 127) == 0 &&
           (cs * static_cast<int>(sizeof(M))) % 128 == 0)
         tl_crouton_pack_transposed<ColumnTiles, true>(
@@ -326,12 +398,14 @@ TL_DEVICE void tl_crouton_copy(half *crouton, int row_tiles, int col_tiles,
         tl_crouton_pack_transposed<ColumnTiles, false>(
             crouton, row_tiles, col_tiles, r0, c0, block_rows, block_cols, m,
             cs);
-      tl_crouton_copy_elements<Pack, ColumnTiles>(crouton, row_tiles, col_tiles,
-                                                  r0, c0, block_rows, rows,
-                                                  cols, m, 1, cs);
-      tl_crouton_copy_elements<Pack, ColumnTiles>(
-          crouton, row_tiles, col_tiles, r0, c0 + block_cols, 0, block_rows,
-          cols - block_cols, m + block_cols * cs, 1, cs);
+      if (block_rows < rows)
+        tl_crouton_pack_transposed_edges<ColumnTiles>(
+            crouton, row_tiles, col_tiles, r0 + block_rows, c0,
+            rows - block_rows, cols, m + block_rows, cs);
+      if (block_rows && block_cols < cols)
+        tl_crouton_pack_transposed_edges<ColumnTiles>(
+            crouton, row_tiles, col_tiles, r0, c0 + block_cols, block_rows,
+            cols - block_cols, m + block_cols * cs, cs);
       return;
     }
   }
@@ -355,6 +429,68 @@ TL_DEVICE void tl_crouton_pack_four_rows(Byte *group, const Byte *row, int rs,
     *reinterpret_cast<HVX_Vector *>(group + 2048) = Q6_V_hi_W(lo);
     *reinterpret_cast<HVX_Vector *>(group + 4096) = Q6_V_lo_W(hi);
     *reinterpret_cast<HVX_Vector *>(group + 6144) = Q6_V_hi_W(hi);
+  }
+}
+
+// A byte Crouton word holds four rows of one column. Shift across word
+// boundaries using the adjacent groups in that column. For an unsigned
+// maximum, zeros outside the matrix act like a repeated endpoint.
+TL_DEVICE HVX_Vector tl_crouton_window4(HVX_Vector prev, HVX_Vector x,
+                                        HVX_Vector next, int stride, int left,
+                                        int right) {
+  HVX_Vector result = x;
+  if (right) {
+    HVX_Vector v = Q6_Vuw_vlsr_VuwR(x, 8);
+    // At stride two lane three is discarded by the even-lane pack.
+    if (stride == 1)
+      v = Q6_V_vor_VV(v, Q6_Vw_vasl_VwR(next, 24));
+    result = Q6_Vub_vmax_VubVub(result, v);
+  }
+  if (left) {
+    HVX_Vector v =
+        Q6_V_vor_VV(Q6_Vw_vasl_VwR(x, 8), Q6_Vuw_vlsr_VuwR(prev, 24));
+    result = Q6_Vub_vmax_VubVub(result, v);
+  }
+  if (right == 2) {
+    HVX_Vector v =
+        Q6_V_vor_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_Vw_vasl_VwR(next, 16));
+    result = Q6_Vub_vmax_VubVub(result, v);
+  }
+  return result;
+}
+
+TL_DEVICE void tl_crouton_window_max(uint8_t *dst, const uint8_t *src, int r0,
+                                     int rows, int col_tiles, int stride,
+                                     int left, int right, int extra) {
+  for (int j = 0; j < col_tiles; ++j) {
+    auto offset = [=](int group) {
+      return ((group / 16) * col_tiles + j) * 2048 + (group % 16) * 128;
+    };
+    HVX_Vector prev = Q6_V_vzero();
+    for (int q = 0; q < rows / 4; ++q) {
+      int i = q * stride;
+      HVX_Vector a = tl_hvx_loadu(src + offset(i));
+      HVX_Vector next = Q6_V_vzero();
+      // At stride two only even lanes survive, so a one-row lookahead
+      // stays in the current register. Never read a missing final group.
+      if (right >= stride && (q + 1 < rows / 4 || extra)) {
+        next = tl_hvx_loadu(src + offset(i + stride));
+        if (stride == 1 && right == 2 && extra == 1 && q + 1 == rows / 4)
+          next = Q6_V_vand_VV(next, Q6_V_vsplat_R(255));
+      }
+      HVX_Vector result;
+      if (stride == 1) {
+        result = tl_crouton_window4(prev, a, next, stride, left, right);
+        prev = a;
+      } else {
+        HVX_Vector b = tl_hvx_loadu(src + offset(i + 1));
+        HVX_Vector first = tl_crouton_window4(prev, a, b, stride, left, right);
+        HVX_Vector last = tl_crouton_window4(a, b, next, stride, left, right);
+        result = Q6_Vh_vshuff_Vh(Q6_Vb_vpacke_VhVh(last, first));
+        prev = b;
+      }
+      tl_hvx_storeu(dst + offset(r0 / 4 + q), result);
+    }
   }
 }
 
@@ -384,6 +520,23 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
           tl_crouton_pack_four_rows<false>(group, row, rs, count);
         j = count * 128;
       }
+    } else if (four && rs >= cols && !(c0 & 31) && !(rs & 127) &&
+               !(reinterpret_cast<uintptr_t>(m) & 127)) {
+      // Invert the four-row pack, writing a full vector per row.
+      for (; j + 128 <= cols; j += 128) {
+        auto *src = reinterpret_cast<HVX_Vector *>(
+            tiles + ((r / 64) * col_tiles + (c0 + j) / 32) * 2048 +
+            ((r & 63) / 4) * 128);
+        auto *row = m + i * rs + j;
+        HVX_VectorPair a = Q6_W_vdeal_VVR(src[16], src[0], -2);
+        HVX_VectorPair b = Q6_W_vdeal_VVR(src[48], src[32], -2);
+        HVX_VectorPair lo = Q6_W_vdeal_VVR(Q6_V_lo_W(b), Q6_V_lo_W(a), -1);
+        HVX_VectorPair hi = Q6_W_vdeal_VVR(Q6_V_hi_W(b), Q6_V_hi_W(a), -1);
+        *reinterpret_cast<HVX_Vector *>(row) = Q6_V_lo_W(lo);
+        *reinterpret_cast<HVX_Vector *>(row + rs) = Q6_V_hi_W(lo);
+        *reinterpret_cast<HVX_Vector *>(row + 2 * rs) = Q6_V_lo_W(hi);
+        *reinterpret_cast<HVX_Vector *>(row + 3 * rs) = Q6_V_hi_W(hi);
+      }
     }
     for (; j < cols;) {
       int c = c0 + j;
@@ -402,6 +555,18 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
             row[k * cs] = p[k * 4 + (r & 3)];
         }
       } else if constexpr (Pack) {
+        // Adjacent rows can overlap. If all four fit in a single register,
+        // make the pairs (0, 2) and (1, 3) from one window and interleave.
+        if (rs >= 0 && rs < 32 && n == 32) {
+          HVX_Vector x = tl_hvx_load_bytes(row, 32 + 3 * rs);
+          HVX_Vector pair =
+              Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(x, 2 * rs), x, -1));
+          HVX_Vector v =
+              Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(pair, 2 * rs), pair, -1));
+          *reinterpret_cast<HVX_Vector *>(group) = v;
+          j += n;
+          continue;
+        }
         HVX_Vector v01 = Q6_V_lo_W(Q6_W_vshuff_VVR(
             tl_hvx_load_bytes(row + rs, n), tl_hvx_load_bytes(row, n), -1));
         HVX_Vector v23 =
@@ -428,6 +593,60 @@ TL_DEVICE void tl_crouton_copy(Byte *tiles, int, int col_tiles, int r0, int c0,
       j += n;
     }
     i += four ? 4 : 1;
+  }
+}
+
+// Add one fp32 bias per column to both rows in the register.
+TL_DEVICE HVX_Vector tl_crouton_add_bias(HVX_Vector pair, HVX_Vector bias) {
+  HVX_VectorPair rows = tl_hvx_convert_hf_to_sf(pair);
+  using F = typename vec_type<float, 32>::nat_t;
+  return tl_crouton_narrow((HVX_Vector)((F)Q6_V_lo_W(rows) + (F)bias),
+                           (HVX_Vector)((F)Q6_V_hi_W(rows) + (F)bias));
+}
+
+// Rows and columns must cover complete tiles. The transposed path
+// turns 32 pairs of rows into 32 column vectors in registers, then
+// interleaves adjacent columns for the two destination tiles.
+template <bool SrcColumnTiles, bool DstColumnTiles, bool Transpose>
+TL_DEVICE void tl_crouton_bias_tiles(half *dst, int dst_row_tiles,
+                                     int dst_col_tiles, int dr, int dc,
+                                     const half *src, int src_row_tiles,
+                                     int src_col_tiles, int sr, int sc,
+                                     int rows, int cols, const float *bias) {
+  for (int c = 0; c < cols; c += 32) {
+    const HVX_Vector b = tl_hvx_loadu(bias + c);
+    for (int r = 0; r < rows; r += Transpose ? 64 : 32) {
+      auto *in = reinterpret_cast<const HVX_Vector *>(
+          src + tl_crouton_offset<SrcColumnTiles>(sr + r, sc + c, src_row_tiles,
+                                                  src_col_tiles));
+      auto *out = reinterpret_cast<HVX_Vector *>(
+          dst + tl_crouton_offset<DstColumnTiles>(
+                    dr + (Transpose ? c : r), dc + (Transpose ? r : c),
+                    dst_row_tiles, dst_col_tiles));
+      if constexpr (Transpose) {
+        HVX_Vector tile[32];
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 32; ++i)
+          tile[i] = tl_crouton_add_bias(
+              in[(i >> 4) * (SrcColumnTiles ? 1 : src_col_tiles) * 16 +
+                 (i & 15)],
+              b);
+        tl_crouton_transpose(tile);
+#pragma clang loop unroll(full)
+        for (int p = 0; p < 16; ++p) {
+          HVX_VectorPair shuffled =
+              Q6_W_vshuff_VVR(tile[tl_crouton_pair_register(2 * p + 1)],
+                              tile[tl_crouton_pair_register(2 * p)], -2);
+          out[p] = Q6_V_lo_W(shuffled);
+          out[(DstColumnTiles ? dst_row_tiles : 1) * 16 + p] =
+              Q6_V_hi_W(shuffled);
+        }
+      } else {
+#pragma clang loop unroll(full)
+        for (int p = 0; p < 16; ++p)
+          out[p] = tl_crouton_add_bias(in[p], b);
+      }
+    }
   }
 }
 
@@ -476,6 +695,44 @@ TL_DEVICE void tl_crouton_rows_of(HVX_Vector pair, tl_hvx_reg<A> *even,
   *even = tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_lo_W(w)));
   *odd = tl_reduce_operand<K, A>(tl_hvx_bitcast<tl_hvx_reg<A>>(Q6_V_hi_W(w)));
 }
+
+#if __HVX_ARCH__ == 73
+// A map that also sums its stored values keeps the even and odd rows
+// in a pair of fp32 registers. Multiplication by fp16 one (0x3c00) is
+// exact, so this widens and adds in the same order as the row tree below.
+TL_HEXAGON_IEEE_ARITHMETIC static inline vec_type<float, 64>
+tl_crouton_sum_accumulate(const vec_type<float, 64> &sum,
+                          const vec_type<half, 64> &input) {
+  HVX_VectorPair w = tl_hvx_bitcast<HVX_VectorPair>(sum.v);
+  HVX_Vector v = tl_hvx_bitcast<HVX_Vector>(input.v);
+  w = Q6_Wsf_vmpyacc_WsfVhfVhf(w, v, Q6_Vh_vsplat_R(0x3c00));
+  vec_type<float, 64> out;
+  out.v = tl_hvx_bitcast<decltype(out.v)>(w);
+  return out;
+}
+
+TL_DEVICE vec_type<float, 32>
+tl_crouton_sum_pair(const vec_type<float, 64> &sum) {
+  HVX_VectorPair w = tl_hvx_bitcast<HVX_VectorPair>(sum.v);
+  vec_type<float, 32> out;
+  out.v = tl_reduce_merge<TL_REDUCE_SUM, float>(
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_lo_W(w)),
+      tl_hvx_bitcast<tl_hvx_reg<float>>(Q6_V_hi_W(w)));
+  return out;
+}
+
+// The first level of the tree has already merged each pair. Combine
+// adjacent registers in the same tree order, reusing the local scratch.
+TL_DEVICE void tl_crouton_sum_finish(float *dst, float *pairs) {
+  auto *parts = reinterpret_cast<tl_hvx_reg<float> *>(pairs);
+#pragma clang loop unroll(full)
+  for (int n = 8; n > 0; n /= 2)
+    for (int i = 0; i < n; ++i)
+      parts[i] =
+          tl_reduce_merge<TL_REDUCE_SUM, float>(parts[2 * i], parts[2 * i + 1]);
+  tl_reduce_store<TL_REDUCE_SUM, float>(dst, 1, parts[0], 32, true);
+}
+#endif
 
 // Rows [2 q0, 2 q0 + 2N) of row tile r, every column tile combined, as one
 // register of A in the transpose tree's form: rows in runs of lanes, in order.

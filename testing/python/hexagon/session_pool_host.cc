@@ -481,7 +481,8 @@ int pool_test_stages(remote_handle64 h, const int32_t *schedule, int words,
 #ifdef TL_AGENT_EMBEDDED
 // Serves sessions one after another in this process, over TCP as the agent's
 // own main does.
-extern "C" int tl_agent_serve(int fd, int processes, const char *domains);
+extern "C" int tl_agent_serve(int fd, int processes, const char *domains,
+                              int pm_qos);
 int main(int argc, char **argv) {
   int server = socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in address = {};
@@ -496,7 +497,7 @@ int main(int argc, char **argv) {
   int result = 0;
   for (int i = 0; i < 2 && !result; ++i)
     result = tl_agent_serve(accept(server, nullptr, nullptr),
-                            argc > 2 ? atoi(argv[2]) : 1, nullptr);
+                            argc > 2 ? atoi(argv[2]) : 1, nullptr, 0);
   return result;
 }
 #endif

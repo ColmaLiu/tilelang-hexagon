@@ -107,10 +107,13 @@ def gen_wire_header(iface: str, hlos: str, arch: str) -> str:
         "POOL_LIMIT": pool.MAX_POOLS,
         "POOL_LINES": pool._CONTROL_LINES,
         "POOL_PAGE": pool.PAGE,
+        "OP_BATCH": session._OP_BATCH,
+        "MAX_BATCH_ITEMS": session._MAX_BATCH_ITEMS,
+        "MAX_BATCH_BYTES": session._MAX_BATCH_BYTES,
     }
     for op in (
         *("RUN", "SHUTDOWN", "ALLOC", "FREE", "WRITE", "READ", "LOAD", "TIMING", "PIPELINE", "WORKER_CAPACITY", "STREAM", "STAGES"),
-        *("PROCESS_CAPACITY", "EDGES", "IOVA_STREAM", "FREE_STREAM", "CLOSE_STREAM", "CANCEL"),
+        *("PROCESS_CAPACITY", "EDGES", "IOVA_STREAM", "FREE_STREAM", "CLOSE_STREAM", "CANCEL", "FILL", "INSPECT"),
     ):
         numbers[f"OP_{op}"] = getattr(session, f"_OP_{op}")
     lines = [f"#define TL_WIRE_{name} {json.dumps(value)}" for name, value in strings.items()]
