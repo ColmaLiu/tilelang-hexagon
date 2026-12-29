@@ -80,6 +80,12 @@ int main(int argc, char **argv) {
                     : function == 1 ? tl_hvx_exp2_fast(x)
                                     : tl_hvx_sigmoid_fast(x);
       fwrite(&result.v, sizeof(result.v), 1, out);
+#if __HVX_ARCH__ == 73
+      if (function == 1) {
+        auto q10 = tl_hvx_exp2_q10(x);
+        fwrite(&q10.v, sizeof(q10.v), 1, out);
+      }
+#endif
     }
   }
   if (ferror(in) || ferror(out))

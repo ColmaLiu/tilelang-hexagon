@@ -104,6 +104,8 @@ private:
   int64_t grid_bytes_ = 0;
   /*! \brief whether a tile program's DMA queue (tl_dma_async) is in scope */
   bool dma_in_scope_ = false;
+  // Opt in per function for fast fp16 exp2 on v73.
+  bool exp2_q10_ = false;
   // A closed D1/G1 managed load queue; raw/default queues stay generic.
   bool dma_load_only_function_ = false;
   bool dma_load_only_ = false;

@@ -185,19 +185,25 @@ def test_hvx_math_accuracy_on_simulator(arch, tmp_path):
         ["rel", "rel", "abs"],
         [8e-4, 8e-4, 1.2e-3],
     ):
-        actual = np.frombuffer(data, dtype="<f2", count=values.size, offset=offset)
+        paired = arch == "v73" and name == "exp2_fast_hf"
+        actual = np.frombuffer(data, dtype="<f2", count=(2 if paired else 1) * values.size, offset=offset)
         offset += actual.nbytes
         real = ~np.isnan(values)
-        if arch == "v73" and name == "exp2_fast_hf":
+        if paired:
+            # Check both approximations on the same exhaustive set of half inputs.
+            actual, q10 = actual.reshape(-1, 2, 64).transpose(1, 0, 2).reshape(2, -1)
             values = values.astype(np.float64)
             tail = values < -14
-            np.testing.assert_allclose(actual[tail], np.exp2(values[tail]), rtol=0, atol=2.0**-24)
-            assert (actual[values <= -25].view(np.uint16) == 0).all()
-            assert np.isposinf(actual[values >= 16]).all()
             real = (values >= -14) & (values < 16)
             powers = np.isin(values, np.arange(-24, 16))
-            np.testing.assert_allclose(actual[real], np.exp2(values[real]), rtol=bound, atol=0)
-            np.testing.assert_array_equal(actual[powers], np.exp2(values[powers]))
+            for result, tolerance in [(actual, bound), (q10, 1.2e-3)]:
+                np.testing.assert_allclose(result[tail], np.exp2(values[tail]), rtol=0, atol=2.0**-24)
+                assert (result[values <= -25].view(np.uint16) == 0).all()
+                assert np.isposinf(result[values >= 16]).all()
+                np.testing.assert_allclose(result[real], np.exp2(values[real]), rtol=tolerance, atol=0)
+                np.testing.assert_array_equal(result[powers], np.exp2(values[powers]))
+            ordered = q10[~np.isnan(values)][np.argsort(values[~np.isnan(values)])]
+            assert (ordered[1:] >= ordered[:-1]).all()
             continue
         with np.errstate(over="ignore"):
             _check_error(f"{arch} {name}", actual[real], reference(values[real].astype(np.float64)), kind, bound, 1e-4)

@@ -36,6 +36,7 @@ using namespace ffi;
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_disable_dma_load_only", Bool);
 // Print loops marked hexagon.outline in place, as if unmarked.
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_disable_outline", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.hexagon_exp2_q10", Bool);
 
 namespace {
 
@@ -896,7 +897,7 @@ void CodeGenTileLangHexagon::ReserveHexagonNames(const PrimFunc &f) {
           "tl_hexagon_dma_async_context tl_hexagon_dma_compact_commit "
           "tl_hexagon_dma_compact_load_context tl_hexagon_dma_compact_submit "
           "tl_hexagon_dma_compact_wait tl_hmx_worker_scope tl_hvx_div "
-          "tl_hvx_round_half "
+          "tl_hvx_exp2_q10 tl_hvx_round_half "
           "tl_hvx_vec_loadu tl_hvx_vec_storeu tl_load_nibble tl_parallel_for "
           "tl_vec_max tl_vec_min tl_vec_opaque tl_vec_ramp tl_vec_select "
           "tl_vtcm_arena tl_vtcm_shared_high_water tl_vtcm_worker_arenas "
@@ -959,6 +960,10 @@ void CodeGenTileLangHexagon::AddFunction(const PrimFunc &f) {
   String mcpu = target.has_value()
                     ? target.value()->GetAttr<String>("mcpu").value_or("")
                     : "";
+  exp2_q10_ = mcpu == "hexagonv73" &&
+              tvm::transform::PassContext::Current()
+                  ->GetConfig<Bool>("tl.hexagon_exp2_q10", Bool(false))
+                  .value();
   dma_load_only_function_ =
       dma_load_only_module_ &&
       (mcpu == "hexagonv73" || mcpu == "hexagonv75" || mcpu == "hexagonv79") &&
@@ -1341,6 +1346,9 @@ void CodeGenTileLangHexagon::VisitExpr_(const CallNode *op,
       os << "tl_hexagon_dma_compact_commit";
     } else if (dma_load_only_ && op->op.same_as(tl::hexagon_dma_wait())) {
       os << "tl_hexagon_dma_compact_wait";
+    } else if (exp2_q10_ && op->op.same_as(tl::hexagon_exp2_fast()) &&
+               op->dtype.element_of() == DataType::Float(16)) {
+      os << "tl_hvx_exp2_q10";
     } else {
       os << builtin->function;
     }
