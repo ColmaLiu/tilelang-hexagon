@@ -610,6 +610,14 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
       tl_kernel_resources resources;
       AEEResult status = AEE_SUCCESS;
       for (tl_stage s{schedule}; s.words < end; s.words = s.arg(s.count())) {
+#if defined(TL_HEXAGON_USES_VTCM) || defined(TL_HEXAGON_USES_HMX)
+        // Earlier lists can leave ownership unknown. Even a resource-free
+        // first kernel must fail before binding or writing any output.
+        if (int err = __atomic_load_n(&tl_vtcm_poisoned, __ATOMIC_ACQUIRE)) {
+          status = TL_KERNEL_STATUS_BASE + err;
+          break;
+        }
+#endif
         void *args[TL_STAGE_PARAMS];
         status = tl_stage_bind(s, 0, args, s.count());
         if (!status)
@@ -617,11 +625,9 @@ static AEEResult tl_session_stages(const int32_t *schedule, int words,
         if (status)
           break;
 #ifdef TL_HEXAGON_USES_HMX
-        // A pool thread can fail to unlock in its destructor. Never run a
-        // sibling on a poisoned grant. Report the failure before leaving the
-        // list.
-        if (__atomic_load_n(&tl_vtcm_poisoned, __ATOMIC_ACQUIRE)) {
-          status = TL_KERNEL_STATUS_BASE + TL_ERR_HMX;
+        // A pool thread can fail to unlock even in the last kernel.
+        if (int err = __atomic_load_n(&tl_vtcm_poisoned, __ATOMIC_ACQUIRE)) {
+          status = TL_KERNEL_STATUS_BASE + err;
           break;
         }
 #endif

@@ -244,7 +244,7 @@ static int tl_session_kernel_1(int32_t *weight, int32_t *out) {
 }
 
 static int tl_session_kernel_2(int32_t step) {
-  if (failure == "list" || failure == "give") {
+  if (failure == "list" || failure == "give" || failure == "release") {
     assert(resources_live && owner == std::this_thread::get_id());
     ++calls;
     return step;
@@ -308,6 +308,24 @@ static void check_list() {
   plan[9] = TL_STEP;
   for (int i = 0; i < 100; ++i)
     run(4, reuse ? 2 : 3, AEE_SUCCESS);
+  if (reuse) {
+    // A failed release poisons the session. Even a later list starting
+    // with resource-free work must fail before any bind or body.
+    failure = "release";
+    run(2, 1, 0x1001);
+    failure = "list";
+    int32_t plain[] = {0, 3, 0, 1, 3, 0};
+    int32_t mapped[] = {0,         0, 3, TL_RESIDENT, 100, 0,
+                        TL_SCALAR, 0, 0, TL_STEP,     0,   0};
+    auto before = opened;
+    auto bindings = gets;
+    calls = 0;
+    assert(tl_session_stages(plain, 6, 1, 2, -1, 512, TL_RESIDENT_LIST) ==
+           0x1001);
+    assert(tl_session_stages(mapped, 12, 1, 1, -1, 512, TL_RESIDENT_LIST) ==
+           0x1001);
+    assert(!calls && opened == before && gets == bindings);
+  }
   assert(!stream_test_close(0));
 }
 

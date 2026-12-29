@@ -1037,8 +1037,11 @@ within an independent list. This applies to groups and to ungrouped
 pairs with a call limit of at most 40 ms. Each kernel still joins its
 workers and drains DMA. The execution thread releases the grant before
 a kernel identified as resource-free, on failure, and at the end of
-the list, before publishing completion or waiting for the other DSP. Sessions using
-cooperative resource checkpoints keep their per-kernel handling.
+the list, before publishing completion or waiting for the other DSP.
+After a failed VTCM release or HMX unlock, subsequent lists on this path
+return the resource error before binding even a resource-free kernel.
+Close the failed session. Sessions using cooperative resource checkpoints
+keep their per-kernel handling.
 Use shorter lists when other clients need frequent access to the same
 resources. Ordinary pipeline turns retain their per-kernel grants.
 
