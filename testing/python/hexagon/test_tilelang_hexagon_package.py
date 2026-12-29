@@ -1055,3 +1055,66 @@ def test_dma_only_survives_lowering_and_export(fake_build, monkeypatch, tmp_path
         s.write_package(tmp_path / "pkg")
         manifest = json.loads((tmp_path / "pkg" / package.MANIFEST).read_text())
         assert all(view["dma_only"] for view in manifest["views"])
+
+
+def test_grouped_batch_wire_and_times(fake_build, monkeypatch, tmp_path):
+    def steps(s, x):
+        left = [(s.kernels[0], 0, (x.at(0, 128), 1))]
+        right = [(s.kernels[0], 1, (x.at(128), 2))]
+        return [s.Independent(left * 2, right, group=s.ListGroup(2, 10, 8)), s.Independent(left, right)]
+
+    with _open_offline((3, 4), True, monkeypatch) as s:
+        items = steps(s, s.buffer(256))
+        p = s.program("both", lambda: s.pipeline_batch(items, call_limit_ms=18))
+        assert s.setup[-1]["size"] == 4096 and s.setup[-1]["dma_only"]
+        wire = p.encode()
+        assert struct.unpack_from("<5I", wire, 13) == (session._BATCH_GROUP, 2, 10, 8, 1)
+        s.write_package(tmp_path / "pkg")
+    assert load_package(tmp_path / "pkg").programs["both"].encode() == wire
+    live = _live_session((3, 4), True)
+    live._dsp_arch, live._hlos = "v73", "linux"
+    items = steps(live, _live_buffer(live, 256))
+    live._sock.replies.extend([struct.pack("<i", 1), struct.pack("<5q", 0, 0, 320, 110, 200)])
+    result = live.pipeline_batch(items, call_limit_ms=18)
+    assert result.item_ns == (110, 200) and result.board_wall_ns == 320
+    assert ("send", wire) in live._sock.log
+    live._sock.replies.append(struct.pack("<5q", session._TURN_TIMEOUT, 2, 130, 10, 120))
+    with pytest.raises(TimeoutError, match="item 1"):
+        live.pipeline_batch(items, call_limit_ms=18)
+    assert live._closed
+
+
+def test_grouped_batch_requires_visibility_and_budget(fake_build, monkeypatch):
+    with _open_offline((3, 4), True, monkeypatch) as s:
+        a, b, c = (s.buffer(128) for _ in range(3))
+        k = s.kernels[0]
+
+        def pair(x, y, group=None, join=True):
+            return s.Independent([(k, 0, [x, 0])], [(k, 1, [y, 0])], join=join, group=group)
+
+        g = s.ListGroup(2, 12, 8)
+        first = pair(a, b, g)
+        for bad in (
+            s.ListGroup(3, 1, 1),
+            s.ListGroup(1, 1, 1),
+            s.ListGroup(2, 13, 8),
+            s.ListGroup(2, 1, 9),
+            s.ListGroup(2, True, 1),
+            s.ListGroup(2, 1, 0),
+        ):
+            with pytest.raises(ValueError):
+                s.pipeline_batch([pair(a, b, bad), pair(a, b)], call_limit_ms=20)
+        for other in (s.Publish(a), pair(a, b, g), pair(a, b, join=False)):
+            with pytest.raises(ValueError):
+                s.pipeline_batch([first, other], call_limit_ms=20)
+        with pytest.raises(ValueError, match="publication"):
+            s.pipeline_batch([first, pair(c, a)], call_limit_ms=20)
+        k._dma_only = frozenset([0])
+        with pytest.raises(ValueError, match="overlaps"):
+            s.pipeline_batch([first, pair(c, c)], call_limit_ms=20)
+        s.pipeline_batch([first, pair(c, a)], call_limit_ms=20)
+        k._dma_only = frozenset()
+        k._readonly = frozenset([0])
+        s.pipeline_batch([first, pair(a, a)], call_limit_ms=20)
+    with _open_offline((3, 4), monkeypatch=monkeypatch) as phone, pytest.raises(ValueError, match="Linux v73"):
+        phone.pipeline_batch([phone.Independent([], [], group=g)] * 2, call_limit_ms=20)
