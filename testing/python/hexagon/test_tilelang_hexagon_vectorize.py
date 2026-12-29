@@ -331,6 +331,20 @@ def test_heavy_maps_unroll_by_two():
     assert "tl_hvx_sigmoid(" in lines[pragma + 2]
 
 
+def test_heavy_map_with_partial_last_tile():
+    @T.prim_func
+    def kernel(A: T.Tensor((70, 32), "float32"), B: T.Tensor((70, 32), "float32")):
+        with T.Kernel(3, num_workers=3) as bx:
+            for i in T.serial(T.min(32, 70 - bx * 32)):
+                for j in T.Parallel(32):
+                    B[bx * 32 + i, j] = T.sigmoid(A[bx * 32 + i, j])
+
+    lines = _source(kernel).splitlines()
+    (pragma,) = [i for i, line in enumerate(lines) if "#pragma clang loop unroll_count(2)" in line]
+    assert lines[pragma + 1].strip().startswith("for (")
+    assert "tl_hvx_sigmoid(" in lines[pragma + 2]
+
+
 def test_fast_division_by_a_constant_multiplies():
     @T.prim_func
     def kernel(A: T.Tensor((4, 256), "float32"), B: T.Tensor((4, 256), "float32")):
