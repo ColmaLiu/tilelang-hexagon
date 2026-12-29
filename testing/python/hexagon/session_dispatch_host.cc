@@ -123,7 +123,7 @@ static int tl_vtcm_give() {
   assert(resources_live && owner == std::this_thread::get_id());
   resources_live = false;
   ++closed;
-  return 0;
+  return failure == "give" ? -1 : 0;
 }
 static int tl_vtcm_close() {
   assert(context_live && !resources_live);

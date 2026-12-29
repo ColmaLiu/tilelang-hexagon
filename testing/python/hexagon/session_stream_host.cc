@@ -244,6 +244,11 @@ static int tl_session_kernel_1(int32_t *weight, int32_t *out) {
 }
 
 static int tl_session_kernel_2(int32_t step) {
+  if (failure == "list" || failure == "give") {
+    assert(resources_live && owner == std::this_thread::get_id());
+    ++calls;
+    return step;
+  }
   if (failure == "guard" || failure == "guard_keep") {
     assert(step == calls / 2 && resources_live);
     if (calls % 2)
@@ -265,7 +270,46 @@ static int tl_session_kernel_2(int32_t step) {
   return 0;
 }
 
+static int tl_session_kernel_3() {
+  assert(!resources_live);
+  ++calls;
+  return 0;
+}
+
 // GENERATED_STREAM
+
+static void check_list() {
+  // Two managed calls, a resource-free one, and a second managed run.
+  // Force failures on all three paths and submit again in the same session.
+  int32_t plan[] = {0, 2, 1, TL_SCALAR, 0, 0, 1, 2,         1, TL_STEP, 0,
+                    0, 2, 3, 0,         3, 2, 1, TL_SCALAR, 0, 0};
+  auto run = [&](unsigned jobs, unsigned grants, int status) {
+    auto before = opened;
+    calls = 0;
+    assert(tl_session_stages(plan, sizeof(plan) / 4, 1, 4, -1, 512,
+                             TL_RESIDENT_LIST) == status);
+    assert(calls == (int)jobs && opened == before + grants);
+    assert(!resources_live && opened == closed);
+  };
+  constexpr bool reuse = __HEXAGON_ARCH__ == 73;
+  failure = "take";
+  run(0, 0, 0x1001);
+  failure = "list";
+  plan[10] = 37;
+  run(2, reuse ? 1 : 2, 0x1000 + 37);
+  failure = "give";
+  plan[4] = 37;
+  run(1, 1, 0x1000 + 37); // first error wins over cleanup
+  plan[4] = plan[10] = 0;
+  run(reuse ? 2 : 1, 1, 0x1001);
+  failure = "list";
+  plan[9] = TL_STREAMED;
+  run(0, 0, AEE_EBADPARM);
+  plan[9] = TL_STEP;
+  for (int i = 0; i < 100; ++i)
+    run(4, reuse ? 2 : 3, AEE_SUCCESS);
+  assert(!stream_test_close(0));
+}
 
 // Emulate Linux acknowledgements. The service cannot see a retire
 // until HAP_munmap succeeds, even after a failed cache operation.
@@ -303,10 +347,14 @@ int main(int argc, char **argv) {
   check_turn_wait();
   recycling = argc == 4;
   caller = std::this_thread::get_id();
-  caller_stack = 16 * 1024; // execute through the persistent worker
+  caller_stack = std::string(argv[1]) == "direct" ? 512 * 1024 : 16 * 1024;
   ahead = std::string(argv[1]) == "ahead";
   assert(tl_session_dispatch_open() == 0);
   failure = argv[2];
+  if (failure == "list") {
+    check_list();
+    return 0;
+  }
   if (failure == "roots") {
     // Exercise the real address table and single-stage pipeline at 255
     // and 256 resident roots. No slot or cache access for the turn page.
