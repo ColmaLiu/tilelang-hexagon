@@ -1073,12 +1073,12 @@ list 2. The runtime cannot infer which generation of a packet a reader
 intends to consume. Keep cached handoffs outside groups with `Publish`.
 
 Budget `work_ms` for the whole critical path excluding waits, based on
-measured upper bounds. Reserve another 1 to 8 ms in `timeout_ms` for
-cumulative peer waiting per lane. Both are positive integers. Their sum
-must fit the batch call limit and the group cap of 24 ms. This is an
-admission check on the declared budget. The agent checks elapsed time
-for the complete group, including dispatch and join. A running kernel
-cannot be interrupted.
+measured upper bounds. Allow 1 to 24 ms of work and 1 to 12 ms of
+cumulative peer waiting per lane in `timeout_ms`. Both are integers.
+Their sum must fit `call_limit_ms`. This checks declared work at export.
+The DSP enforces the peer wait budget. The ARM checks elapsed time
+against `call_limit_ms` capped at 40 ms for a group. Leave room there for
+dispatch, scheduling and drain. A running kernel cannot be interrupted.
 
 A batch has at most 256 items and 4 MiB of encoded payload. Each local
 schedule retains the pipeline's 1 MiB limit. Use resident buffers and

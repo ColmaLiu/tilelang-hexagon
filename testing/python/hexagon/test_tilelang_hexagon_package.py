@@ -1094,11 +1094,17 @@ def test_grouped_batch_requires_visibility_and_budget(fake_build, monkeypatch):
 
         g = s.ListGroup(2, 12, 8)
         first = pair(a, b, g)
+        # A larger ARM deadline includes dispatch and drain without
+        # increasing either the declared work cap or the peer timeout.
+        s.pipeline_batch([pair(a, b, s.ListGroup(2, 24, 12)), pair(a, b)], call_limit_ms=40)
+        for bad in (s.ListGroup(2, 25, 1), s.ListGroup(2, 16, 13)):
+            with pytest.raises(ValueError):
+                s.pipeline_batch([pair(a, b, bad), pair(a, b)], call_limit_ms=40)
         for bad in (
             s.ListGroup(3, 1, 1),
             s.ListGroup(1, 1, 1),
             s.ListGroup(2, 13, 8),
-            s.ListGroup(2, 1, 9),
+            s.ListGroup(2, 1, 13),
             s.ListGroup(2, True, 1),
             s.ListGroup(2, 1, 0),
         ):

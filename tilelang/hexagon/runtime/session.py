@@ -104,7 +104,7 @@ _OP_DMA_ALLOC = 23
 _MAX_BATCH_ITEMS, _MAX_BATCH_BYTES = 256, 4 << 20
 _BATCH_STAGES, _BATCH_GANG, _BATCH_INDEPENDENT, _BATCH_PUBLISH, _BATCH_CONTINUE = range(5)
 _BATCH_GROUP, _GROUP_LISTS = 5, 128
-_MAX_LISTS, _MAX_WAIT_MS, _MAX_GROUP_MS = 15, 8, 24
+_MAX_LISTS, _MAX_WORK_MS, _MAX_WAIT_MS, _MAX_GROUP_MS = 15, 24, 12, 40
 _BATCH_STAGE_HEADER = struct.Struct("<6I")
 _ROLLBACK_ERROR = -2  # allocation failed and registration rollback is unconfirmed
 _RECYCLE_IOVA = 16  # grouped RPC flag
@@ -1400,8 +1400,7 @@ static int read_batch_item(struct stage_reader* in, struct batch_item* item) {{
   if (kind == {_BATCH_GROUP}) {{
     uint32_t h[4];
     if (read_stage(in, h, sizeof(h)) || h[0] < 2 || h[0] > {_MAX_LISTS} ||
-        !h[1] || h[1] > {_MAX_GROUP_MS} || !h[2] || h[2] > {_MAX_WAIT_MS} ||
-        h[1] + h[2] > {_MAX_GROUP_MS} ||
+        !h[1] || h[1] > {_MAX_WORK_MS} || !h[2] || h[2] > {_MAX_WAIT_MS} ||
         h[3] >= MAX_BUFFERS || !g_buffers[h[3]].dma_only || !g_buffers[h[3]].ptr ||
         g_buffers[h[3]].size != 4096 || read_stage(in, &kind, 4) || kind != {_BATCH_INDEPENDENT}) return 1;
     item->lists = h[0]; item->work_ms = h[1]; item->wait_ms = h[2]; item->page = h[3];
@@ -1538,7 +1537,9 @@ static int serve_batch(int cli) {{
   int64_t start = tl_seq_now();
   for (unsigned i = 0; i < count; ++i) {{
     int64_t t = tl_seq_now();
-    unsigned bound = items[i].lists ? items[i].work_ms + items[i].wait_ms : limit;
+    // The ARM deadline also covers dispatch and scheduling after the
+    // RPC. Work and peer waiting are separate admission budgets.
+    unsigned bound = items[i].lists && limit > {_MAX_GROUP_MS} ? {_MAX_GROUP_MS} : limit;
     int status = run_batch_item(cli, &items[i], bound);
     if (status < 0) goto done;
     // For each skipped join, charge wall time until both callers finished
@@ -3080,8 +3081,10 @@ class Session:
             raise ValueError("expected a ListGroup with integer count and budgets")
         if not 2 <= group.count <= min(_MAX_LISTS, len(items)) or not 1 <= group.timeout_ms <= _MAX_WAIT_MS:
             raise ValueError(f"need 2 to {_MAX_LISTS} complete lists and a timeout of 1 to {_MAX_WAIT_MS} ms")
-        if group.work_ms <= 0 or group.work_ms + group.timeout_ms > min(_MAX_GROUP_MS, limit):
-            raise ValueError(f"group work plus timeout exceeds the call limit or {_MAX_GROUP_MS} ms")
+        if not 1 <= group.work_ms <= _MAX_WORK_MS:
+            raise ValueError(f"group work must be between 1 and {_MAX_WORK_MS} ms")
+        if group.work_ms + group.timeout_ms > limit:
+            raise ValueError("group work plus timeout exceeds the call limit")
         # Compare whole bound views, including line padding. Only proven
         # read-only arguments may share cached lines between these lanes.
         lines = {}
