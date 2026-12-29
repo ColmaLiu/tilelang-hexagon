@@ -16,6 +16,26 @@ def _source(func, fast_math=False, target="hexagon"):
         return str(tilelang.lower(func, target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
 
 
+def test_q10_only_selects_fast_v73_half_exp2():
+    def lower(arch, dtype, fast, opt_in):
+        @T.prim_func
+        def exponent(x: T.Tensor((64,), dtype), y: T.Tensor((64,), dtype)):
+            with T.Kernel(1, num_workers=1):
+                for i in T.Parallel(64):
+                    y[i] = T.exp2(x[i])
+
+        target = tvm.target.Target({"kind": "hexagon", "mcpu": f"hexagon{arch}"})
+        config = {"tl.enable_fast_math": fast, "tl.hexagon_exp2_q10": opt_in}
+        with target, tvm.transform.PassContext(opt_level=3, config=config):
+            return str(tilelang.lower(exponent, target=target, enable_host_codegen=False, enable_device_compile=False).kernel_source)
+
+    assert "tl_hvx_exp2_q10(" in lower("v73", "float16", True, True)
+    assert "tl_hvx_exp2_fast(" in lower("v73", "float16", True, False)
+    assert "tl_hvx_exp2(" in lower("v73", "float16", False, True)
+    assert "tl_hvx_exp2_fast(" in lower("v73", "float32", True, True)
+    assert "tl_hvx_exp2_fast(" in lower("v79", "float16", True, True)
+
+
 @pytest.mark.parametrize("workers", [None, 2])
 @pytest.mark.parametrize("allow_alias", [False, True])
 def test_map_pointer_alias_contract(workers, allow_alias):

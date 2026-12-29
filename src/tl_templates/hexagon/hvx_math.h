@@ -532,6 +532,36 @@ TL_DEVICE HVX_Vector tl_hvx_splat_hf(float c) {
 }
 
 #if __HVX_ARCH__ == 73
+// Optional lower precision for fast fp16 exp2. Truncate x to Q10 so its
+// integer representation already has the exponent field's stride. For
+// t = frac(x), the remaining correction in units of one mantissa bit is
+//   1024 * (2^t - 1 - t) ~= t * (t - 1) * (311 + 81 * t).
+// The two coefficients fit the least squares cubic with exact endpoints.
+// The periodic correction works for either sign of x. Keep the normal
+// relative error below 0.12% and the subnormal error within one ulp
+// of the rounded reference (one step of 2^-24).
+TL_HEXAGON_IEEE_ARITHMETIC static inline HVX_Vector
+tl_hvx_exp2_q10_vhf(HVX_Vector x) {
+  x = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(x, tl_hvx_splat_hf(-25.0f)),
+                         tl_hvx_splat_hf(16.0f));
+  HVX_Vector q =
+      Q6_Vh_equals_Vhf(Q6_Vhf_vmpy_VhfVhf(x, tl_hvx_splat_hf(1024.0f)));
+  HVX_Vector t = Q6_Vh_vasl_VhR(Q6_V_vand_VV(q, Q6_Vh_vsplat_R(1023)), 5);
+  HVX_Vector scale = Q6_Vh_vadd_VhVh(
+      Q6_Vh_vsplat_R(311), Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, Q6_Vh_vsplat_R(81)));
+  HVX_Vector quad =
+      Q6_Vh_vmpy_VhVh_s1_rnd_sat(t, Q6_Vh_vadd_VhVh(t, Q6_Vh_vsplat_R(-32768)));
+  HVX_Vector code =
+      Q6_Vh_vadd_VhVh(Q6_Vh_vadd_VhVh(q, Q6_Vh_vsplat_R(15 << 10)),
+                      Q6_Vh_vmpy_VhVh_s1_rnd_sat(quad, scale));
+  // Form tiny results ten exponents higher and round to subnormals.
+  HVX_Vector tail =
+      Q6_Vhf_vmpy_VhfVhf(Q6_Vh_vadd_VhVh(code, Q6_Vh_vsplat_R(10 << 10)),
+                         tl_hvx_splat_hf(1.0f / 1024));
+  return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R(1024), code), tail,
+                       code);
+}
+
 // 64 independent exp2s. In an fp16 encoding, adding 1024 multiplies a
 // normal value by two. Thus for x = k + r and t = r mod 1 the code is
 //   1024 * (15 + k + r + d(t)),  d(t) = 2^t - 1 - t.
@@ -848,6 +878,7 @@ TL_HVX_MATH(erf, tl_hvx_erf_vsf)
 TL_HVX_MATH_HF(exp_fast, tl_hvx_exp_fast_vsf, tl_hvx_exp_fast_vhf)
 TL_HVX_MATH_HF(exp2_fast, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_fast_vhf)
 #elif __HVX_ARCH__ == 73
+TL_HVX_MATH_HF(exp2_q10, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_q10_vhf)
 TL_HVX_MATH(exp_fast, tl_hvx_exp_fast_vsf)
 TL_HVX_MATH_HF(exp2_fast, tl_hvx_exp2_fast_vsf, tl_hvx_exp2_fast_vhf)
 #else
